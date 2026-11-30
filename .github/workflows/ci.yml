@@ -47,6 +47,8 @@ jobs:
           rustup show
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
+          # Compiled dependencies are kept also when a later step fails.
+          cache-on-failure: true
           key: test-${{ matrix.arch }}
       - name: Lint
         run: |
@@ -71,6 +73,8 @@ jobs:
         run: rustup show
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
+          # Compiled dependencies are kept also when a later step fails.
+          cache-on-failure: true
           key: package
       - name: Check versions and layout
         run: |
