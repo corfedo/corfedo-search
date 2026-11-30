@@ -220,9 +220,11 @@ async fn heartbeats_attest_the_accepted_readiness_until_it_changes() {
             Event::Heartbeat(h)
                 if h.readiness_generation == reports.len() as u64
                     && reports.last().is_some_and(|r| {
-                        r.artifacts
-                            .iter()
-                            .all(|a| a.state == p::PlacementState::Ready as i32)
+                        // The first report can precede the snapshot and list no placement.
+                        !r.artifacts.is_empty()
+                            && r.artifacts
+                                .iter()
+                                .all(|a| a.state == p::PlacementState::Ready as i32)
                     }) =>
             {
                 break h.readiness_generation;
