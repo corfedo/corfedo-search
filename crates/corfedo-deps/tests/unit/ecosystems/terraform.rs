@@ -67,10 +67,7 @@ module "monitoring" {
     let parser = TerraformParser;
     let edges = parser.parse_manifest("main.tf", content).unwrap();
     assert_eq!(edges.len(), 1);
-    assert_eq!(
-        edges[0].to.name,
-        "github.com/acme-infra/monitoring"
-    );
+    assert_eq!(edges[0].to.name, "github.com/acme-infra/monitoring");
     assert_eq!(edges[0].to.version, "v1.0.0");
 }
 
