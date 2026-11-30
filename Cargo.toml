@@ -1,0 +1,74 @@
+[workspace]
+resolver = "3"
+members = ["crates/corfedo-model", "crates/corfedo-query", "crates/corfedo-protocol", "crates/corfedo-telemetry", "crates/corfedo-tokenizer", "crates/corfedo-extract", "crates/corfedo-deps", "crates/corfedo-shard", "crates/corfedo-storage", "crates/corfedo-module-extract", "crates/corfedo-indexer", "crates/corfedo-scoring", "crates/corfedo-search", "crates/corfedo-discovery", "crates/corfedo-runtime", "crates/corfedo-host"]
+exclude = ["ref"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.98"
+license = "FSL-1.1-ALv2"
+repository = "https://github.com/corfedo/corfedo-search"
+authors = ["Corfedo contributors"]
+
+[workspace.dependencies]
+corfedo-runtime = { path = "crates/corfedo-runtime" }
+corfedo-protocol = { path = "crates/corfedo-protocol" }
+corfedo-indexer = { path = "crates/corfedo-indexer" }
+corfedo-telemetry = { path = "crates/corfedo-telemetry" }
+tokio-util = "0.7"
+tokio-stream = { version = "0.1", features = ["net"] }
+tonic-health = "=0.14.6"
+url = "2"
+corfedo-scoring = { path = "crates/corfedo-scoring" }
+corfedo-search = { path = "crates/corfedo-search" }
+corfedo-discovery = { path = "crates/corfedo-discovery" }
+corfedo-tokenizer = { path = "crates/corfedo-tokenizer" }
+corfedo-extract = { path = "crates/corfedo-extract" }
+corfedo-deps = { path = "crates/corfedo-deps" }
+corfedo-shard = { path = "crates/corfedo-shard" }
+corfedo-storage = { path = "crates/corfedo-storage" }
+corfedo-module-extract = { path = "crates/corfedo-module-extract" }
+corfedo-model = { path = "crates/corfedo-model" }
+corfedo-query = { path = "crates/corfedo-query" }
+thiserror = "2.0"
+uuid = "1.23"
+regex = "1.12"
+regex-syntax = "0.8"
+globset = "0.4"
+sha2 = "0.11"
+hmac = "0.13"
+aho-corasick = "1.1"
+prost = "=0.14.4"
+prost-types = "=0.14.4"
+tonic = { version = "=0.14.6", features = ["tls-ring", "tls-native-roots"] }
+tonic-prost = "=0.14.6"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+tonic-prost-build = "=0.14.6"
+protoc-bin-vendored = "3.2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+clap = { version = "=4.6.7", default-features = false, features = ["std", "derive", "env", "help", "usage", "error-context", "suggestions"] }
+tempfile = "3"
+memmap2 = "0.9"
+cap-std = "4"
+async-trait = "0.1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "fs", "sync", "time", "net", "signal", "process", "test-util"] }
+tantivy = "0.26"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks = "deny"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

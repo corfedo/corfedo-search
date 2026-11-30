@@ -1,0 +1,76 @@
+{
+  "schema_version": 1,
+  "files": [
+    {
+      "path": "vcpkg.json",
+      "ecosystem": "vcpkg",
+      "kind": "manifest",
+      "format": "vcpkg-json",
+      "bytes": 102,
+      "outcome": "parsed",
+      "code": null
+    }
+  ],
+  "packages": [],
+  "requirements": [
+    {
+      "file": 0,
+      "from": null,
+      "ecosystem": "vcpkg",
+      "namespace": null,
+      "name": "fmt",
+      "constraint": "",
+      "dep_kind": "runtime",
+      "resolved_to": null,
+      "resolution": null,
+      "source_kind": null,
+      "source": null,
+      "reference_kind": null,
+      "reference": null,
+      "context": null,
+      "strength": null,
+      "version": null,
+      "supplied": null,
+      "condition": null,
+      "gap": {
+        "kind": "empty",
+        "detail": null
+      }
+    },
+    {
+      "file": 0,
+      "from": null,
+      "ecosystem": "vcpkg",
+      "namespace": null,
+      "name": "zlib",
+      "constraint": "1.2.13",
+      "dep_kind": "runtime",
+      "resolved_to": null,
+      "resolution": null,
+      "source_kind": null,
+      "source": null,
+      "reference_kind": null,
+      "reference": null,
+      "context": null,
+      "strength": null,
+      "version": null,
+      "supplied": null,
+      "condition": null,
+      "gap": {
+        "kind": "unsupported_form",
+        "detail": null
+      }
+    }
+  ],
+  "hashes": [],
+  "published": [
+    {
+      "file": 0,
+      "ecosystem": "vcpkg",
+      "namespace": null,
+      "name": "app",
+      "source": "manifest_name"
+    }
+  ],
+  "contexts": []
+}

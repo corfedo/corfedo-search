@@ -1,0 +1,8 @@
+{
+  "version": "0.5",
+  "requires": [
+    "zlib/1.2.13#abc123",
+    "openssl/3.1.0#def456",
+    "boost/1.83.0"
+  ]
+}

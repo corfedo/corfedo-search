@@ -1,0 +1,4 @@
+github.com/x/lib v1.2.0/go.mod h1:2kDEe57lecTulaDIuNTPy3Ry4gLGJ6Z1O3vE1krgXZM=
+github.com/x/lib v1.3.0 h1:v2kDEe57lecTulaDIuNTPy3Ry4gLGJ6Z1O3vE1krgXZN=
+github.com/x/lib v1.3.0/go.mod h1:qUXJsmuY0YkAKOtJNThWnl4sQCwv2kDEe57lecTulaD=
+github.com/x/unrequired v0.9.0 h1:LFTGHVxVjcXPs17LhbZVGedAJv8XZ1tvj5FvSgqUXJs=

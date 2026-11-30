@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "files": [
+    {
+      "path": "main.tf",
+      "ecosystem": "terraform",
+      "kind": "manifest",
+      "format": "terraform",
+      "bytes": 81,
+      "outcome": "parsed",
+      "code": null
+    }
+  ],
+  "packages": [],
+  "requirements": [
+    {
+      "file": 0,
+      "from": null,
+      "ecosystem": "terraform",
+      "namespace": null,
+      "name": "terraform-aws-modules/vpc/aws",
+      "constraint": "5.1.0",
+      "dep_kind": "runtime",
+      "resolved_to": null,
+      "resolution": null,
+      "source_kind": "registry",
+      "source": null,
+      "reference_kind": "version",
+      "reference": null,
+      "context": null,
+      "strength": "strict",
+      "version": "5.1.0",
+      "supplied": null,
+      "condition": null,
+      "gap": null
+    }
+  ],
+  "hashes": [],
+  "published": [],
+  "contexts": []
+}

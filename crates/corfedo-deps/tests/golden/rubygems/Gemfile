@@ -1,0 +1,4 @@
+source 'https://rubygems.org'
+gem 'rails', '~> 7.1'
+gem 'forked', git: 'https://github.com/org/forked.git'
+gem 'local_engine', path: 'engines/local'

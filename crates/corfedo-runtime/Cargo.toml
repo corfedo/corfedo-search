@@ -1,0 +1,46 @@
+[package]
+name = "corfedo-runtime"
+description = "Corfedo runtime lifecycle composition"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[features]
+default = []
+s3 = ["corfedo-storage/s3", "dep:aws-sdk-s3", "dep:aws-config"]
+
+[dependencies]
+corfedo-model.workspace = true
+corfedo-shard.workspace = true
+corfedo-protocol.workspace = true
+corfedo-storage.workspace = true
+corfedo-telemetry.workspace = true
+anyhow.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tokio-stream.workspace = true
+tonic.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+hyper-util.workspace = true
+prost.workspace = true
+prost-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+uuid = { workspace = true, features = ["v4"] }
+tracing.workspace = true
+async-trait.workspace = true
+url.workspace = true
+aws-sdk-s3 = { version = "1", optional = true }
+aws-config = { version = "1", optional = true, default-features = false, features = ["rt-tokio", "default-https-client", "behavior-version-latest"] }
+x509-cert = { version = "0.2", default-features = false, features = ["pem", "std"] }
+
+[lints]
+workspace = true

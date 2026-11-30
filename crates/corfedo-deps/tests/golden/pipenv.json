@@ -1,0 +1,233 @@
+{
+  "schema_version": 1,
+  "files": [
+    {
+      "path": "Pipfile",
+      "ecosystem": "pypi",
+      "kind": "manifest",
+      "format": "pipfile",
+      "bytes": 175,
+      "outcome": "parsed",
+      "code": null
+    },
+    {
+      "path": "Pipfile.lock",
+      "ecosystem": "pypi",
+      "kind": "lockfile",
+      "format": "pipfile-lock",
+      "bytes": 1311,
+      "outcome": "parsed",
+      "code": null
+    }
+  ],
+  "packages": [
+    {
+      "file": 1,
+      "ecosystem": "pypi",
+      "namespace": null,
+      "name": "certifi",
+      "version": "2024.2.2",
+      "location": null,
+      "directory": null,
+      "dep_kind": "runtime",
+      "is_direct": false,
+      "source_kind": "registry",
+      "source": "https://pypi.org/simple",
+      "reference_kind": "version",
+      "reference": null,
+      "contexts": []
+    },
+    {
+      "file": 1,
+      "ecosystem": "pypi",
+      "namespace": null,
+      "name": "mkdocs-material",
+      "version": "9.7.7",
+      "location": null,
+      "directory": null,
+      "dep_kind": "runtime",
+      "is_direct": true,
+      "source_kind": "registry",
+      "source": "https://pypi.org/simple",
+      "reference_kind": "version",
+      "reference": null,
+      "contexts": []
+    },
+    {
+      "file": 1,
+      "ecosystem": "pypi",
+      "namespace": null,
+      "name": "pillow",
+      "version": "10.2.0",
+      "location": null,
+      "directory": null,
+      "dep_kind": "runtime",
+      "is_direct": false,
+      "source_kind": "registry",
+      "source": "https://pypi.org/simple",
+      "reference_kind": "version",
+      "reference": null,
+      "contexts": []
+    },
+    {
+      "file": 1,
+      "ecosystem": "pypi",
+      "namespace": null,
+      "name": "requests",
+      "version": "2.31.0",
+      "location": null,
+      "directory": null,
+      "dep_kind": "runtime",
+      "is_direct": true,
+      "source_kind": "registry",
+      "source": "https://pypi.org/simple",
+      "reference_kind": "version",
+      "reference": null,
+      "contexts": []
+    },
+    {
+      "file": 1,
+      "ecosystem": "pypi",
+      "namespace": null,
+      "name": "pytest",
+      "version": "8.0.0",
+      "location": null,
+      "directory": null,
+      "dep_kind": "dev",
+      "is_direct": true,
+      "source_kind": "registry",
+      "source": "https://pypi.org/simple",
+      "reference_kind": "version",
+      "reference": null,
+      "contexts": []
+    }
+  ],
+  "requirements": [
+    {
+      "file": 0,
+      "from": null,
+      "ecosystem": "pypi",
+      "namespace": null,
+      "name": "Requests",
+      "constraint": ">=2.31",
+      "dep_kind": "runtime",
+      "resolved_to": null,
+      "resolution": null,
+      "source_kind": null,
+      "source": null,
+      "reference_kind": null,
+      "reference": null,
+      "context": null,
+      "strength": null,
+      "version": null,
+      "supplied": null,
+      "condition": null,
+      "gap": {
+        "kind": "unsupported_form",
+        "detail": null
+      }
+    },
+    {
+      "file": 0,
+      "from": null,
+      "ecosystem": "pypi",
+      "namespace": null,
+      "name": "mkdocs-material",
+      "constraint": "",
+      "dep_kind": "runtime",
+      "resolved_to": null,
+      "resolution": null,
+      "source_kind": null,
+      "source": null,
+      "reference_kind": null,
+      "reference": null,
+      "context": null,
+      "strength": null,
+      "version": null,
+      "supplied": null,
+      "condition": null,
+      "gap": {
+        "kind": "empty",
+        "detail": null
+      }
+    },
+    {
+      "file": 0,
+      "from": null,
+      "ecosystem": "pypi",
+      "namespace": null,
+      "name": "pytest",
+      "constraint": "==8.0.0",
+      "dep_kind": "dev",
+      "resolved_to": null,
+      "resolution": null,
+      "source_kind": null,
+      "source": null,
+      "reference_kind": null,
+      "reference": null,
+      "context": null,
+      "strength": null,
+      "version": null,
+      "supplied": null,
+      "condition": null,
+      "gap": {
+        "kind": "unsupported_form",
+        "detail": null
+      }
+    }
+  ],
+  "hashes": [
+    {
+      "file": 1,
+      "package": 0,
+      "requirement": null,
+      "name": null,
+      "version": null,
+      "kind": "python-distribution",
+      "algorithm": "sha256",
+      "value": "sha256:9b469f3a900bf28dc19b8cfbf8019bf47f7fdd1a65a1d4ffb98fc14166beb4d1"
+    },
+    {
+      "file": 1,
+      "package": 1,
+      "requirement": null,
+      "name": null,
+      "version": null,
+      "kind": "python-distribution",
+      "algorithm": "sha256",
+      "value": "sha256:7d06b5ba2c1d9e1b8a4f3cb3e7a1e8c0f9b2d1a3c4e5f60718293a4b5c6d7e8f"
+    },
+    {
+      "file": 1,
+      "package": 2,
+      "requirement": null,
+      "name": null,
+      "version": null,
+      "kind": "python-distribution",
+      "algorithm": "sha256",
+      "value": "sha256:0f0b2bd5c7dcec1e6ab2e4c3bf9e25a5e7e4d2e1a3c2b4f5e6d7c8b9a0f1e2d3"
+    },
+    {
+      "file": 1,
+      "package": 3,
+      "requirement": null,
+      "name": null,
+      "version": null,
+      "kind": "python-distribution",
+      "algorithm": "sha256",
+      "value": "sha256:58cd2187c01e70e6e26505bca751777aa9f2ee0b7f4300988b709f44e013003f"
+    },
+    {
+      "file": 1,
+      "package": 4,
+      "requirement": null,
+      "name": null,
+      "version": null,
+      "kind": "python-distribution",
+      "algorithm": "sha256",
+      "value": "sha256:249b1b0864530ba251b7438274c4d251c58d868edaaec8762893ad4a0d71c36c"
+    }
+  ],
+  "published": [],
+  "contexts": []
+}

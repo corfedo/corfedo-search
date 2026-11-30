@@ -1,0 +1,45 @@
+[package]
+autobenches = false
+name = "corfedo-search"
+description = "Immutable snapshots, bounded code search and pinned content access"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+memchr = "=2.8.3"
+rayon-core = "=1.13.0"
+corfedo-model.workspace = true
+corfedo-query.workspace = true
+corfedo-shard.workspace = true
+corfedo-extract.workspace = true
+corfedo-scoring.workspace = true
+corfedo-discovery.workspace = true
+serde.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+regex.workspace = true
+regex-syntax.workspace = true
+globset.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+serde_json.workspace = true
+corfedo-module-extract.workspace = true
+uuid = { workspace = true, features = ["v4"] }
+stats_alloc = "=0.1.10"
+
+[features]
+# Measurement counters for benchmark executables; default serving does not use them.
+allocation-profile = []
+
+[lints]
+workspace = true
+
+[[bench]]
+name = "serving"
+harness = false

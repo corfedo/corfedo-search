@@ -1,0 +1,9 @@
+[package]
+name = "cli"
+version = "1.2.0"
+
+[dependencies]
+core = { path = "../core" }
+
+[target.'cfg(unix)'.dev-dependencies]
+tempfile = "3"

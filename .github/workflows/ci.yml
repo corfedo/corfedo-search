@@ -1,0 +1,128 @@
+name: CI
+
+# Verifies pull requests and pushes to main. Nothing is published; release.yml publishes version tags.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  DOTNET_NOLOGO: true
+  DOTNET_CLI_TELEMETRY_OPTOUT: true
+
+jobs:
+  test:
+    name: test (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Rust toolchain
+        # rust-toolchain.toml selects the pinned release and components.
+        run: |
+          if ! command -v rustup >/dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup show
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          key: test-${{ matrix.arch }}
+      - name: Lint
+        run: |
+          cargo fmt --all --check -- --config error_on_line_overflow=true
+          cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - name: Test
+        run: cargo test --workspace --all-features --locked
+      - name: Build release binary
+        run: |
+          cargo build --release --locked -p corfedo-host --features s3
+          target/release/corfedo-engine --version
+
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: global.json
+      - name: Install Rust toolchain
+        run: rustup show
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          key: package
+      - name: Check versions and layout
+        run: |
+          python3 scripts/check-version.py
+          python3 scripts/check-layout.py
+      # Packs the deterministic protocol package and runs it in an external consumer against the Rust wire corpus and RPC.
+      - name: Check the protocol package
+        run: python3 scripts/check-package.py
+
+  image:
+    name: image (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-24.04
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Prepare
+        id: prep
+        run: |
+          echo "version=$(python3 scripts/check-version.py)" >> "$GITHUB_OUTPUT"
+          echo "arch=${PLATFORM#linux/}" >> "$GITHUB_OUTPUT"
+        env:
+          PLATFORM: ${{ matrix.platform }}
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build without pushing
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          build-args: |
+            VERSION=${{ steps.prep.outputs.version }}
+            REVISION=${{ github.sha }}
+          load: true
+          tags: corfedo-search:smoke
+          cache-from: type=gha,scope=engine-${{ steps.prep.outputs.arch }}
+          cache-to: type=gha,mode=max,scope=engine-${{ steps.prep.outputs.arch }}
+      - name: Smoke test
+        env:
+          VERSION: ${{ steps.prep.outputs.version }}
+        run: |
+          docker run --rm corfedo-search:smoke --version | grep -F "corfedo-engine $VERSION"
+          docker run --rm corfedo-search:smoke search --help
+          docker run --rm corfedo-search:smoke indexer --help
+          docker run --rm --entrypoint git corfedo-search:smoke --version
+          for file in LICENSE NOTICE THIRD-PARTY-LICENSES; do
+            docker run --rm --entrypoint test corfedo-search:smoke -s "/usr/share/licenses/corfedo-engine/$file"
+          done
+          test "$(docker run --rm --entrypoint id corfedo-search:smoke -u)" = 10001

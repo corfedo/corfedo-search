@@ -1,0 +1,9 @@
+name: payment-service
+runtime: nodejs
+packages:
+  networking: https://github.com/acme/pulumi-networking.git/components/shared@v1.3.0
+  pinned:
+    source: git.example/acme/components.git/networking
+    version: 0123456789abcdef0123456789abcdef01234567
+  local: ../../components/shared
+  unpinned: https://github.com/acme/pulumi-database

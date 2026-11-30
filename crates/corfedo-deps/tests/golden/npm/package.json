@@ -1,0 +1,6 @@
+{
+  "name": "app",
+  "version": "1.0.0",
+  "dependencies": {"a": "^1.0.0", "b": "^1.0.0"},
+  "devDependencies": {"typescript": "5.3.3", "next": "canary", "g": "github:org/g#semver:^1.0", "x": "npm:lodash@4.17.21", "h": "https://u:p@example.org/h.tgz?token=t"}
+}

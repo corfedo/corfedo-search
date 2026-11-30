@@ -1,0 +1,58 @@
+version = 4
+
+[[package]]
+name = "cli"
+version = "1.2.0"
+dependencies = [
+ "core",
+ "tempfile",
+]
+
+[[package]]
+name = "core"
+version = "0.4.0"
+dependencies = [
+ "macros",
+ "patched",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "itoa"
+version = "1.0.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+
+[[package]]
+name = "macros"
+version = "0.1.0"
+dependencies = [
+ "syn",
+]
+
+[[package]]
+name = "patched"
+version = "0.9.0"
+dependencies = [
+ "itoa",
+]
+
+[[package]]
+name = "serde"
+version = "1.0.228"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+
+[[package]]
+name = "serde_json"
+version = "1.0.140"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+
+[[package]]
+name = "syn"
+version = "2.0.87"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+
+[[package]]
+name = "tempfile"
+version = "3.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"

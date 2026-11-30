@@ -1,0 +1,36 @@
+[package]
+name = "corfedo-protocol"
+description = "Generated internal Corfedo engine transport contracts"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+prost.workspace = true
+prost-types.workspace = true
+tonic.workspace = true
+tonic-prost.workspace = true
+corfedo-model.workspace = true
+corfedo-query.workspace = true
+corfedo-search.workspace = true
+thiserror.workspace = true
+
+[build-dependencies]
+tonic-prost-build.workspace = true
+protoc-bin-vendored.workspace = true
+
+[dev-dependencies]
+corfedo-discovery.workspace = true
+corfedo-shard.workspace = true
+sha2.workspace = true
+
+[lints]
+workspace = true
+
+[[bench]]
+name = "wire"
+harness = false

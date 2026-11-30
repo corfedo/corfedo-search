@@ -1,0 +1,33 @@
+[package]
+name = "corfedo-shard"
+description = "Bounded Corfedo artifact encoding and immutable mmap snapshots"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+corfedo-model.workspace = true
+corfedo-query.workspace = true
+corfedo-extract.workspace = true
+corfedo-scoring.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+memmap2.workspace = true
+anyhow.workspace = true
+tempfile.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+stats_alloc = "=0.1.10"
+
+[features]
+# Instrument only benchmark executables; production readers do not use this allocator.
+allocation-profile = []
+
+[lints]
+workspace = true

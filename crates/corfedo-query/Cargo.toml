@@ -1,0 +1,19 @@
+[package]
+name = "corfedo-query"
+description = "Bounded, transport-independent Corfedo search query model"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+thiserror.workspace = true
+regex.workspace = true
+regex-syntax.workspace = true
+globset.workspace = true
+
+[lints]
+workspace = true

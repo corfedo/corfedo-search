@@ -1,0 +1,89 @@
+# RPC execution and telemetry
+
+This page describes how a search node admits and bounds query and content calls, which gRPC statuses it returns,
+and what the engine logs and traces. Read it when you size a node's compute settings, interpret engine errors in
+the platform, or wire engine logs into monitoring.
+
+## Compute admission
+
+Search and content calls share two limits. Admission has `CORFEDO_COMPUTE_SLOTS` + `CORFEDO_COMPUTE_QUEUE`
+permits, and every call holds one while it waits and while it runs; a call that finds none is refused with
+`RESOURCE_EXHAUSTED`. A call then waits for one of `CORFEDO_COMPUTE_SLOTS` compute slots. Extra search workers
+also take compute slots but no admission permits, so while workers hold slots more than `CORFEDO_COMPUTE_QUEUE`
+admitted calls can be waiting. Each connection to the listener is limited to `CORFEDO_COMPUTE_SLOTS` +
+`CORFEDO_COMPUTE_QUEUE` concurrent calls. A call keeps its permit and slot after the caller cancels, until its
+blocking work actually finishes. Every query shape goes through admission.
+
+The node owns one search worker pool of `min(available parallelism, CORFEDO_COMPUTE_SLOTS) − 1` threads, started
+with the node. `CORFEDO_QUERY_THREADS` bounds the threads one search, tally or symbol lookup scans on, including
+its request thread. An extra worker holds a compute slot, taken without waiting, so calls and workers share the
+`CORFEDO_COMPUTE_SLOTS` bound and a busy node runs queries on fewer threads with identical results.
+`CORFEDO_TENANT_WORKERS` bounds the extra workers one tenant's running calls hold together.
+
+Calls never take the node's state lock. Each reads a serving view (whether assignments are confirmed, whether the
+node is stopping, the search engine and the module indexes in service) through its own lock, held only to clone
+an `Arc`. Reconciliation, module index installs and shutdown replace the view; reconciliation does so after its
+authority record is durable. Shard publication changes the registry the view already holds. A call keeps the view
+it started with.
+
+## Deadlines
+
+A call's deadline is its gRPC timeout, at most 60 seconds, or 60 seconds without one. Its step deadline is the
+earlier of that and its execution budget's deadline counted from receipt, so it includes the wait for a compute
+slot and preparation. The call's work meters end at the step deadline. Search, tally, declaration lookup and
+usage responses produced at the step deadline are still returned until the call's deadline; other calls end at
+the step deadline.
+
+Cancellation and deadlines reach search, hydration and paged content work, and fixed-size file reads are
+bracketed by cancellation checks. Transport messages and encoded responses are limited to 4 MiB in addition to
+each call's own output bounds. Responses report partial execution in `ExecutionSummary.partial_reasons` (for
+example `DEADLINE` or `WORK_LIMIT`) when they are returned before the transport deadline. Search and tally pages,
+steps and no-progress answers also report `queue_us`, the wait for admission and a compute slot plus the start of
+the blocking thread, and `compute_us`, the run time on the slot.
+
+## Statuses
+
+Search and tally answer an invalid query and pinned builds the node does not hold with the successful response
+variants `invalid_query` and `missing_builds`. Symbol lookup and usages also answer them as typed results, and
+content reads report a `ReadStatus` such as `NOT_FOUND` or `STALE_PIN`. Other failures are gRPC statuses:
+
+| Status | Cause |
+| --- | --- |
+| `INVALID_ARGUMENT` | Invalid input, including an invalid continuation. |
+| `PERMISSION_DENIED` | An empty or denied scope, or a continuation whose scope changed. |
+| `UNAVAILABLE` | Assignments not confirmed, the node is stopping, or pinned builds are missing in a call without a typed result for them. |
+| `FAILED_PRECONDITION` | A continuation of a stale snapshot. |
+| `RESOURCE_EXHAUSTED` | Compute admission is full, or an encoded response exceeds 4 MiB. |
+| `DEADLINE_EXCEEDED` | The step deadline passed before a compute slot was free, or the call deadline passed. |
+| `CANCELLED` | The call was cancelled. |
+| `INTERNAL` | The compute task failed. |
+
+Adapters validate the mapping from transport to domain types off the async runtime and keep the library's
+matching, ranking, continuation, hydration and scope rules.
+
+## Telemetry
+
+Both roles write JSON events to standard output, filtered by `CORFEDO_LOG`. OpenTelemetry resources carry the
+service name `corfedo-search` or `corfedo-indexer`, and W3C trace context crosses gRPC calls and blocking
+compute. The executable installs no remote trace or metrics exporter; exporting is a deployment integration.
+Secrets, Git standard error and DTOs that carry credentials are never logged.
+
+At the default `info` level a search node logs:
+
+- its start, with the effective capacity configuration;
+- every failed load: node, kind, tenant, artifact, assignment revision, attempt, failure code and error chain, as
+  `WARN` when retried and `ERROR` when terminal;
+- memory capacity rejections, with the required charge, the declared bytes and the managed memory;
+- installed module indexes, with the partition 0s left out of them;
+- recovery after a failed attempt (kind `modules` for a module index rebuild);
+- refused assignment snapshots with their cause.
+
+The `runtime capacity` line is logged every 5 seconds on its own timer and skipped while a publication holds the
+node's state. It reports admission, load reservations, cache and draining state and memory. Memory is managed
+charges by category (loading, reader, superindex, modules, building) plus headroom, not sampled RSS.
+`corfedo_mapped_bytes` reports file mappings of readers and old requests, outside managed memory; unlinked
+mappings stay resident until those readers finish. Encoded artifact sizes and transfer reservations are reported
+separately.
+
+An indexer logs its occupancy, active attempt phases, terminal counters, current and peak estimated build memory
+and waiting reservations. Both roles log [certificate expiry](identity-and-tls.md#expiry-signals) events.

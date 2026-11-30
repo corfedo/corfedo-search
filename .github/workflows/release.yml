@@ -1,0 +1,236 @@
+name: Release
+
+# Runs only for a pushed version tag, or manually for an existing one. The build job validates the tagged commit in
+# clean checkouts and packs the protocol package once; the image jobs build, smoke-test and push each architecture by
+# digest without a tag. The publish job runs in the `release` environment, whose required reviewers approve each
+# release, and publishes exactly those files and digests: nuget.org, GitHub Packages, the tagged GHCR image and the
+# GitHub release.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Existing version tag to verify and publish
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
+  IMAGE: ghcr.io/${{ github.repository_owner }}/corfedo-search
+  DOTNET_NOLOGO: true
+  DOTNET_CLI_TELEMETRY_OPTOUT: true
+
+concurrency:
+  group: release-${{ inputs.release_tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      # A manual run must start from the release tag, so the run's ref and commit are the released ones.
+      - name: Check that the run starts from the release tag
+        run: test "$GITHUB_REF" = "refs/tags/$RELEASE_TAG" || { echo "Run the workflow from the tag $RELEASE_TAG." >&2; exit 1; }
+      # Full history: check-release.py clones this checkout and checks out the tag.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          fetch-depth: 0
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: global.json
+      - name: Install Rust toolchain
+        run: rustup show
+      - name: Check that the tag matches the Cargo version
+        run: python3 scripts/check-version.py
+      # Runs every check in a clean checkout of the tag, packs the package in a second one, requires identical bytes
+      # and writes the package, descriptor and release.json to artifacts/release.
+      - name: Validate and pack
+        run: python3 scripts/check-release.py --revision "refs/tags/$RELEASE_TAG"
+      - name: Record checksums
+        run: cd artifacts/release && sha256sum -- *.nupkg corfedo.engine.v1.bin release.json > SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ github.run_id }}
+          path: artifacts/release/
+          if-no-files-found: error
+
+  image:
+    name: image (${{ matrix.platform }})
+    needs: build
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-24.04
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+      - name: Prepare
+        id: prep
+        run: |
+          {
+            echo "version=$(python3 scripts/check-version.py)"
+            echo "revision=$(git rev-parse HEAD)"
+            echo "arch=${PLATFORM#linux/}"
+          } >> "$GITHUB_OUTPUT"
+        env:
+          PLATFORM: ${{ matrix.platform }}
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build for the smoke test
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          build-args: |
+            VERSION=${{ steps.prep.outputs.version }}
+            REVISION=${{ steps.prep.outputs.revision }}
+          load: true
+          tags: corfedo-search:smoke
+          cache-from: type=gha,scope=engine-${{ steps.prep.outputs.arch }}
+      - name: Smoke test
+        env:
+          VERSION: ${{ steps.prep.outputs.version }}
+        run: |
+          docker run --rm corfedo-search:smoke --version | grep -F "corfedo-engine $VERSION"
+          docker run --rm corfedo-search:smoke search --help
+          docker run --rm corfedo-search:smoke indexer --help
+          docker run --rm --entrypoint git corfedo-search:smoke --version
+          for file in LICENSE NOTICE THIRD-PARTY-LICENSES; do
+            docker run --rm --entrypoint test corfedo-search:smoke -s "/usr/share/licenses/corfedo-engine/$file"
+          done
+          test "$(docker run --rm --entrypoint id corfedo-search:smoke -u)" = 10001
+      - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      # Untagged until the publish job creates the tagged multi-architecture index.
+      - name: Push by digest
+        id: push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          build-args: |
+            VERSION=${{ steps.prep.outputs.version }}
+            REVISION=${{ steps.prep.outputs.revision }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+          provenance: mode=max
+          sbom: true
+          cache-from: type=gha,scope=engine-${{ steps.prep.outputs.arch }}
+      - name: Export digest
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/digests"
+          touch "$RUNNER_TEMP/digests/${DIGEST#sha256:}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-digest-${{ steps.prep.outputs.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: [build, image]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: release
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          fetch-depth: 0
+      # Written before anything is published, so a failure here publishes nothing.
+      - name: Release notes
+        id: notes
+        uses: corfedo/.github/actions/release-notes@2274a4920edb97b9aa9c67939d5f470c80c8cf58 # main
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-${{ github.run_id }}
+          path: artifact
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: image-digest-*
+          path: digests
+          merge-multiple: true
+      - name: Verify revision, version and checksums
+        run: |
+          test "$(jq -r .source_revision artifact/release.json)" = "$(git rev-parse --verify "refs/tags/$RELEASE_TAG^{commit}")"
+          test "v$(jq -r .version artifact/release.json)" = "$RELEASE_TAG"
+          (cd artifact && sha256sum -c SHA256SUMS)
+          test "$(sha256sum "artifact/$(jq -r .package artifact/release.json)" | cut -d ' ' -f 1)" = "$(jq -r .sha256 artifact/release.json)"
+          test "$(find digests -type f | wc -l)" -eq 2
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: global.json
+      # Trusted Publishing: the job's OIDC token is exchanged for a one-hour API key just before the push. The nuget.org
+      # policy names this repository, release.yml and the release environment.
+      - name: Log in to nuget.org
+        id: nuget
+        uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841 # v1.2.0
+        with:
+          user: corfedo-ww
+      - name: Publish to nuget.org
+        env:
+          NUGET_API_KEY: ${{ steps.nuget.outputs.NUGET_API_KEY }}
+        run: dotnet nuget push artifact/*.nupkg --api-key "$NUGET_API_KEY" --source https://api.nuget.org/v3/index.json --skip-duplicate
+      - name: Publish to GitHub Packages
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: dotnet nuget push artifact/*.nupkg --api-key "$GITHUB_TOKEN" --source "https://nuget.pkg.github.com/$GITHUB_REPOSITORY_OWNER/index.json" --skip-duplicate
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Image tags
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=semver,pattern={{version}},value=${{ env.RELEASE_TAG }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ env.RELEASE_TAG }},enable=${{ !contains(env.RELEASE_TAG, '-') }}
+      - name: Publish the multi-architecture image
+        working-directory: digests
+        run: |
+          mapfile -t tags < <(jq -r '.tags[] | "-t", .' <<< "$DOCKER_METADATA_OUTPUT_JSON")
+          sources=()
+          for digest in *; do sources+=("$IMAGE@sha256:$digest"); done
+          docker buildx imagetools create "${tags[@]}" "${sources[@]}"
+          docker buildx imagetools inspect "$IMAGE:${RELEASE_TAG#v}"
+      - name: Create the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NOTES: ${{ steps.notes.outputs.path }}
+        run: |
+          prerelease=()
+          if [[ "$RELEASE_TAG" == *-* ]]; then prerelease=(--prerelease); fi
+          gh release create "$RELEASE_TAG" artifact/*.nupkg artifact/corfedo.engine.v1.bin artifact/release.json \
+            artifact/SHA256SUMS --verify-tag --title "$RELEASE_TAG" --notes-file "$NOTES" "${prerelease[@]}"

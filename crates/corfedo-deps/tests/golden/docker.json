@@ -1,0 +1,129 @@
+{
+  "schema_version": 1,
+  "files": [
+    {
+      "path": "Dockerfile",
+      "ecosystem": "docker",
+      "kind": "manifest",
+      "format": "dockerfile",
+      "bytes": 217,
+      "outcome": "parsed",
+      "code": null
+    }
+  ],
+  "packages": [],
+  "requirements": [
+    {
+      "file": 0,
+      "from": null,
+      "ecosystem": "docker",
+      "namespace": null,
+      "name": "node",
+      "constraint": "${NODE}-alpine",
+      "dep_kind": "runtime",
+      "resolved_to": null,
+      "resolution": null,
+      "source_kind": "oci",
+      "source": null,
+      "reference_kind": "symbolic",
+      "reference": null,
+      "context": 0,
+      "strength": null,
+      "version": null,
+      "supplied": {
+        "value": "20-alpine",
+        "path": "Dockerfile",
+        "property": "NODE"
+      },
+      "condition": null,
+      "gap": null
+    },
+    {
+      "file": 0,
+      "from": null,
+      "ecosystem": "docker",
+      "namespace": null,
+      "name": "gcr.io/distroless/nodejs20",
+      "constraint": "",
+      "dep_kind": "runtime",
+      "resolved_to": null,
+      "resolution": null,
+      "source_kind": "oci",
+      "source": null,
+      "reference_kind": "digest",
+      "reference": "sha256:abc",
+      "context": 1,
+      "strength": null,
+      "version": null,
+      "supplied": null,
+      "condition": null,
+      "gap": null
+    },
+    {
+      "file": 0,
+      "from": null,
+      "ecosystem": "docker",
+      "namespace": null,
+      "name": "registry.example.org:5000/team/app",
+      "constraint": "1.4",
+      "dep_kind": "runtime",
+      "resolved_to": null,
+      "resolution": null,
+      "source_kind": "oci",
+      "source": null,
+      "reference_kind": "digest",
+      "reference": "sha256:0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0",
+      "context": 2,
+      "strength": null,
+      "version": null,
+      "supplied": null,
+      "condition": null,
+      "gap": null
+    },
+    {
+      "file": 0,
+      "from": null,
+      "ecosystem": "docker",
+      "namespace": null,
+      "name": "ubuntu",
+      "constraint": "",
+      "dep_kind": "runtime",
+      "resolved_to": null,
+      "resolution": null,
+      "source_kind": "oci",
+      "source": null,
+      "reference_kind": "symbolic",
+      "reference": null,
+      "context": 3,
+      "strength": null,
+      "version": null,
+      "supplied": null,
+      "condition": null,
+      "gap": null
+    }
+  ],
+  "hashes": [],
+  "published": [],
+  "contexts": [
+    {
+      "file": 0,
+      "name": "build",
+      "refines": null
+    },
+    {
+      "file": 0,
+      "name": "1",
+      "refines": null
+    },
+    {
+      "file": 0,
+      "name": "2",
+      "refines": null
+    },
+    {
+      "file": 0,
+      "name": "3",
+      "refines": null
+    }
+  ]
+}

@@ -1,0 +1,70 @@
+syntax = "proto3";
+package corfedo.engine.v1;
+option csharp_namespace = "Corfedo.Engine.Protocol.V1";
+
+import "corfedo/engine/v1/common.proto";
+import "corfedo/engine/v1/indexer.proto";
+
+// Hosted by platform; both Rust roles register and heartbeat.
+service EngineNodeLifecycle {
+  rpc RegisterNode(RegisterNodeRequest) returns (RegisterNodeResponse);
+  rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);
+  // A search node announces that its process stops: it sends this after its control session ended and before its
+  // listener stops accepting. The node exits whatever the answer. Indexers do not call it.
+  rpc StopNode(StopNodeRequest) returns (StopNodeResponse);
+}
+enum NodeRole { NODE_ROLE_UNSPECIFIED = 0; NODE_ROLE_SEARCH = 1; NODE_ROLE_INDEXER = 2; }
+// A search node's capacity. Control admits placements against every value; the node refuses work only beyond them.
+message SearchCapacity {
+  uint64 max_disk_bytes = 1; uint32 max_concurrent_loads = 2;
+  uint32 max_assignments = 3; // Shard placements the node accepts in one snapshot.
+  uint64 max_artifact_bytes = 4; // The largest artifact the node loads.
+  // The memory the node's loads may use: what loaded artifacts declare resident plus the transient memory of a load
+  // (`EngineLimits`). It excludes the node's headroom and its compaction reserve.
+  uint64 managed_memory_bytes = 5;
+  uint32 min_output_revision = 6; // The oldest build output revision whose artifacts the node loads.
+}
+// Registration is the only place a node states what it can do. Every limit whose violation would make the node refuse or
+// fail Control's work is either a protocol constant or a capability here; a registered incarnation cannot change it.
+message RegisterNodeRequest {
+  NodeIdentity node = 1; NodeRole role = 2; string advertised_endpoint = 3;
+  oneof capacity { SearchCapacity search = 4; IndexerCapabilities indexer = 5; }
+  string engine_release = 6;
+  repeated uint32 supported_protocol_versions = 7;
+  repeated uint32 supported_artifact_formats = 8;
+  repeated string storage_backends = 9; // The object storage backends the node reads (search) or writes (indexer).
+  string zone = 10; // The node's failure domain for replica spreading; empty: none.
+}
+enum LifecycleDecision {
+  LIFECYCLE_DECISION_UNSPECIFIED = 0;
+  LIFECYCLE_DECISION_ACCEPTED = 1;
+  LIFECYCLE_DECISION_REREGISTER = 2;
+  LIFECYCLE_DECISION_FENCED = 3;
+  LIFECYCLE_DECISION_REJECTED = 4;
+}
+enum RegistrationRejectionReason {
+  REGISTRATION_REJECTION_REASON_UNSPECIFIED = 0;
+  REGISTRATION_REJECTION_REASON_MISSING_CAPABILITIES = 1;
+  REGISTRATION_REJECTION_REASON_INVALID_CAPABILITIES = 2;
+  REGISTRATION_REJECTION_REASON_UNSUPPORTED_PROTOCOL = 3;
+  REGISTRATION_REJECTION_REASON_UNSUPPORTED_ARTIFACT_FORMAT = 4;
+  // The search node does not load the oldest output revision Control serves.
+  REGISTRATION_REJECTION_REASON_UNSUPPORTED_OUTPUT_REVISION = 5;
+}
+// Version numbers describe wire and persisted formats independently of release SemVer.
+message EngineCompatibilitySelection { uint32 protocol_version = 1; uint32 artifact_format = 2; }
+message RegisterNodeResponse {
+  LifecycleDecision decision = 1; uint32 heartbeat_interval_ms = 2;
+  // Required only for ACCEPTED. A rejected response cannot carry a selection.
+  EngineCompatibilitySelection selection = 3;
+  RegistrationRejectionReason rejection_reason = 4;
+}
+message HeartbeatRequest {
+  NodeIdentity node = 1; uint64 sequence = 2; IndexerActivity indexer = 3;
+  // A search node's generation of its last accepted readiness report while its readiness still equals that report; otherwise 0.
+  // A current generation renews readiness freshness.
+  uint64 readiness_generation = 4;
+}
+message HeartbeatResponse { LifecycleDecision decision = 1; uint32 heartbeat_interval_ms = 2; }
+message StopNodeRequest { NodeIdentity node = 1; }
+message StopNodeResponse { LifecycleDecision decision = 1; }

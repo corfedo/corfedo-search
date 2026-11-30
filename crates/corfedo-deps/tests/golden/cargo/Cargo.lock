@@ -1,0 +1,47 @@
+version = 4
+
+[[package]]
+name = "app"
+version = "0.1.0"
+dependencies = [
+ "dup 1.0.0 (git+https://example.org/dup#abc)",
+ "rand 0.7.3",
+ "rand 0.8.5",
+ "serde",
+ "unknown",
+]
+
+[[package]]
+name = "dup"
+version = "1.0.0"
+source = "git+https://example.org/dup#abc"
+
+[[package]]
+name = "dup"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6f1d4c6b0dca7c2e3e8f8e9b4fa9f5c5e1fe2c2b5d6b8e5b5a9e4c2c6e3d2a1b"
+
+[[package]]
+name = "forked"
+version = "0.3.0"
+source = "git+https://github.com/org/forked?rev=4c59b707#4c129667b24f3d6a0e9e2d1c8a8b4b3e7f6a1e88"
+
+[[package]]
+name = "local-util"
+version = "0.1.0"
+
+[[package]]
+name = "rand"
+version = "0.7.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+
+[[package]]
+name = "rand"
+version = "0.8.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+
+[[package]]
+name = "serde"
+version = "1.0.193"
+source = "registry+https://github.com/rust-lang/crates.io-index"

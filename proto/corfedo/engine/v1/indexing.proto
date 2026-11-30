@@ -1,0 +1,127 @@
+syntax = "proto3";
+package corfedo.engine.v1;
+option csharp_namespace = "Corfedo.Engine.Protocol.V1";
+
+import "google/protobuf/timestamp.proto";
+import "corfedo/engine/v1/common.proto";
+import "corfedo/engine/v1/indexer.proto";
+
+// Hosted by platform; indexers claim attempts rather than receiving push builds.
+service BuildCoordinator {
+  rpc ClaimBuilds(ClaimBuildsRequest) returns (ClaimBuildsResponse);
+  rpc RenewBuildLease(RenewBuildLeaseRequest) returns (RenewBuildLeaseResponse);
+  rpc ReportBuildProgress(ReportBuildProgressRequest) returns (ReportBuildProgressResponse);
+  rpc CompleteBuild(CompleteBuildRequest) returns (CompleteBuildResponse);
+  rpc ListCachePurges(ListCachePurgesRequest) returns (ListCachePurgesResponse);
+}
+message CloneConfiguration {
+  string url = 1; // https or file; never carries userinfo, query or fragment.
+  optional string fetch_ref = 2; // Fetch hint only; content.source_revision is authoritative.
+  CloneCredential credential = 3; // Absent: anonymous clone.
+}
+// How Git authenticates the clone. The indexer applies it without interpreting the forge.
+message CloneCredential {
+  oneof method {
+    HttpBasicCredential http_basic = 1; // Served to Git by an isolated credential helper; https URLs only.
+  }
+  google.protobuf.Timestamp expires_at = 2; // Absent: usable only while the build lease is held.
+}
+message HttpBasicCredential {
+  string username = 1; // Confidential; never logged.
+  string password = 2; // Secret.
+}
+message ExtractionPolicy {
+  repeated string base_excludes = 1; repeated string exclude_overrides = 2;
+  uint64 max_file_bytes = 3; uint64 max_partition_bytes = 4;
+  // Evidence budgets: exceeding one produces a diagnostic; they never cap the module population.
+  uint32 identifier_budget_per_module = 5; uint32 import_budget_per_module = 6;
+  bool dependencies_enabled = 7;
+  repeated string include_overrides = 8;
+  bool include_dependency_files = 9;
+  // Governs dependency parsing; required, 1 byte to 8 MiB. max_file_bytes governs text inclusion only.
+  uint64 max_dependency_file_bytes = 10;
+  // Detected credentials are replaced with '*' of the same length before anything is extracted or indexed.
+  bool mask_credentials = 11;
+  // Files whose content is kept for reading while only their path is searched. include_overrides make a match
+  // searchable and every exclusion drops it; above max_file_bytes the file keeps a record without content.
+  repeated string stored_patterns = 12;
+  // A text file of at least dense_min_file_bytes is stored, as by stored_patterns, when its long lines make up at least
+  // dense_long_line_percent of its bytes or runs of 100+ base64 characters [A-Za-z0-9+/=] make up at least
+  // dense_encoded_percent of its bytes. include_overrides keep a dense file searchable. 0 turns a signal off;
+  // dense_min_file_bytes 0 turns the rule off. Byte thresholds are at most 32 MiB, the percentages at most 100.
+  uint64 dense_min_file_bytes = 13;
+  // Lines (bytes between '\n', the '\n' not counted) of at least this many bytes count as long; 0 turns the
+  // long-line signal off.
+  uint64 dense_long_line_bytes = 14;
+  uint32 dense_encoded_percent = 15;
+  uint32 dense_long_line_percent = 16;
+}
+// repository_name: the repository's display name, 1 to 256 UTF-8 bytes without control characters.
+message BuildAssignment {
+  ContentIdentity content = 1; Lease lease = 2; CloneConfiguration clone_configuration = 3;
+  ExtractionPolicy policy = 4; string repository_name = 5;
+  string output_backend = 6; string output_key_prefix = 7;
+  uint64 max_output_bytes = 8; // Positive total manifest/member publication budget.
+  // Secret: the workspace's 32-byte HMAC-SHA256 key for credential fingerprints; never logged.
+  bytes credential_fingerprint_key = 9;
+}
+message ClaimBuildsRequest { NodeIdentity node = 1; uint32 available_slots = 2; }
+message ClaimBuildsResponse { repeated BuildAssignment assignments = 1; uint32 retry_after_ms = 2; }
+message AttemptAuthority { NodeIdentity node = 1; BuildAttemptIdentity build = 2; }
+enum LeaseDecision {
+  LEASE_DECISION_UNSPECIFIED = 0;
+  LEASE_DECISION_ACCEPTED = 1;
+  LEASE_DECISION_FENCED = 2;
+  LEASE_DECISION_REVOKED = 3;
+}
+message RenewBuildLeaseRequest { AttemptAuthority authority = 1; }
+message RenewBuildLeaseResponse { LeaseDecision decision = 1; google.protobuf.Timestamp expires_at = 2; }
+message BuildProgress {
+  BuildPhase phase = 1; uint64 files_processed = 2; uint64 bytes_processed = 3;
+  uint64 symbols_extracted = 4; uint64 bytes_uploaded = 5;
+}
+message ReportBuildProgressRequest { AttemptAuthority authority = 1; uint64 sequence = 2; BuildProgress progress = 3; }
+message ReportBuildProgressResponse { LeaseDecision decision = 1; }
+enum BuildFailureKind {
+  BUILD_FAILURE_KIND_UNSPECIFIED = 0;
+  BUILD_FAILURE_KIND_FETCH = 1;
+  BUILD_FAILURE_KIND_EXTRACTION = 2;
+  BUILD_FAILURE_KIND_STORAGE = 3;
+  BUILD_FAILURE_KIND_CANCELLED = 4;
+  BUILD_FAILURE_KIND_RESOURCE_LIMIT = 5;
+  BUILD_FAILURE_KIND_INTERNAL = 6;
+}
+message BuildFailure { BuildFailureKind kind = 1; repeated Diagnostic diagnostics = 2; }
+message CompleteBuildRequest {
+  AttemptAuthority authority = 1;
+  bytes completion_id = 2; // Stable idempotency UUID across durable outbox retries.
+  oneof outcome { ArtifactReference manifest = 3; BuildFailure failure = 4; }
+}
+enum CompletionDecision {
+  COMPLETION_DECISION_UNSPECIFIED = 0;
+  COMPLETION_DECISION_ALREADY_ACCEPTED = 1;
+  COMPLETION_DECISION_FENCED = 2;
+  COMPLETION_DECISION_CONFLICT = 3;
+  COMPLETION_DECISION_RECEIVED = 4; // Durable Control ownership, before validation.
+  COMPLETION_DECISION_REJECTED = 5;
+  COMPLETION_DECISION_REVOKED = 6;
+  COMPLETION_DECISION_FAILURE_RECORDED = 7;
+}
+message CompleteBuildResponse { CompletionDecision decision = 1; }
+// Repository cache entries to delete, in feed order. The feed is the same for every indexer.
+message ListCachePurgesRequest {
+  NodeIdentity node = 1; // Authenticated like the other calls (bound node credential, current incarnation).
+  optional uint64 after_sequence = 2; // The indexer's stored position. Absent: a new cache asking for the current end.
+  uint32 page_size = 3; // Upper bound; the control plane may return fewer.
+}
+message CachePurge {
+  uint64 sequence = 1;
+  bytes tenant_id = 2;
+  optional uint64 repository_id = 3; // Absent: every entry of the tenant.
+}
+message ListCachePurgesResponse {
+  repeated CachePurge purges = 1; // Ordered by sequence, after after_sequence.
+  uint64 latest_sequence = 2; // A new cache stores this as its position.
+  bool position_expired = 3; // The position is older than the retained feed: wipe the whole cache.
+  bool more = 4; // More entries follow; call again right away.
+}

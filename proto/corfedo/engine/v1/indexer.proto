@@ -1,0 +1,21 @@
+syntax = "proto3";
+package corfedo.engine.v1;
+option csharp_namespace = "Corfedo.Engine.Protocol.V1";
+
+import "corfedo/engine/v1/common.proto";
+
+message IndexerCapabilities {
+  uint32 slots = 1; uint64 max_build_memory_bytes = 2;
+  bytes cache_id = 3; // UUID from the cache directory. Empty: no repository cache, and never a preferred cache.
+  uint32 output_revision = 4; // Revision of the build output this indexer produces; see BuildManifest.output_revision.
+}
+enum BuildPhase {
+  BUILD_PHASE_UNSPECIFIED = 0;
+  BUILD_PHASE_FETCHING = 1;
+  BUILD_PHASE_EXTRACTING = 2;
+  BUILD_PHASE_INDEXING = 3;
+  BUILD_PHASE_UPLOADING = 4;
+  BUILD_PHASE_REPORTING = 5;
+}
+message ActiveBuild { BuildAttemptIdentity build = 1; BuildPhase phase = 2; }
+message IndexerActivity { uint32 occupied_slots = 1; repeated ActiveBuild active_builds = 2; }

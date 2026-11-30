@@ -1,0 +1,25 @@
+[package]
+name = "corfedo-module-extract"
+description = "Module metadata from shared source evidence"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+thiserror.workspace = true
+corfedo-model.workspace = true
+corfedo-extract.workspace = true
+corfedo-scoring.workspace = true
+corfedo-tokenizer.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

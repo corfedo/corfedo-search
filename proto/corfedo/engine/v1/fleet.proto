@@ -1,0 +1,62 @@
+syntax = "proto3";
+package corfedo.engine.v1;
+option csharp_namespace = "Corfedo.Engine.Protocol.V1";
+
+import "corfedo/engine/v1/common.proto";
+
+// Hosted by platform; search nodes receive desired state and report exact readiness.
+service EngineFleet {
+  rpc WatchAssignments(WatchAssignmentsRequest) returns (stream AssignmentPart);
+  // One client stream is one readiness report, complete when the stream ends.
+  rpc ReportReadiness(stream ReadinessPart) returns (ReportReadinessResponse);
+}
+message SearchPlacement {
+  ArtifactReference artifact = 1;
+  uint64 assignment_revision = 2; // Durable authority; never a stream offset.
+}
+message WatchAssignmentsRequest { NodeIdentity node = 1; }
+// One part of a node's full desired state. Parts 0..part_count-1 of one snapshot revision arrive in order on one
+// stream, and the set takes effect at its last part. Each part encodes to at most PART_BYTES and each entry, framed,
+// to at most MAX_ENTRY_BYTES.
+message AssignmentPart {
+  NodeIdentity node = 1; uint64 snapshot_revision = 2;
+  uint32 part = 3; uint32 part_count = 4; // 1..=MAX_PARTS, equal on every part of a set.
+  repeated SearchPlacement search = 5;
+}
+// An assembled set; the node's authority record stores it.
+message AssignmentSnapshot {
+  NodeIdentity node = 1;
+  repeated SearchPlacement search = 2;
+  uint64 snapshot_revision = 3; // Durable full desired-state authority, including removals.
+}
+enum PlacementState {
+  PLACEMENT_STATE_UNSPECIFIED = 0;
+  PLACEMENT_STATE_LOADING = 1;
+  PLACEMENT_STATE_READY = 2;
+  PLACEMENT_STATE_FAILED = 3;
+}
+// Readiness echoes the placement's identity, never its reference.
+message ArtifactReadiness {
+  bytes artifact_id = 1; uint64 assignment_revision = 2;
+  PlacementState state = 3; repeated Diagnostic diagnostics = 4;
+}
+// The newest assignment snapshot the node refused. The node keeps the authority of the report's snapshot_revision.
+message AssignmentRefusal { uint64 snapshot_revision = 1; Diagnostic diagnostic = 2; }
+// A full readiness report of the node's accepted snapshot; it is sent as ReadinessParts.
+message ReportReadinessRequest {
+  NodeIdentity node = 1; uint64 snapshot_revision = 2;
+  repeated ArtifactReadiness artifacts = 3;
+  AssignmentRefusal refusal = 4; // Absent once a later snapshot is accepted.
+}
+// One part of a readiness report: its artifacts in order. Each part encodes to at most PART_BYTES.
+message ReadinessPart {
+  NodeIdentity node = 1; uint64 snapshot_revision = 2; // Equal on every part of a report.
+  repeated ArtifactReadiness artifacts = 3;
+  AssignmentRefusal refusal = 4; // First part only.
+}
+// A full report is sent when the node's readiness changes. Heartbeats carry its generation while it still holds.
+message ReportReadinessResponse {
+  bool incarnation_accepted = 1;
+  // Identifies this report when it was accepted for the current incarnation and snapshot revision; otherwise 0.
+  uint64 readiness_generation = 2;
+}

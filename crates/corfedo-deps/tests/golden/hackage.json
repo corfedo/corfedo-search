@@ -1,0 +1,110 @@
+{
+  "schema_version": 1,
+  "files": [
+    {
+      "path": "app.cabal",
+      "ecosystem": "hackage",
+      "kind": "manifest",
+      "format": "cabal",
+      "bytes": 82,
+      "outcome": "parsed",
+      "code": null
+    },
+    {
+      "path": "cabal.project.freeze",
+      "ecosystem": "hackage",
+      "kind": "lockfile",
+      "format": "cabal-freeze",
+      "bytes": 103,
+      "outcome": "parsed",
+      "code": null
+    }
+  ],
+  "packages": [
+    {
+      "file": 1,
+      "ecosystem": "hackage",
+      "namespace": null,
+      "name": "aeson",
+      "version": "2.1.2.1",
+      "location": null,
+      "directory": null,
+      "dep_kind": "runtime",
+      "is_direct": null,
+      "source_kind": null,
+      "source": null,
+      "reference_kind": "version",
+      "reference": null,
+      "contexts": []
+    },
+    {
+      "file": 1,
+      "ecosystem": "hackage",
+      "namespace": null,
+      "name": "text",
+      "version": "2.0.2",
+      "location": null,
+      "directory": null,
+      "dep_kind": "runtime",
+      "is_direct": null,
+      "source_kind": null,
+      "source": null,
+      "reference_kind": "version",
+      "reference": null,
+      "contexts": []
+    },
+    {
+      "file": 1,
+      "ecosystem": "hackage",
+      "namespace": null,
+      "name": "bytestring",
+      "version": "0.11.5.3",
+      "location": null,
+      "directory": null,
+      "dep_kind": "runtime",
+      "is_direct": null,
+      "source_kind": null,
+      "source": null,
+      "reference_kind": "version",
+      "reference": null,
+      "contexts": []
+    }
+  ],
+  "requirements": [
+    {
+      "file": 0,
+      "from": null,
+      "ecosystem": "hackage",
+      "namespace": null,
+      "name": "text",
+      "constraint": "== 2.0.2",
+      "dep_kind": "runtime",
+      "resolved_to": null,
+      "resolution": null,
+      "source_kind": null,
+      "source": null,
+      "reference_kind": null,
+      "reference": null,
+      "context": null,
+      "strength": null,
+      "version": null,
+      "supplied": null,
+      "condition": null,
+      "gap": {
+        "kind": "unsupported_form",
+        "detail": null
+      }
+    }
+  ],
+  "hashes": [],
+  "published": [
+    {
+      "file": 0,
+      "ecosystem": "hackage",
+      "namespace": null,
+      "name": "app",
+      "source": "manifest_name"
+    }
+  ],
+  "contexts": []
+}

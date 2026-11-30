@@ -1,0 +1,6 @@
+[package]
+name = "patched"
+version = "0.9.0"
+
+[dependencies]
+itoa = "1"

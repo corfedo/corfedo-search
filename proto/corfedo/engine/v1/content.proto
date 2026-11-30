@@ -1,0 +1,120 @@
+syntax = "proto3";
+package corfedo.engine.v1;
+option csharp_namespace = "Corfedo.Engine.Protocol.V1";
+
+import "corfedo/engine/v1/common.proto";
+
+// Hosted by Rust search nodes; called by the platform.
+service EngineContent {
+  rpc ReadFile(ReadFileRequest) returns (ReadFileResponse);
+  rpc ListSymbols(ListSymbolsRequest) returns (ListSymbolsResponse);
+  rpc ListTree(ListTreeRequest) returns (ListTreeResponse);
+  rpc ReadChunks(ReadChunksRequest) returns (ReadChunksResponse);
+}
+enum SymbolKind {
+  SYMBOL_KIND_UNSPECIFIED = 0;
+  SYMBOL_KIND_FUNCTION = 1;
+  SYMBOL_KIND_METHOD = 2;
+  SYMBOL_KIND_CLASS = 3;
+  SYMBOL_KIND_INTERFACE = 4;
+  SYMBOL_KIND_STRUCT = 5;
+  SYMBOL_KIND_ENUM = 6;
+  SYMBOL_KIND_VARIABLE = 7;
+  SYMBOL_KIND_CONSTANT = 8;
+  SYMBOL_KIND_TYPE = 9;
+  SYMBOL_KIND_MODULE = 10;
+  SYMBOL_KIND_TRAIT = 11;
+  SYMBOL_KIND_MACRO = 12;
+  SYMBOL_KIND_RESOURCE = 13;
+  SYMBOL_KIND_CONSTRUCTOR = 14;
+  SYMBOL_KIND_PROPERTY = 15;
+  // A block implementing the type it names, such as a Rust impl block; listed symbols only, queries reject it.
+  SYMBOL_KIND_IMPL = 16;
+}
+// A file of an exact build, addressed by its repository path. Every repository path in this protocol (files,
+// directories, tree cursors, diagnostics) is UTF-8 text of 1 to 4096 bytes with "/"-separated components that are not
+// empty, "." or "..", and without control characters; every other character, ":" and "\" included, belongs to the
+// name. Paths are compared byte for byte and never normalized.
+message FileReference { BuildPin build = 1; string path = 2; }
+message SymbolRecord {
+  uint32 ordinal = 1;
+  string name = 2;
+  SymbolKind kind = 3;
+  ByteRange range = 4;
+  optional uint32 parent_ordinal = 5;
+  uint32 start_line = 6; // One-based inclusive lines.
+  uint32 end_line = 7;
+}
+// One-based inclusive lines; end may be start - 1 (empty). An absent end reads to the file end.
+message LineRange { uint32 start = 1; optional uint32 end = 2; }
+message ReadFileRequest {
+  ReadScope scope = 1;
+  FileReference file = 2;
+  // Optional; absent reads from the file start. Both are subject to max_bytes.
+  oneof range { ByteRange bytes = 3; LineRange lines = 4; }
+  uint32 max_bytes = 5; // Required positive bound, capped by server policy.
+}
+message ReadFileResponse {
+  ReadStatus status = 1;
+  FileReference file = 2;
+  string path = 3;
+  string language = 4;
+  bytes content = 5;
+  ByteRange returned_range = 6;
+  uint64 file_size_bytes = 7;
+  bool truncated = 8;
+  // One-based inclusive lines of the returned range: the line containing its first byte and the
+  // line containing its last byte, so a range ending right after a line break ends on that line.
+  // An empty range has end_line = start_line - 1.
+  uint32 start_line = 9;
+  uint32 end_line = 10;
+  // Lines in the file; a final line without a line break counts, an empty file has none.
+  uint32 line_count = 11;
+  // The returned range ends inside a line: neither after a line break nor at the file end.
+  // When max_bytes stops a line or open read, the range ends after the last complete line that
+  // fits; only a first line longer than max_bytes is returned partially.
+  bool last_line_partial = 12;
+  // The file is above the build's file limit and its content is not stored: content is empty and
+  // file_size_bytes is the file's size. Only files that search finds by path alone are kept this way.
+  bool content_omitted = 13;
+}
+message ListSymbolsRequest {
+  ReadScope scope = 1;
+  FileReference file = 2;
+  uint32 page_size = 3;
+  optional bytes continuation = 4; // Bound to scope and immutable file.
+  ExecutionBudget budget = 5;
+}
+message ListSymbolsResponse { ReadStatus status = 1; repeated SymbolRecord symbols = 2; optional bytes continuation = 3; ExecutionSummary execution = 4; }
+message ListTreeRequest {
+  ReadScope scope = 1;
+  BuildPin build = 2; // Exact repository build.
+  string directory = 3; // Empty is repository root; otherwise a relative path.
+  uint32 page_size = 4;
+  optional bytes continuation = 5;
+  ExecutionBudget budget = 6;
+}
+message TreeEntry { string path = 1; bool directory = 2; uint64 size_bytes = 3; }
+message ListTreeResponse {
+  ReadStatus status = 1;
+  // The directory's immediate children: its directories, then its files, each in UTF-8 byte order of the path.
+  repeated TreeEntry entries = 2;
+  optional bytes continuation = 3;
+  ExecutionSummary execution = 4;
+}
+
+message ChunkOptions { uint32 context_lines = 1; uint32 max_chunks = 2; uint32 max_bytes = 3; }
+message SourceChunk {
+  ByteRange range = 1;
+  uint32 start_line = 2; // One-based inclusive lines.
+  uint32 end_line = 3;
+  string content = 4;
+  repeated ByteRange highlights = 5; // Relative to the chunk, in bytes.
+  // A chunk holds whole lines except where a match line longer than its share of the budget is cut
+  // to start shortly before its first match (at most 16 bytes): it then starts after the start or ends
+  // before the end of that line.
+  bool cut_before = 6;
+  bool cut_after = 7;
+}
+message ReadChunksRequest { ReadScope scope = 1; FileReference file = 2; repeated ByteRange spans = 3; ChunkOptions options = 4; ExecutionBudget budget = 5; }
+message ReadChunksResponse { ReadStatus status = 1; repeated SourceChunk chunks = 2; bool truncated = 3; ExecutionSummary execution = 4; }

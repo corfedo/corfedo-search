@@ -1,0 +1,9 @@
+name: Setup
+description: Installs the toolchain
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v5
+    - uses: ./tools/cache
+    - run: pip install -r requirements-dev.lock
+      shell: bash

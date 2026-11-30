@@ -1,0 +1,17 @@
+ref/
+.git/
+target/
+artifacts/
+.local/
+**/bin/
+!crates/*/src/bin/
+**/obj/
+.env*
+.idea/
+.github/
+docs/
+scripts/
+dotnet/
+tests/dotnet/
+Dockerfile
+.dockerignore

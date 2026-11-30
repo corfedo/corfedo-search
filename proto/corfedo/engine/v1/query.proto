@@ -1,0 +1,340 @@
+syntax = "proto3";
+package corfedo.engine.v1;
+option csharp_namespace = "Corfedo.Engine.Protocol.V1";
+import "corfedo/engine/v1/common.proto";
+import "corfedo/engine/v1/content.proto";
+// Hosted by Rust search nodes; called by the platform.
+service EngineQuery {
+  rpc Search(SearchRequest) returns (SearchResponse);
+  // Counts the files a file-match search returns, in continuable steps.
+  rpc Tally(TallyRequest) returns (TallyResponse);
+  rpc Hydrate(HydrateRequest) returns (HydrateResponse);
+  rpc LookupSymbols(SymbolLookupRequest) returns (SymbolLookupResponse);
+  rpc FindUsages(FindUsagesRequest) returns (FindUsagesResponse);
+}
+enum QueryField {
+  QUERY_FIELD_UNSPECIFIED = 0;
+  QUERY_FIELD_CONTENT = 1;
+  QUERY_FIELD_PATH = 2;
+  QUERY_FIELD_FILENAME = 3;
+  QUERY_FIELD_EXTENSION = 4;
+  QUERY_FIELD_SYMBOL_NAME = 5;
+  QUERY_FIELD_LANGUAGE = 6;
+}
+enum CaseMode { CASE_MODE_AUTO = 0; CASE_MODE_YES = 1; CASE_MODE_NO = 2; }
+enum SearchResultType {
+  SEARCH_RESULT_TYPE_UNSPECIFIED = 0;
+  SEARCH_RESULT_TYPE_FILE_MATCH = 1;
+  SEARCH_RESULT_TYPE_FILE_NAME = 2;
+  SEARCH_RESULT_TYPE_REPOSITORY = 3;
+}
+message MatchAllNode {}
+// Bare words as written, single spaces between them; at most 16,384 bytes. The engine analyses
+// the text into terms; a node without terms leaves the tree, and a tree left empty is the invalid
+// query QUERY_ERROR_NO_TERMS. Search pages and tally steps name the texts that left in
+// unsearched_texts.
+// True for a file when a term has evidence in it: a content occurrence at a token start, or a
+// match in a declared name, the path or the file name.
+message TextNode { string text = 1; }
+message BooleanNode { repeated SearchAst children = 1; }
+message NotNode { SearchAst inner = 1; }
+message LiteralNode { string text = 1; optional QueryField field = 2; CaseMode case_mode = 3; }
+message RegexNode {
+  string pattern = 1; optional QueryField field = 2;
+  CaseMode case_mode = 3;
+}
+message TextMatcher { string text = 1; CaseMode case_mode = 2; }
+// Every word starts an identifier token of the name (after a non-alphanumeric byte, at a
+// lowercase-to-uppercase or letter-digit boundary, or at the last capital of an uppercase run
+// before a lowercase letter), compared ASCII case-insensitively. Without `phrase` the words may
+// appear in any order; with it they follow each other, separated only by non-alphanumeric bytes
+// or token boundaries. 1-16 nonempty words of at most 1,024 bytes each.
+message NameWords { repeated string words = 1; bool phrase = 2; }
+message SymbolNameMatcher {
+  oneof matcher {
+    TextMatcher contains = 1; TextMatcher exact_match = 2; TextMatcher regex = 3;
+    NameWords words = 4;
+  }
+}
+// A symbol whose name matches and whose kind is one of `kinds` (any kind when empty) and none of
+// `excluded_kinds`. Kinds are defined values, each listed at most once in each list.
+message SymbolFilter {
+  SymbolNameMatcher name = 1; repeated SymbolKind kinds = 2; repeated SymbolKind excluded_kinds = 3;
+}
+message FilterNode {
+  oneof kind {
+    string path_contains = 1; string path_glob = 2; string path_regex = 3;
+    string language = 4; SymbolKind symbol_kind = 5; SymbolNameMatcher symbol_name = 6;
+    SymbolFilter symbol = 7;
+  }
+}
+// Positive-anchored NOT is permitted only as a direct child of AND.
+// Maximum depth 16, total nodes 1024; shape is checked before conversion.
+message SearchAst {
+  oneof node {
+    MatchAllNode match_all = 1; BooleanNode and_node = 2; BooleanNode or_node = 3;
+    NotNode not_node = 4; LiteralNode literal = 5; TextNode text = 6;
+    RegexNode regex = 7; FilterNode filter = 8;
+  }
+}
+message SearchOptions {
+  uint32 page_size = 1; uint32 snippet_bytes = 2; uint32 max_file_bytes = 3;
+  optional SearchResultType result_type = 4;
+  optional uint32 max_ranges_per_hit = 5; // Omitted: 32; supported: 1..256.
+}
+// A search returns the files for which the query is true, as file-match or file-name results in
+// rank order, or the repositories with such a file in repository ID order. A node is true, false
+// or unknown for a file: a text node is true when one of its terms has evidence in the file; a
+// content literal or regex is unknown for a file whose stored content is larger than
+// max_file_bytes, else whether it occurs; AND is false when a child is false, OR true when a child
+// is true, and either is unknown when a child is unknown and no child decides it; NOT inverts a
+// true or false child. A file is a hit when the query is true; a hit over max_file_bytes has no
+// ranges or excerpt.
+// Files rank by relevance, which comes from the ranking terms (the terms of the text nodes and of
+// the identifier phrases outside a negation), weighted by their inverse document frequency in the
+// file's repository build, the file's traits and the rank of its module in the module ranking of
+// the query's module text over the read scope; then by module rank and position (repository,
+// partition, file). A query without ranking terms ranks by the file's traits alone.
+// The search keeps the best candidates after `after` and checks them in rank order. It commits a
+// rejection when its check ends and a hit when it is added to the page; once the page is full, it
+// checks further candidates until one is a hit. A stop by the work budget, the deadline,
+// cancellation or the response size before the search commits a candidate (the module ranking and
+// the term statistics included) returns `no_progress`; a later stop returns the page so far with
+// `next`.
+// Two deadlines apply. budget.deadline_ms is the step deadline, counted from the node's receipt of
+// the request, so it includes queueing, and capped at the call deadline. A request still waiting
+// for compute at the step deadline fails with DEADLINE_EXCEEDED; a running scan stops at it like
+// at the work budget. The call (gRPC) deadline bounds the whole call: a call still running when it
+// passes fails with DEADLINE_EXCEEDED. A caller sends a step deadline shorter than its call
+// deadline so that a stop at the step deadline returns before the call deadline.
+message SearchRequest {
+  ReadScope scope = 1;
+  SearchAst query = 2;
+  SearchOptions options = 3;
+  ExecutionBudget budget = 4;
+  BuildPins builds = 5; // Required, unique repositories in scope; at most 10,000.
+  bytes after = 6; // An order key of this projection; results strictly after it.
+}
+// Order keys. Every result carries `order`: bytes that compare as unsigned bytes, lowest first,
+// in the order of its projection, so results of any node merge by their keys alone. A caller
+// continues a projection by sending a result's key or a page's `next` back as `after`. The engine
+// defines the layout and checks a key's shape only, since a caller may send a key to a node other
+// than the one that returned it; a key of another projection or layout is invalid. File-match and
+// file-name keys hold the projection byte (1 or 2), i64::MAX - relevance, the module rank (100 for
+// none) and the position, big-endian, in 29 bytes. A repository key holds byte 3 and the
+// repository ID. A key is valid only for the request that returned it, with the same scope, pins,
+// query and options; only `after` and the budget change.
+message RepositoryResult {
+  uint64 repository_id = 1;
+  bytes order = 2;
+}
+// Ranges are in file order. Search orders chunks by their best match (on a declaration's first
+// line with its name, then inside a declaration, then elsewhere) and keeps the best ranges when it
+// truncates them; usages keep chunks in file order. A search hit's ranges are the occurrences of
+// its ranking terms at token starts and of the true content leaves, and the names of the
+// declarations its true symbol-name leaves match.
+message SearchContentMatch {
+  repeated ByteRange ranges = 1; bool ranges_truncated = 2;
+  repeated SourceChunk chunks = 3; bool chunks_truncated = 4;
+}
+message FileSearchResult {
+  FileReference file = 1; uint64 file_length = 2;
+  SearchContentMatch content_match = 3;
+  string language = 4; // The file's language label, as in LanguageTally and ReadFileResponse.
+  bytes order = 5; // The result's order key.
+  FilePosition position = 6; // The pinned file.
+}
+message SearchResult { oneof result { FileSearchResult file = 1; RepositoryResult repository = 2; } }
+// results: in rank order, the first results ranked after the request's `after`; a page may hold
+// none. Counts and facets come from Tally with the same query.
+// result_type: the request's result type.
+// next: the key of the last candidate the search committed, strictly after `after`, to send as
+// `after` for the following page; the page holds every result ranked at or before it. Empty when
+// the search learned that no result follows. A page that holds the last results without the
+// search learning it has a `next`, and the page after it holds no result. A stop names its reason
+// in the execution.
+// unsearched_texts: the texts of the query's text nodes that have no terms and so left the tree,
+// which the search does not search, each as sent, in the order of the tree, once each; empty when
+// every text node has terms. A text node with terms is searched, even when some of its words give
+// none. The same on every page of the query.
+message SearchPage {
+  repeated SearchResult results = 1; ExecutionSummary execution = 2;
+  SearchResultType result_type = 3;
+  bytes next = 4;
+  repeated string unsearched_texts = 5;
+}
+message MissingSearchBuilds {}
+// A step that stopped without advancing, so it has no results and no `next` that advances: a
+// search stopped before it committed a candidate, or a tally step stopped before it passed the
+// request's `after`.
+// reason: the first of CANCELLED, DEADLINE, WORK_LIMIT and OUTPUT_TRUNCATED among the execution's
+// partial reasons. execution: the step's work and every partial reason it reached.
+message NoSearchProgress {
+  PartialReason reason = 1; ExecutionSummary execution = 2;
+}
+// Why a query cannot run; the same on every node for the same query.
+enum QueryError {
+  QUERY_ERROR_UNSPECIFIED = 0;
+  // The tree is nested deeper than 16 levels.
+  QUERY_ERROR_TOO_DEEP = 1;
+  // The tree has more than 1,024 nodes.
+  QUERY_ERROR_TOO_MANY_NODES = 2;
+  // The query has more than 64 distinct regular expressions and globs.
+  QUERY_ERROR_TOO_MANY_PATTERNS = 3;
+  // The texts and patterns of the query exceed 65,536 bytes together.
+  QUERY_ERROR_TOO_MUCH_TEXT = 4;
+  // An AND or OR has no children.
+  QUERY_ERROR_EMPTY_GROUP = 5;
+  // A NOT is not the child of an AND with a positive child.
+  QUERY_ERROR_UNANCHORED_NOT = 6;
+  // A literal, pattern, path, language or name is empty.
+  QUERY_ERROR_EMPTY_LEAF = 7;
+  // A text exceeds 16,384 bytes, a literal, path, language or name 1,024, or a pattern 256.
+  QUERY_ERROR_TOO_LONG = 8;
+  // A regular expression does not parse, can match invalid UTF-8 or exceeds the program limits.
+  QUERY_ERROR_INVALID_REGEX = 9;
+  // A path glob does not parse.
+  QUERY_ERROR_INVALID_GLOB = 10;
+  // A regular expression targets the extension or language field.
+  QUERY_ERROR_UNSUPPORTED_FIELD = 11;
+  // A name-words matcher has no words or more than 16.
+  QUERY_ERROR_NAME_WORD_COUNT = 12;
+  // Every text of the query consists of words of fewer than three characters or of common words,
+  // which are not searched; quoting matches them exactly.
+  QUERY_ERROR_NO_TERMS = 13;
+  // The texts and identifier phrases give more than 128 terms, 4,096 bytes of terms or a term
+  // with more than 8 variants.
+  QUERY_ERROR_TOO_MANY_TERMS = 14;
+}
+// The request's query is not one the engine runs: the tree of Search and Tally, the name matcher or
+// path_regex of LookupSymbols, the path_regex of FindUsages. No work was done.
+message InvalidQuery { QueryError reason = 1; }
+message SearchResponse {
+  oneof result {
+    SearchPage page = 1; MissingSearchBuilds missing_builds = 2;
+    NoSearchProgress no_progress = 3; InvalidQuery invalid_query = 4;
+  }
+}
+// A tally counts the files a file-match search of the same scope, build pins, query and
+// max_file_bytes returns, per repository and per language label. A step counts the files after
+// `after` up to and including its `next`; the caller adds the steps up, sending each `next` back
+// as `after`, and the tally is complete when `next` is empty. The work budget, the step deadline,
+// cancellation or the response size end a step with a `next` it continues from; a step that stops
+// before passing `after` returns `no_progress`. The two deadlines apply as for Search.
+message TallyRequest {
+  ReadScope scope = 1;
+  SearchAst query = 2; // Required.
+  uint32 max_file_bytes = 3; // As in SearchOptions.
+  ExecutionBudget budget = 4;
+  BuildPins builds = 5; // Required, unique repositories in scope; at most 10,000.
+  // A tally key, a step's `next`; files strictly after it. Search order keys and tally keys are
+  // not interchangeable: a search order key is invalid here, and a tally key is invalid as a
+  // search's `after`.
+  bytes after = 6;
+}
+message RepositoryTally { uint64 repository_id = 1; uint64 files = 2; }
+// language: the file language label, as in FileSearchResult.
+message LanguageTally { string language = 1; uint64 files = 2; }
+// files: the files matched after the request's `after` up to and including `next`.
+// repositories: per repository with a file in the step, by ascending ID.
+// languages: per file language label, in ascending byte order of the label.
+// next: the tally key up to which every file is counted, strictly after `after`; empty when the
+// step reached the end of the scope, so the tally is complete. A nonempty `next` comes with the
+// stop's partial reason in the execution.
+// next_repository_id: with a nonempty `next`, the repository `next` lies in; 0 otherwise. A tally
+// takes the pinned repositories by ascending ID, so every one with a lower ID is counted
+// completely and none with a higher ID is counted.
+// unsearched_texts: as in SearchPage; the same in every step of the tally.
+message TallyStep {
+  uint64 files = 1;
+  repeated RepositoryTally repositories = 2;
+  repeated LanguageTally languages = 3;
+  bytes next = 4;
+  ExecutionSummary execution = 5;
+  uint64 next_repository_id = 6;
+  repeated string unsearched_texts = 7;
+}
+message TallyResponse {
+  oneof result {
+    TallyStep step = 1; MissingSearchBuilds missing_builds = 2; NoSearchProgress no_progress = 3;
+    InvalidQuery invalid_query = 4;
+  }
+}
+message HydrateTarget { FilePosition file = 1; ByteRange range = 2; optional uint32 symbol_ordinal = 3; }
+message HydrateRequest { ReadScope scope = 1; BuildPins builds = 2; repeated HydrateTarget targets = 3; uint32 snippet_bytes = 4; ExecutionBudget budget = 5; }
+// Exactly one result per target, in input order, including failures. At most 1,000 targets.
+// language: the file's language label, as in FileSearchResult; set with path.
+message HydratedMatch { ReadStatus status = 1; HydrateTarget target = 2; string path = 3; string snippet = 4; SymbolRecord symbol = 5; string language = 6; }
+message HydrateResponse { repeated HydratedMatch matches = 1; ExecutionSummary execution = 2; }
+// Declaration lookup preserves one name/kind predicate on the same declaration. Hits are in the
+// order of their order keys; a page holds the first page_size hits strictly after `after`.
+message SymbolLookupRequest {
+  ReadScope scope = 1; BuildPins builds = 2; SymbolNameMatcher name = 3;
+  optional SymbolKind kind = 4; optional string path_regex = 5;
+  uint32 page_size = 6; uint32 max_file_bytes = 7; ExecutionBudget budget = 8;
+  optional string language = 9; // Declarations in files of this language label only.
+  // The order key of a hit of an earlier page of the same lookup; the page holds the hits strictly
+  // after it. Empty for the first page. A key that is not a declaration order key (projection byte
+  // 5, 29 bytes) is INVALID_ARGUMENT.
+  bytes after = 10;
+}
+message SymbolLookupHit {
+  HydrateTarget target = 1;
+  bytes order = 2; // The hit's order key.
+}
+message RepositoryDeclarations { uint64 repository_id = 1; uint64 declarations = 2; }
+// language: the file language label, as in FileSearchResult.
+message LanguageDeclarations { string language = 1; uint64 declarations = 2; }
+// The declarations a lookup matches in its whole scope, independent of `after`: in total, per
+// repository with one (by ascending ID) and per file language label (in ascending byte order of
+// the label). Exact when the page's execution is complete, so every complete page of a lookup has
+// the same totals; lower bounds otherwise.
+message DeclarationTotals {
+  uint64 declarations = 1;
+  repeated RepositoryDeclarations repositories = 2;
+  repeated LanguageDeclarations languages = 3;
+}
+// has_more: hits follow the page's last hit, and nothing stopped the lookup. A page that the work
+// budget, the deadline, cancellation or the response size stopped keeps the hits it has, names the
+// stop in its execution and has has_more false. A skipped file or an unavailable artifact is no
+// stop: the pages continue past it.
+message SymbolLookupPage {
+  repeated SymbolLookupHit hits = 1; DeclarationTotals totals = 2; ExecutionSummary execution = 3;
+  bool has_more = 4;
+}
+// A name matcher or path_regex the engine does not run, as a SymbolNameMatcher filter and a
+// case-sensitive path regex of a search would not run, is invalid_query.
+message SymbolLookupResponse {
+  oneof result {
+    SymbolLookupPage page = 1; MissingSearchBuilds missing_builds = 2; InvalidQuery invalid_query = 3;
+  }
+}
+// Uses of one identifier: whole identifier tokens of name in code, outside comments and strings and
+// other than a declaration's name, in files of a language the engine parses. Files are scanned in
+// position order (repository, partition, file); a page ends once page_size files have uses.
+message FindUsagesRequest {
+  ReadScope scope = 1; BuildPins builds = 2;
+  string name = 3; // Case-sensitive; letters, digits, _ and $, not starting with a digit; at most 256 bytes.
+  optional string path_regex = 4; // Files whose path matches, case-sensitively.
+  optional string language = 5; // Files of this language label only.
+  uint32 page_size = 6; uint32 snippet_bytes = 7; uint32 max_file_bytes = 8;
+  optional uint32 max_ranges_per_hit = 9; // Omitted: 32; supported: 1..256.
+  ExecutionBudget budget = 10;
+  bytes after = 11; // An order key of a usage result or next; files strictly after it.
+}
+// Results are in file position order; their ranges are the uses.
+// next: the order key of the last file examined when the scan stopped before the end of the scope
+// (a full page or an exhausted budget), or the request's after when it stopped before examining a
+// file; the next page continues after it. Empty at the end, and when a first page stops before its
+// first file (the execution is then partial).
+message FindUsagesPage {
+  repeated FileSearchResult results = 1; ExecutionSummary execution = 2;
+  bytes next = 3;
+}
+// A path_regex the engine does not run, as a case-sensitive path regex of a search would not run, is
+// invalid_query. A name that is not an identifier as defined above is INVALID_ARGUMENT.
+message FindUsagesResponse {
+  oneof result {
+    FindUsagesPage page = 1; MissingSearchBuilds missing_builds = 2; InvalidQuery invalid_query = 3;
+  }
+}

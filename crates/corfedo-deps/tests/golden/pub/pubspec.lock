@@ -1,0 +1,27 @@
+packages:
+  http:
+    dependency: "direct main"
+    description:
+      name: http
+      sha256: abc123
+      url: "https://pub.dev"
+    source: hosted
+    version: "1.1.2"
+  test:
+    dependency: "direct dev"
+    description:
+      name: test
+      sha256: def456
+      url: "https://pub.dev"
+    source: hosted
+    version: "1.24.9"
+  collection:
+    dependency: transitive
+    description:
+      name: collection
+      sha256: ghi789
+      url: "https://pub.dev"
+    source: hosted
+    version: "1.18.0"
+sdks:
+  dart: ">=3.2.0 <4.0.0"

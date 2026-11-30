@@ -1,0 +1,444 @@
+{
+  "queries": [
+    {
+      "count": 5,
+      "expected": [
+        "acme/payments src/charge",
+        "acme/payments tests/charge",
+        "acme/payments src/ledger",
+        "other/search-engine crates/index",
+        "acme/storefront app/cart"
+      ],
+      "text": "charge refund"
+    },
+    {
+      "count": 2,
+      "expected": [
+        "acme/storefront app/auth",
+        "acme/payments src/webhook"
+      ],
+      "text": "verify token"
+    },
+    {
+      "count": 2,
+      "expected": [
+        "acme/storefront app/auth",
+        "acme/payments src/webhook"
+      ],
+      "text": "auth"
+    },
+    {
+      "count": 5,
+      "expected": [
+        "acme/payments tests/charge",
+        "acme/payments src/charge",
+        "acme/payments src/ledger",
+        "other/search-engine crates/index",
+        "acme/storefront app/cart"
+      ],
+      "text": "test charge"
+    },
+    {
+      "count": 1,
+      "expected": [
+        "other/search-engine crates/index"
+      ],
+      "text": "index writer"
+    },
+    {
+      "count": 10,
+      "expected": [
+        "acme/storefront app/handlers/h8",
+        "acme/storefront app/handlers/h7",
+        "acme/storefront app/handlers/h6",
+        "acme/storefront app/handlers/h5",
+        "acme/storefront app/handlers/h4",
+        "acme/storefront app/handlers/h3",
+        "acme/storefront app/handlers/h2",
+        "acme/payments src/webhook",
+        "acme/storefront app/handlers/h1",
+        "acme/storefront app/handlers/h0"
+      ],
+      "text": "handler"
+    }
+  ],
+  "repositories": [
+    {
+      "id": 1,
+      "modules": [
+        {
+          "category": "source",
+          "concepts": [
+            [
+              "payments",
+              900
+            ]
+          ],
+          "filenames": [
+            "charge.rs",
+            "refund.rs"
+          ],
+          "identifiers": [
+            [
+              "ChargeRequest",
+              4
+            ],
+            [
+              "refund_payment",
+              2
+            ]
+          ],
+          "import_terms": [
+            "stripe",
+            "client"
+          ],
+          "imports": [
+            "stripe.client"
+          ],
+          "path": "src/charge",
+          "quality": 800
+        },
+        {
+          "category": "source",
+          "concepts": [],
+          "filenames": [
+            "ledger.rs"
+          ],
+          "identifiers": [
+            [
+              "LedgerEntry",
+              3
+            ],
+            [
+              "post_charge",
+              1
+            ]
+          ],
+          "import_terms": [],
+          "imports": [],
+          "path": "src/ledger",
+          "quality": 500
+        },
+        {
+          "category": "source",
+          "concepts": [
+            [
+              "auth",
+              700
+            ]
+          ],
+          "filenames": [
+            "webhook.rs",
+            "handler.rs"
+          ],
+          "identifiers": [
+            [
+              "WebhookHandler",
+              2
+            ],
+            [
+              "verify_signature",
+              1
+            ]
+          ],
+          "import_terms": [
+            "hmac"
+          ],
+          "imports": [
+            "hmac"
+          ],
+          "path": "src/webhook",
+          "quality": 600
+        },
+        {
+          "category": "tests",
+          "concepts": [],
+          "filenames": [
+            "charge_test.rs"
+          ],
+          "identifiers": [
+            [
+              "test_charge",
+              5
+            ],
+            [
+              "ChargeRequest",
+              1
+            ]
+          ],
+          "import_terms": [],
+          "imports": [],
+          "path": "tests/charge",
+          "quality": 300
+        }
+      ],
+      "name": "acme/payments"
+    },
+    {
+      "id": 2,
+      "modules": [
+        {
+          "category": "source",
+          "concepts": [
+            [
+              "auth",
+              950
+            ]
+          ],
+          "filenames": [
+            "login.ts"
+          ],
+          "identifiers": [
+            [
+              "LoginForm",
+              2
+            ],
+            [
+              "verifyToken",
+              2
+            ]
+          ],
+          "import_terms": [],
+          "imports": [],
+          "path": "app/auth",
+          "quality": 650
+        },
+        {
+          "category": "source",
+          "concepts": [],
+          "filenames": [
+            "cart.ts",
+            "checkout.ts"
+          ],
+          "identifiers": [
+            [
+              "CartItem",
+              6
+            ],
+            [
+              "checkout",
+              3
+            ],
+            [
+              "charge",
+              1
+            ]
+          ],
+          "import_terms": [
+            "acme",
+            "payments"
+          ],
+          "imports": [
+            "acme.payments"
+          ],
+          "path": "app/cart",
+          "quality": 700
+        },
+        {
+          "category": "source",
+          "concepts": [],
+          "filenames": [
+            "handler.ts"
+          ],
+          "identifiers": [
+            [
+              "RouteHandler",
+              1
+            ]
+          ],
+          "import_terms": [],
+          "imports": [],
+          "path": "app/handlers/h0",
+          "quality": 0
+        },
+        {
+          "category": "source",
+          "concepts": [],
+          "filenames": [
+            "handler.ts"
+          ],
+          "identifiers": [
+            [
+              "RouteHandler",
+              2
+            ]
+          ],
+          "import_terms": [],
+          "imports": [],
+          "path": "app/handlers/h1",
+          "quality": 100
+        },
+        {
+          "category": "source",
+          "concepts": [],
+          "filenames": [
+            "handler.ts"
+          ],
+          "identifiers": [
+            [
+              "RouteHandler",
+              3
+            ]
+          ],
+          "import_terms": [],
+          "imports": [],
+          "path": "app/handlers/h2",
+          "quality": 200
+        },
+        {
+          "category": "source",
+          "concepts": [],
+          "filenames": [
+            "handler.ts"
+          ],
+          "identifiers": [
+            [
+              "RouteHandler",
+              4
+            ]
+          ],
+          "import_terms": [],
+          "imports": [],
+          "path": "app/handlers/h3",
+          "quality": 300
+        },
+        {
+          "category": "source",
+          "concepts": [],
+          "filenames": [
+            "handler.ts"
+          ],
+          "identifiers": [
+            [
+              "RouteHandler",
+              5
+            ]
+          ],
+          "import_terms": [],
+          "imports": [],
+          "path": "app/handlers/h4",
+          "quality": 400
+        },
+        {
+          "category": "source",
+          "concepts": [],
+          "filenames": [
+            "handler.ts"
+          ],
+          "identifiers": [
+            [
+              "RouteHandler",
+              6
+            ]
+          ],
+          "import_terms": [],
+          "imports": [],
+          "path": "app/handlers/h5",
+          "quality": 500
+        },
+        {
+          "category": "source",
+          "concepts": [],
+          "filenames": [
+            "handler.ts"
+          ],
+          "identifiers": [
+            [
+              "RouteHandler",
+              7
+            ]
+          ],
+          "import_terms": [],
+          "imports": [],
+          "path": "app/handlers/h6",
+          "quality": 600
+        },
+        {
+          "category": "source",
+          "concepts": [],
+          "filenames": [
+            "handler.ts"
+          ],
+          "identifiers": [
+            [
+              "RouteHandler",
+              8
+            ]
+          ],
+          "import_terms": [],
+          "imports": [],
+          "path": "app/handlers/h7",
+          "quality": 700
+        },
+        {
+          "category": "source",
+          "concepts": [],
+          "filenames": [
+            "handler.ts"
+          ],
+          "identifiers": [
+            [
+              "RouteHandler",
+              9
+            ]
+          ],
+          "import_terms": [],
+          "imports": [],
+          "path": "app/handlers/h8",
+          "quality": 800
+        }
+      ],
+      "name": "acme/storefront"
+    },
+    {
+      "id": 3,
+      "modules": [
+        {
+          "category": "source",
+          "concepts": [],
+          "filenames": [
+            "index.rs"
+          ],
+          "identifiers": [
+            [
+              "IndexWriter",
+              5
+            ],
+            [
+              "charge_budget",
+              1
+            ]
+          ],
+          "import_terms": [],
+          "imports": [],
+          "path": "crates/index",
+          "quality": 900
+        },
+        {
+          "category": "source",
+          "concepts": [
+            [
+              "search",
+              800
+            ]
+          ],
+          "filenames": [
+            "query.rs",
+            "parser.rs"
+          ],
+          "identifiers": [
+            [
+              "QueryParser",
+              3
+            ]
+          ],
+          "import_terms": [],
+          "imports": [],
+          "path": "crates/query",
+          "quality": 900
+        }
+      ],
+      "name": "other/search-engine"
+    }
+  ]
+}

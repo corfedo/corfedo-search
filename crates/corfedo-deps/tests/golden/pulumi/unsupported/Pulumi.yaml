@@ -1,0 +1,10 @@
+name: parameterized
+runtime: python
+packages:
+  networking: https://github.com/acme/networking@v1.0.0
+  random:
+    source: terraform-provider
+    version: 1.4.0
+    parameters:
+      - hashicorp/random
+      - 3.7.1

@@ -1,0 +1,5 @@
+# Release pipeline settings.
+registry: ghcr.io/example/orders
+github_token: @@github-pat@@
+signing_key: |
+@@private-key@@

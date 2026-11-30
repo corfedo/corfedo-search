@@ -1,0 +1,47 @@
+[
+  {
+    "repository": 1,
+    "path": "src/IChatClient.cs",
+    "content": "IChatClient\nclient.call();\n"
+  },
+  {
+    "repository": 1,
+    "path": "src/separate.cs",
+    "content": "call\nclient\n"
+  },
+  {
+    "repository": 1,
+    "path": "tests/Case.cs",
+    "content": "CLIENT\n"
+  },
+  {
+    "repository": 1,
+    "path": "src/client_empty.cs",
+    "content": ""
+  },
+  {
+    "repository": 1,
+    "path": "src/trigrams.txt",
+    "content": "cli lie ien ent\n"
+  },
+  {
+    "repository": 1,
+    "path": "src/space.txt",
+    "content": "client call\n"
+  },
+  {
+    "repository": 2,
+    "path": "src/client.cs",
+    "content": "client\n"
+  },
+  {
+    "repository": 2,
+    "path": "src/call.cs",
+    "content": "call\n"
+  },
+  {
+    "repository": 3,
+    "path": "src/empty.txt",
+    "content": ""
+  }
+]

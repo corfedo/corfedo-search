@@ -1,0 +1,244 @@
+{
+  "schema_version": 1,
+  "files": [
+    {
+      "path": "build.gradle",
+      "ecosystem": "gradle",
+      "kind": "manifest",
+      "format": "gradle-build",
+      "bytes": 221,
+      "outcome": "parsed",
+      "code": null
+    },
+    {
+      "path": "gradle/libs.versions.toml",
+      "ecosystem": "gradle",
+      "kind": "versions",
+      "format": "gradle-version-catalog",
+      "bytes": 110,
+      "outcome": "parsed",
+      "code": null
+    },
+    {
+      "path": "gradle.lockfile",
+      "ecosystem": "gradle",
+      "kind": "lockfile",
+      "format": "gradle-lockfile",
+      "bytes": 257,
+      "outcome": "parsed",
+      "code": null
+    }
+  ],
+  "packages": [
+    {
+      "file": 2,
+      "ecosystem": "gradle",
+      "namespace": "com.google.guava",
+      "name": "com.google.guava:guava",
+      "version": "32.1.3-jre",
+      "location": null,
+      "directory": null,
+      "dep_kind": "runtime",
+      "is_direct": null,
+      "source_kind": null,
+      "source": null,
+      "reference_kind": "version",
+      "reference": null,
+      "contexts": [
+        3,
+        4
+      ]
+    },
+    {
+      "file": 2,
+      "ecosystem": "gradle",
+      "namespace": "org.slf4j",
+      "name": "org.slf4j:slf4j-api",
+      "version": "2.0.9",
+      "location": null,
+      "directory": null,
+      "dep_kind": "runtime",
+      "is_direct": null,
+      "source_kind": null,
+      "source": null,
+      "reference_kind": "version",
+      "reference": null,
+      "contexts": [
+        3,
+        4
+      ]
+    },
+    {
+      "file": 2,
+      "ecosystem": "gradle",
+      "namespace": "junit",
+      "name": "junit:junit",
+      "version": "4.13.2",
+      "location": null,
+      "directory": null,
+      "dep_kind": "runtime",
+      "is_direct": null,
+      "source_kind": null,
+      "source": null,
+      "reference_kind": "version",
+      "reference": null,
+      "contexts": [
+        5,
+        6
+      ]
+    }
+  ],
+  "requirements": [
+    {
+      "file": 0,
+      "from": null,
+      "ecosystem": "gradle",
+      "namespace": "org.lib",
+      "name": "org.lib:core",
+      "constraint": "1.2.3",
+      "dep_kind": "runtime",
+      "resolved_to": null,
+      "resolution": null,
+      "source_kind": null,
+      "source": null,
+      "reference_kind": "range",
+      "reference": null,
+      "context": 0,
+      "strength": "minimum",
+      "version": "1.2.3",
+      "supplied": null,
+      "condition": null,
+      "gap": null
+    },
+    {
+      "file": 0,
+      "from": null,
+      "ecosystem": "gradle",
+      "namespace": "org.lib",
+      "name": "org.lib:extra",
+      "constraint": "${extraVersion}",
+      "dep_kind": "runtime",
+      "resolved_to": null,
+      "resolution": null,
+      "source_kind": null,
+      "source": null,
+      "reference_kind": null,
+      "reference": null,
+      "context": 0,
+      "strength": null,
+      "version": null,
+      "supplied": null,
+      "condition": null,
+      "gap": {
+        "kind": "unresolved_property",
+        "detail": "extraVersion"
+      }
+    },
+    {
+      "file": 0,
+      "from": null,
+      "ecosystem": "gradle",
+      "namespace": "org.slf4j",
+      "name": "org.slf4j:slf4j-api",
+      "constraint": "",
+      "dep_kind": "runtime",
+      "resolved_to": null,
+      "resolution": null,
+      "source_kind": null,
+      "source": null,
+      "reference_kind": "range",
+      "reference": null,
+      "context": 0,
+      "strength": "minimum",
+      "version": "2.0.9",
+      "supplied": {
+        "value": "2.0.9",
+        "path": "gradle/libs.versions.toml",
+        "property": "slf4j"
+      },
+      "condition": null,
+      "gap": null
+    },
+    {
+      "file": 0,
+      "from": null,
+      "ecosystem": "gradle",
+      "namespace": "junit",
+      "name": "junit:junit",
+      "constraint": "4.13.2",
+      "dep_kind": "dev",
+      "resolved_to": null,
+      "resolution": null,
+      "source_kind": null,
+      "source": null,
+      "reference_kind": "range",
+      "reference": null,
+      "context": 1,
+      "strength": "minimum",
+      "version": "4.13.2",
+      "supplied": null,
+      "condition": null,
+      "gap": null
+    },
+    {
+      "file": 0,
+      "from": null,
+      "ecosystem": "gradle",
+      "namespace": "org.lib",
+      "name": "org.lib:optional",
+      "constraint": "2.0",
+      "dep_kind": null,
+      "resolved_to": null,
+      "resolution": null,
+      "source_kind": null,
+      "source": null,
+      "reference_kind": "range",
+      "reference": null,
+      "context": 2,
+      "strength": "minimum",
+      "version": "2.0",
+      "supplied": null,
+      "condition": null,
+      "gap": null
+    }
+  ],
+  "hashes": [],
+  "published": [],
+  "contexts": [
+    {
+      "file": 0,
+      "name": "implementation",
+      "refines": null
+    },
+    {
+      "file": 0,
+      "name": "testImplementation",
+      "refines": null
+    },
+    {
+      "file": 0,
+      "name": "optional",
+      "refines": null
+    },
+    {
+      "file": 2,
+      "name": "compileClasspath",
+      "refines": null
+    },
+    {
+      "file": 2,
+      "name": "runtimeClasspath",
+      "refines": null
+    },
+    {
+      "file": 2,
+      "name": "testCompileClasspath",
+      "refines": null
+    },
+    {
+      "file": 2,
+      "name": "testRuntimeClasspath",
+      "refines": null
+    }
+  ]
+}

@@ -1,0 +1,9 @@
+[package]
+name = "core"
+version.workspace = true
+
+[dependencies]
+serde = "1"
+macros = { workspace = true }
+json = { workspace = true }
+patched = { path = "../../../vendor/patched" }

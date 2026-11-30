@@ -1,0 +1,29 @@
+[package]
+name = "corfedo-deps"
+description = "Declared and installed package dependency evidence"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+toml = "0.8"
+serde_json.workspace = true
+serde.workspace = true
+regex.workspace = true
+thiserror.workspace = true
+globset.workspace = true
+serde_yml = "0.0.12"
+url.workspace = true
+quick-xml = { version = "0.40", features = ["serialize"] }
+tree-sitter = "0.26"
+tree-sitter-python = "0.23"
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

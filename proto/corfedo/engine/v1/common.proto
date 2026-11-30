@@ -1,0 +1,104 @@
+syntax = "proto3";
+package corfedo.engine.v1;
+option csharp_namespace = "Corfedo.Engine.Protocol.V1";
+
+import "google/protobuf/timestamp.proto";
+
+// All UUIDs are exactly 16 non-nil bytes in RFC 4122 (big-endian) order.
+message BuildAttemptIdentity { bytes build_id = 1; uint32 attempt = 2; }
+message NodeIdentity { string node_id = 1; bytes incarnation = 2; }
+message ContentIdentity {
+  bytes tenant_id = 1;
+  uint64 repository_id = 2; // Nonzero; the sole repository identifier.
+  BuildAttemptIdentity build = 3;
+  string source_revision = 4; // Exact lowercase Git object ID (40 or 64 hex digits).
+}
+message Partition { uint32 ordinal = 1; uint32 count = 2; } // ordinal < count; count > 0.
+enum ArtifactKind {
+  ARTIFACT_KIND_UNSPECIFIED = 0;
+  ARTIFACT_KIND_SHARD = 1;
+  ARTIFACT_KIND_DEPENDENCIES = 2;
+  ARTIFACT_KIND_BUILD_MANIFEST = 3;
+  ARTIFACT_KIND_CREDENTIALS = 4;
+}
+message StorageLocation {
+  string backend = 1; // Configured backend name; never credentials or arbitrary URLs.
+  string key = 2; // Root-relative component-validated object key.
+}
+message ArtifactReference {
+  bytes artifact_id = 1;
+  ContentIdentity content = 2;
+  ArtifactKind kind = 3;
+  uint32 format_version = 4;
+  Partition partition = 5; // Present exactly for SHARD artifacts.
+  bytes sha256 = 6; // Exactly 32 bytes.
+  uint64 size_bytes = 7;
+  StorageLocation location = 8;
+  // Managed memory a search node retains for the loaded artifact: for a shard its reader and one-shard superindex segment,
+  // and for a build's partition 0 also twice its share of the module index. Zero for other kinds.
+  uint64 resident_bytes = 9;
+}
+message BuildPin { uint64 repository_id = 1; BuildAttemptIdentity build = 2; }
+// Exact builds, one per repository, as three lists of equal length: the i-th build is
+// repository_ids[i] with the 16-byte build ID at build_ids[16*i..16*i+16] and attempts[i].
+message BuildPins { repeated uint64 repository_ids = 1; bytes build_ids = 2; repeated uint32 attempts = 3; }
+// Relative to the BuildPin of repository_id in the same request or reference.
+message FilePosition { uint64 repository_id = 1; uint32 partition = 2; uint32 file_ordinal = 3; }
+// Platform resolves ACLs. Empty repository_ids denies all read operations.
+message ReadScope { bytes tenant_id = 1; repeated uint64 repository_ids = 2; }
+message ByteRange { uint64 start = 1; uint64 end = 2; } // Half-open byte offsets.
+message Diagnostic { string code = 1; string message = 2; optional string path = 3; }
+message DiagnosticCount { string code = 1; uint64 count = 2; } // count > 0.
+enum DatasetStatus {
+  DATASET_STATUS_UNSPECIFIED = 0;
+  DATASET_STATUS_DISABLED = 1;
+  DATASET_STATUS_COMPLETE = 2;
+  DATASET_STATUS_EMPTY = 3; // Enabled, successfully encoded empty dataset.
+}
+// All partitions and enabled datasets must exist before publishing this manifest.
+message BuildManifest {
+  ContentIdentity content = 1;
+  repeated ArtifactReference artifacts = 2;
+  DatasetStatus dependencies = 3;
+  // The build's diagnostics counted per code, in strictly increasing code order. Per-file diagnostics are not listed, so
+  // the manifest's size does not grow with the repository.
+  repeated DiagnosticCount diagnostic_counts = 4;
+  google.protobuf.Timestamp committed_at = 5; // Committer date of the source revision, whole seconds.
+  DatasetStatus credentials = 6; // Complete or empty: every build detects credentials.
+  // Revision of the output that produced this build. It changes only when the same commit and inputs build to
+  // different artifacts.
+  uint32 output_revision = 7;
+}
+message ExecutionBudget {
+  uint32 deadline_ms = 1;
+  uint64 max_work_units = 2; // Shared across the request, including fan-out.
+}
+enum PartialReason {
+  PARTIAL_REASON_UNSPECIFIED = 0;
+  PARTIAL_REASON_DEADLINE = 1;
+  PARTIAL_REASON_WORK_LIMIT = 2;
+  PARTIAL_REASON_UNAVAILABLE_ARTIFACT = 3;
+  PARTIAL_REASON_CANCELLED = 4;
+  PARTIAL_REASON_FILE_POLICY_SKIP = 5;
+  PARTIAL_REASON_OUTPUT_TRUNCATED = 6;
+}
+message ExecutionSummary {
+  uint64 work_units = 1;
+  uint64 artifacts_examined = 2;
+  uint64 retained_results = 3; // Peak bounded candidate retention.
+  repeated PartialReason partial_reasons = 4; // Empty means complete execution.
+  uint64 queue_us = 5; // Compute admission wait plus blocking-thread start on the node.
+  uint64 compute_us = 6; // Run time of the request's compute closure on the node.
+}
+enum ReadStatus {
+  READ_STATUS_UNSPECIFIED = 0;
+  READ_STATUS_FOUND = 1;
+  READ_STATUS_NOT_FOUND = 2; // No file at the path in the pinned build.
+  READ_STATUS_STALE_PIN = 3;
+  READ_STATUS_UNAVAILABLE = 4;
+  READ_STATUS_OUT_OF_SCOPE = 5;
+  READ_STATUS_INVALID_REFERENCE = 6;
+}
+message Lease {
+  google.protobuf.Timestamp expires_at = 1;
+}

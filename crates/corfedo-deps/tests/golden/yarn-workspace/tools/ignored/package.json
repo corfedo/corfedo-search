@@ -1,0 +1,4 @@
+{
+  "name": "ignored",
+  "dependencies": { "chalk": "^5.0.0" }
+}

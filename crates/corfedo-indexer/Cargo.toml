@@ -1,0 +1,41 @@
+[package]
+name = "corfedo-indexer"
+description = "Deterministic partitioned local artifact builds"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+corfedo-model.workspace = true
+corfedo-extract.workspace = true
+corfedo-deps.workspace = true
+corfedo-module-extract.workspace = true
+corfedo-discovery.workspace = true
+corfedo-shard.workspace = true
+cap-std.workspace = true
+globset.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hmac.workspace = true
+aho-corasick.workspace = true
+uuid = { workspace = true, features = ["v5"] }
+anyhow.workspace = true
+tempfile.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+corfedo-search.workspace = true
+corfedo-query.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "corfedo-index"
+path = "src/main.rs"

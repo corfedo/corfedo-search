@@ -1,0 +1,70 @@
+{
+  "schema_version": 1,
+  "files": [
+    {
+      "path": "pom.xml",
+      "ecosystem": "maven",
+      "kind": "manifest",
+      "format": "maven-pom",
+      "bytes": 354,
+      "outcome": "parsed",
+      "code": null
+    }
+  ],
+  "packages": [],
+  "requirements": [
+    {
+      "file": 0,
+      "from": null,
+      "ecosystem": "maven",
+      "namespace": "org.lib",
+      "name": "org.lib:core",
+      "constraint": "1.2.3",
+      "dep_kind": "runtime",
+      "resolved_to": null,
+      "resolution": null,
+      "source_kind": null,
+      "source": null,
+      "reference_kind": "version",
+      "reference": null,
+      "context": null,
+      "strength": "preferred",
+      "version": "1.2.3",
+      "supplied": null,
+      "condition": null,
+      "gap": null
+    },
+    {
+      "file": 0,
+      "from": null,
+      "ecosystem": "maven",
+      "namespace": "junit",
+      "name": "junit:junit",
+      "constraint": "4.13.2",
+      "dep_kind": "dev",
+      "resolved_to": null,
+      "resolution": null,
+      "source_kind": null,
+      "source": null,
+      "reference_kind": "version",
+      "reference": null,
+      "context": null,
+      "strength": "preferred",
+      "version": "4.13.2",
+      "supplied": null,
+      "condition": null,
+      "gap": null
+    }
+  ],
+  "hashes": [],
+  "published": [
+    {
+      "file": 0,
+      "ecosystem": "maven",
+      "namespace": "org.app",
+      "name": "org.app:app",
+      "source": "manifest_name"
+    }
+  ],
+  "contexts": []
+}

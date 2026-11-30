@@ -1,0 +1,21 @@
+[package]
+name = "corfedo-scoring"
+description = "Pure structural scoring and stable Corfedo rank composition"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+corfedo-query.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true

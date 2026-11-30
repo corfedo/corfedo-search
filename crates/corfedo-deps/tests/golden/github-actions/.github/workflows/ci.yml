@@ -1,0 +1,22 @@
+name: CI
+on: [push, pull_request]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: node:20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - uses: octo-org/tools@main
+      - uses: actions/cache@11bd719
+      - uses: github/codeql-action/init@v3.27.0
+      - uses: ./.github/actions/build
+      - uses: $/tools/setup
+      - uses: docker://alpine:3.20
+      - uses: docker://ghcr.io/octo-org/lint@sha256:0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0
+      - run: make test
+  release:
+    needs: build
+    uses: octo-org/workflows/.github/workflows/release.yml@v2

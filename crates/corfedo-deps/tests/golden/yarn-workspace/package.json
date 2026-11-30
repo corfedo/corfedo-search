@@ -1,0 +1,6 @@
+{
+  "name": "monorepo",
+  "private": true,
+  "workspaces": { "packages": ["packages/*"] },
+  "devDependencies": { "typescript": "^5.4.0" }
+}

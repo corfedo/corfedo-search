@@ -1,0 +1,126 @@
+{
+  "schema_version": 1,
+  "files": [
+    {
+      "path": "conan.lock",
+      "ecosystem": "conan",
+      "kind": "lockfile",
+      "format": "conan-lock",
+      "bytes": 117,
+      "outcome": "parsed",
+      "code": null
+    },
+    {
+      "path": "conanfile.txt",
+      "ecosystem": "conan",
+      "kind": "manifest",
+      "format": "conanfile-txt",
+      "bytes": 52,
+      "outcome": "parsed",
+      "code": null
+    }
+  ],
+  "packages": [
+    {
+      "file": 0,
+      "ecosystem": "conan",
+      "namespace": null,
+      "name": "zlib",
+      "version": "1.2.13",
+      "location": null,
+      "directory": null,
+      "dep_kind": "runtime",
+      "is_direct": null,
+      "source_kind": null,
+      "source": null,
+      "reference_kind": "version",
+      "reference": null,
+      "contexts": []
+    },
+    {
+      "file": 0,
+      "ecosystem": "conan",
+      "namespace": null,
+      "name": "openssl",
+      "version": "3.1.0",
+      "location": null,
+      "directory": null,
+      "dep_kind": "runtime",
+      "is_direct": null,
+      "source_kind": null,
+      "source": null,
+      "reference_kind": "version",
+      "reference": null,
+      "contexts": []
+    },
+    {
+      "file": 0,
+      "ecosystem": "conan",
+      "namespace": null,
+      "name": "boost",
+      "version": "1.83.0",
+      "location": null,
+      "directory": null,
+      "dep_kind": "runtime",
+      "is_direct": null,
+      "source_kind": null,
+      "source": null,
+      "reference_kind": "version",
+      "reference": null,
+      "contexts": []
+    }
+  ],
+  "requirements": [
+    {
+      "file": 1,
+      "from": null,
+      "ecosystem": "conan",
+      "namespace": null,
+      "name": "zlib",
+      "constraint": "1.2.13",
+      "dep_kind": "runtime",
+      "resolved_to": null,
+      "resolution": null,
+      "source_kind": null,
+      "source": null,
+      "reference_kind": null,
+      "reference": null,
+      "context": null,
+      "strength": null,
+      "version": null,
+      "supplied": null,
+      "condition": null,
+      "gap": {
+        "kind": "unsupported_form",
+        "detail": null
+      }
+    },
+    {
+      "file": 1,
+      "from": null,
+      "ecosystem": "conan",
+      "namespace": null,
+      "name": "cmake",
+      "constraint": "3.27.0",
+      "dep_kind": "build",
+      "resolved_to": null,
+      "resolution": null,
+      "source_kind": null,
+      "source": null,
+      "reference_kind": null,
+      "reference": null,
+      "context": null,
+      "strength": null,
+      "version": null,
+      "supplied": null,
+      "condition": null,
+      "gap": {
+        "kind": "unsupported_form",
+        "detail": null
+      }
+    }
+  ],
+  "hashes": [],
+  "published": [],
+  "contexts": []
+}

@@ -1,0 +1,120 @@
+{
+  "schema_version": 1,
+  "files": [
+    {
+      "path": "go.mod",
+      "ecosystem": "go",
+      "kind": "manifest",
+      "format": "go-mod",
+      "bytes": 137,
+      "outcome": "parsed",
+      "code": null
+    },
+    {
+      "path": "go.sum",
+      "ecosystem": "go",
+      "kind": "checksums",
+      "format": "go-sum",
+      "bytes": 310,
+      "outcome": "parsed",
+      "code": null
+    }
+  ],
+  "packages": [],
+  "requirements": [
+    {
+      "file": 0,
+      "from": null,
+      "ecosystem": "go",
+      "namespace": "github.com/x",
+      "name": "github.com/x/lib",
+      "constraint": "v1.3.0",
+      "dep_kind": "runtime",
+      "resolved_to": null,
+      "resolution": null,
+      "source_kind": null,
+      "source": null,
+      "reference_kind": "version",
+      "reference": null,
+      "context": null,
+      "strength": "minimum",
+      "version": "v1.3.0",
+      "supplied": null,
+      "condition": null,
+      "gap": null
+    },
+    {
+      "file": 0,
+      "from": null,
+      "ecosystem": "go",
+      "namespace": "github.com/x",
+      "name": "github.com/x/local",
+      "constraint": "v0.1.0",
+      "dep_kind": "runtime",
+      "resolved_to": null,
+      "resolution": null,
+      "source_kind": "local",
+      "source": "../local",
+      "reference_kind": "location",
+      "reference": null,
+      "context": null,
+      "strength": null,
+      "version": null,
+      "supplied": null,
+      "condition": null,
+      "gap": null
+    }
+  ],
+  "hashes": [
+    {
+      "file": 1,
+      "package": null,
+      "requirement": null,
+      "name": "github.com/x/lib",
+      "version": "v1.2.0",
+      "kind": "go-mod-h1",
+      "algorithm": "sha256",
+      "value": "h1:2kDEe57lecTulaDIuNTPy3Ry4gLGJ6Z1O3vE1krgXZM="
+    },
+    {
+      "file": 1,
+      "package": null,
+      "requirement": null,
+      "name": "github.com/x/lib",
+      "version": "v1.3.0",
+      "kind": "go-module-h1",
+      "algorithm": "sha256",
+      "value": "h1:v2kDEe57lecTulaDIuNTPy3Ry4gLGJ6Z1O3vE1krgXZN="
+    },
+    {
+      "file": 1,
+      "package": null,
+      "requirement": null,
+      "name": "github.com/x/lib",
+      "version": "v1.3.0",
+      "kind": "go-mod-h1",
+      "algorithm": "sha256",
+      "value": "h1:qUXJsmuY0YkAKOtJNThWnl4sQCwv2kDEe57lecTulaD="
+    },
+    {
+      "file": 1,
+      "package": null,
+      "requirement": null,
+      "name": "github.com/x/unrequired",
+      "version": "v0.9.0",
+      "kind": "go-module-h1",
+      "algorithm": "sha256",
+      "value": "h1:LFTGHVxVjcXPs17LhbZVGedAJv8XZ1tvj5FvSgqUXJs="
+    }
+  ],
+  "published": [
+    {
+      "file": 0,
+      "ecosystem": "go",
+      "namespace": "example.org/app",
+      "name": "example.org/app",
+      "source": "manifest_name"
+    }
+  ],
+  "contexts": []
+}

@@ -1,0 +1,10 @@
+{
+  "runtime": "python",
+  "packages": {
+    "shared": {
+      "source": "https://user:secret@git.example/acme/shared.git/python?token=hidden#private",
+      "version": "v2.0.0"
+    },
+    "local": "./nested"
+  }
+}

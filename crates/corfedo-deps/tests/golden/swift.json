@@ -1,0 +1,94 @@
+{
+  "schema_version": 1,
+  "files": [
+    {
+      "path": "Package.resolved",
+      "ecosystem": "swift",
+      "kind": "lockfile",
+      "format": "swift-package-resolved",
+      "bytes": 498,
+      "outcome": "parsed",
+      "code": null
+    },
+    {
+      "path": "Package.swift",
+      "ecosystem": "swift",
+      "kind": "manifest",
+      "format": "swift-package",
+      "bytes": 124,
+      "outcome": "parsed",
+      "code": null
+    }
+  ],
+  "packages": [
+    {
+      "file": 0,
+      "ecosystem": "swift",
+      "namespace": null,
+      "name": "swift-argument-parser",
+      "version": "1.2.3",
+      "location": null,
+      "directory": null,
+      "dep_kind": "runtime",
+      "is_direct": null,
+      "source_kind": "git",
+      "source": "https://github.com/apple/swift-argument-parser.git",
+      "reference_kind": "symbolic",
+      "reference": "abc123",
+      "contexts": []
+    },
+    {
+      "file": 0,
+      "ecosystem": "swift",
+      "namespace": null,
+      "name": "vapor",
+      "version": "4.89.0",
+      "location": null,
+      "directory": null,
+      "dep_kind": "runtime",
+      "is_direct": null,
+      "source_kind": "git",
+      "source": "https://github.com/vapor/vapor.git",
+      "reference_kind": "symbolic",
+      "reference": "def456",
+      "contexts": []
+    }
+  ],
+  "requirements": [
+    {
+      "file": 1,
+      "from": null,
+      "ecosystem": "swift",
+      "namespace": null,
+      "name": "swift-nio",
+      "constraint": "2.62.0",
+      "dep_kind": "runtime",
+      "resolved_to": null,
+      "resolution": null,
+      "source_kind": null,
+      "source": null,
+      "reference_kind": null,
+      "reference": null,
+      "context": null,
+      "strength": null,
+      "version": null,
+      "supplied": null,
+      "condition": null,
+      "gap": {
+        "kind": "unsupported_form",
+        "detail": null
+      }
+    }
+  ],
+  "hashes": [],
+  "published": [
+    {
+      "file": 1,
+      "ecosystem": "swift",
+      "namespace": null,
+      "name": "App",
+      "source": "manifest_name"
+    }
+  ],
+  "contexts": []
+}

@@ -1,0 +1,654 @@
+# Analysis of one text node: the query text, the terms it gives in analysis order, its module text
+# and its trait preference.
+#
+#   query <text>
+#   term <word|symbol> <topic|request> <text> [variant ...]
+#   module <module text>
+#   prefers <none|tests|generated|tests generated>
+#
+# Cases are separated by blank lines; lines starting with `#` are comments.
+
+# The platform analyzer's cases, with the values it gives, less the terms without a part of
+# three bytes.
+
+query (`parse_header`), "retry"; [timeout]!
+term symbol topic parse_header
+term symbol topic retry
+term word topic timeout
+module parse header retry timeout
+prefers none
+
+# The C# analyzer also gives x|y, which has no part of 3 bytes.
+query match foo.*bar or ^src/.*\.rs$ and key:value x|y
+term word topic match
+term symbol topic foo.*bar
+term symbol topic ^src/.*\.rs$
+term word topic key:value
+module match foo bar src rs key value x y
+prefers none
+
+# The C# analyzer also gives `a+b`, which has no part of 3 bytes.
+query `a+b` happens
+module b
+prefers none
+
+query How do I find where the token cache is?
+term word topic token
+term word topic cache
+module token cache
+prefers none
+
+query How do I find where the code is?
+module code
+prefers none
+
+query is_hidden OnChange flag
+term symbol topic is_hidden
+term symbol topic OnChange
+term word topic flag
+module is hidden On Change flag
+prefers none
+
+query where is it?
+module
+prefers none
+
+query how does authentication work
+term word topic authentication authentic
+term word topic work
+module authentication work
+prefers none
+
+query corfedo work lease
+term word topic corfedo
+term word topic work
+term word topic lease
+module corfedo work lease
+prefers none
+
+query try catch
+term word topic try
+term word topic catch
+module try catch
+prefers none
+
+query where is the retry budget defined
+term word topic retry
+term word topic budget
+term word request defined
+module retry budget
+prefers none
+
+query authentication
+term word topic authentication authentic
+module authentication
+prefers none
+
+query where is authentication implemented
+term word topic authentication authentic
+term word request implemented
+module authentication
+prefers none
+
+query where is authentication handled
+term word topic authentication authentic
+term word request handled
+module authentication
+prefers none
+
+query authentication implementation
+term word topic authentication authentic
+term word request implementation implement
+module authentication
+prefers none
+
+query search for authentication
+term word topic authentication authentic
+module authentication
+prefers none
+
+query authentication logic code
+term word topic authentication authentic
+term word request logic
+term word request code
+module authentication
+prefers none
+
+query retry budget handling
+term word topic retry
+term word topic budget
+term word request handling handl
+module retry budget
+prefers none
+
+query where is `handle` implemented
+term symbol topic handle
+term word request implemented
+module handle
+prefers none
+
+query handle() retry
+term symbol topic handle
+term word topic retry
+module handle retry
+prefers none
+
+query handling logic
+term word topic handling handl
+term word topic logic
+module handling logic
+prefers none
+
+query search engine
+term word topic search
+term word topic engine
+module search engine
+prefers none
+
+query where is the search engine
+term word topic search
+term word topic engine
+module search engine
+prefers none
+
+query search for tokens
+term word topic tokens token
+module tokens
+prefers none
+
+query search the tokens
+term word topic tokens token
+module tokens
+prefers none
+
+query where is search
+term word topic search
+module search
+prefers none
+
+query rank search results for me
+term word topic rank
+term word topic search
+term word topic results result
+module rank search results
+prefers none
+
+query where are the tests
+term word topic tests test
+module tests
+prefers tests
+
+query unit tests
+term word topic unit
+term word topic tests test
+module unit tests
+prefers tests
+
+query integration testing setup
+term word topic integration integr
+term word topic testing test
+term word topic setup
+module integration testing setup
+prefers tests
+
+query search unit test
+term word topic search
+term word topic unit
+term word topic test
+module search unit test
+prefers tests
+
+query test connection
+term word topic test
+term word topic connection
+module test connection
+prefers none
+
+query unit of work
+term word topic unit
+term word topic work
+module unit work
+prefers none
+
+query API specification
+term word topic api
+term word topic specification specific
+module API specification
+prefers none
+
+query retry budget
+term word topic retry
+term word topic budget
+module retry budget
+prefers none
+
+query generated formatters
+term word topic generated
+term word topic formatters formatt
+module generated formatters
+prefers generated
+
+query ef migrations
+term word topic migrations migr
+module ef migrations
+prefers generated
+
+query add a migration
+term word topic add
+term word topic migration migr
+module add migration
+prefers generated
+
+query code generator
+term word request code
+term word topic generator
+module generator
+prefers none
+
+query model snapshot
+term word topic model
+term word topic snapshot
+module model snapshot
+prefers none
+
+query parseHeader max_len utf8 HTTPServer src/config.yaml plain Words
+term symbol topic parseHeader
+term symbol topic max_len
+term symbol topic utf8
+term symbol topic HTTPServer
+term symbol topic src/config.yaml
+term word topic plain
+term word topic words word
+module parse Header max len utf 8 HTTP Server src config yaml plain Words
+prefers none
+
+query HTTP Descriptor handling
+term word topic http
+term word topic descriptor
+term word request handling handl
+module HTTP Descriptor
+prefers none
+
+query Where does JwtValidator.validate reject tokens and Cache::evict run?
+term symbol topic validate
+term symbol topic JwtValidator
+term word topic reject
+term word topic tokens token
+term symbol topic evict
+term symbol topic Cache
+term word topic run
+module Jwt Validator validate reject tokens Cache evict run
+prefers none
+
+query the `validate` step calls refresh() before storing tokens
+term symbol topic validate
+term word topic step
+term word topic calls call
+term symbol topic refresh
+term word topic before
+term word topic storing stor
+term word topic tokens token
+module validate step calls refresh before storing tokens
+prefers none
+
+query validate refresh tokens
+term word topic validate
+term word topic refresh
+term word topic tokens token
+module validate refresh tokens
+prefers none
+
+query JwtValidator
+term symbol topic JwtValidator
+module Jwt Validator
+prefers none
+
+query Where is `validate`?
+term symbol topic validate
+module validate
+prefers none
+
+query Find TokenCache::evict()
+term symbol topic evict
+term symbol topic TokenCache
+module Token Cache evict
+prefers none
+
+query run()
+term symbol topic run
+module run
+prefers none
+
+query ripgrep
+term word topic ripgrep
+module ripgrep
+prefers none
+
+query validators
+term word topic validators validator
+module validators
+prefers none
+
+query `parse_header` `HeaderMap`
+term symbol topic parse_header
+term symbol topic HeaderMap
+module parse header Header Map
+prefers none
+
+query ripgrep parse_header
+term word topic ripgrep
+term symbol topic parse_header
+module ripgrep parse header
+prefers none
+
+query The cache is stale after deploys. Where is `CacheEntry::expire` called? It reads ttl_ms from the config. I need to understand the eviction.
+term word topic cache
+term word topic stale
+term word topic after
+term word topic deploys deploy
+term symbol topic expire
+term symbol topic CacheEntry
+term word topic called
+term word topic reads read
+term symbol topic ttl_ms
+term word topic config
+term word topic eviction
+module cache stale after deploys Cache Entry expire called reads ttl ms config eviction
+prefers none
+
+query Token-refresh/handler for UI as of now
+term word topic token
+term word topic refresh
+term word topic handler handl
+term word topic now
+module Token refresh handler UI as now
+prefers none
+
+query token token tokens
+term word topic token
+term word topic tokens token
+module token token tokens
+prefers none
+
+query applications
+term word topic applications applic
+module applications
+prefers none
+
+query policies
+term word topic policies policy
+module policies
+prefers none
+
+query handling
+term word topic handling handl
+module handling
+prefers none
+
+query parsers
+term word topic parsers pars
+module parsers
+prefers none
+
+query caches
+term word topic caches cach
+module caches
+prefers none
+
+query tests
+term word topic tests test
+module tests
+prefers tests
+
+query user
+term word topic user
+module user
+prefers none
+
+query bus
+term word topic bus
+module bus
+prefers none
+
+query kubernetes jwt
+term word topic kubernetes kubernet
+term word topic jwt
+module kubernetes jwt
+prefers none
+
+query client-go http
+term word topic client
+term word topic http
+module client go http
+prefers none
+
+query CONSUL Jwt
+term word topic consul
+term word topic jwt
+module CONSUL Jwt
+prefers none
+
+query where is the jwt check in kubernetes
+term word topic jwt
+term word topic check
+term word topic kubernetes kubernet
+module jwt check kubernetes
+prefers none
+
+query Where is `JwtCache` defined? I'm trying to understand how it works.
+term symbol topic JwtCache
+term word request defined
+term word topic works work
+module Jwt Cache works
+prefers none
+
+query is_hidden OnChange FindColumn
+term symbol topic is_hidden
+term symbol topic OnChange
+term symbol topic FindColumn
+module is hidden On Change Find Column
+prefers none
+
+query show me the jwt
+term word topic jwt
+module jwt
+prefers none
+
+
+# Further cases of the platform analyzer, with the values it gives, less the terms without a
+# part of three bytes.
+
+query PigCaféFactory2 handling
+term symbol topic PigCaféFactory2
+term word request handling handl
+module Pig Café Factory 2
+prefers none
+
+# The C# analyzer also gives 数据库_查询, which has no part of 3 bytes.
+query 数据库_查询 lookup
+term word topic lookup
+module 数据库 查询 lookup
+prefers none
+
+# The C# analyzer also gives naïve, which has no part of 3 bytes.
+query naïve parser
+term word topic parser pars
+module naïve parser
+prefers none
+
+query x=foo(bar)
+term word topic x=foo(bar)
+module x foo bar
+prefers none
+
+# The C# analyzer also gives b, a, which has no part of 3 bytes.
+query a.b
+module b
+prefers none
+
+# The C# analyzer also gives ui, which has no part of 3 bytes.
+query ui.Grid
+term symbol topic Grid
+module ui Grid
+prefers none
+
+query café
+term word topic café
+module café
+prefers none
+
+# The C# analyzer also gives 日本語, which has no part of 3 bytes.
+query 日本語
+module 日本語
+prefers none
+
+
+# A word with `(` is reduced to the identifier or qualified name before it and is a symbol; its
+# module text keeps the tokens of the word as written.
+
+query parse(header)
+term symbol topic parse
+module parse header
+prefers none
+
+query Foo::new(x, y)
+term symbol topic new
+term symbol topic Foo
+module Foo new x y
+prefers none
+
+# A filler or request word with `(` is a symbol too.
+query find(x)
+term symbol topic find
+module x
+prefers none
+
+query handle(request)
+term symbol topic handle
+module handle request
+prefers none
+
+query `retry(budget)`
+term symbol topic retry
+module retry budget
+prefers none
+
+query where is parse_header(buf) defined
+term symbol topic parse_header
+term word request defined
+module parse header buf
+prefers none
+
+query run(
+term symbol topic run
+module run
+prefers none
+
+# Parts of the text and variants split at bytes outside [A-Za-z0-9_]; a term without a part of
+# three bytes is dropped, a term with one keeps its text.
+
+query x|y ab.cd
+module x y ab cd
+prefers none
+
+query key:value
+term word topic key:value
+module key value
+prefers none
+
+query HttpClient.get
+term symbol topic get
+term symbol topic HttpClient
+module Http Client get
+prefers none
+
+query io.Reader
+term symbol topic Reader
+module io Reader
+prefers none
+
+# Terms of a node are distinct by text and kind, each with its greatest role. The engine differs
+# from the platform analyzer here: it keeps the first term by text only, giving `word retry`
+# alone and `handling` as a request term.
+
+query retry `retry`
+term word topic retry
+term symbol topic retry
+module retry retry
+prefers none
+
+query handling retry-handling
+term word topic handling handl
+term word topic retry
+module retry handling
+prefers none
+
+# A word with an apostrophe that does not start with one is cut before the analysis: a trailing
+# `n't` goes with its `n`, any other word is cut at its first apostrophe. The engine differs from
+# the platform analyzer here: it keeps such a word whole, giving `isn't`, `etcd's` or `we'd` as
+# terms and `isn t` or `etcd s` in the module text.
+
+query why isn't the cache evicted
+term word topic cache
+term word topic evicted
+module cache evicted
+prefers none
+
+query doesn't retry
+term word topic retry
+module retry
+prefers none
+
+query etcd's lease
+term word topic etcd
+term word topic lease
+module etcd lease
+prefers none
+
+query Rust's borrow checker
+term word topic rust
+term word topic borrow
+term word topic checker check
+module Rust borrow checker
+prefers none
+
+query it's slow
+term word topic slow
+module slow
+prefers none
+
+query I'm parsing
+term word topic parsing pars
+module parsing
+prefers none
+
+query We're caching tokens
+term word topic caching cach
+term word topic tokens token
+module caching tokens
+prefers none
+
+query we'd retry
+term word topic retry
+module retry
+prefers none
+
+query Doesn’t Rust’s cache
+term word topic rust
+term word topic cache
+module Rust cache
+prefers none
+
+# A word that starts with an apostrophe, or is wrapped in a pair of them, stays.
+
+query 'static lifetime
+term symbol topic static
+term word topic lifetime
+module static lifetime
+prefers none
+
+query 'retry' budget
+term symbol topic retry
+term word topic budget
+module retry budget
+prefers none

@@ -1,0 +1,47 @@
+[package]
+name = "corfedo-extract"
+description = "Language declarations and validated source geometry"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+serde.workspace = true
+corfedo-model.workspace = true
+thiserror.workspace = true
+regex.workspace = true
+tree-sitter = "0.26"
+tree-sitter-c-sharp = "0.23"
+tree-sitter-python = "0.23"
+tree-sitter-typescript = "0.23"
+tree-sitter-javascript = "0.23"
+tree-sitter-go = "0.23"
+tree-sitter-rust = "0.24"
+tree-sitter-java = "0.23"
+tree-sitter-hcl = "1"
+tree-sitter-c = "0.24"
+tree-sitter-cpp = "0.23"
+tree-sitter-ruby = "0.23"
+tree-sitter-php = "0.24"
+tree-sitter-kotlin-ng = "1"
+tree-sitter-swift = "0.7"
+tree-sitter-scala = "0.26"
+tree-sitter-bash = "0.25"
+tree-sitter-elixir = "0.3"
+tree-sitter-dart = "0.2"
+tree-sitter-lua = "0.5"
+tree-sitter-haskell = { git = "https://github.com/tree-sitter-grammars/tree-sitter-haskell", rev = "7fa19f1" }
+tree-sitter-ocaml = "0.25"
+tree-sitter-fsharp = "0.3"
+tree-sitter-zig = "1"
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,13 @@
+<Project>
+  <PropertyGroup>
+    <!-- Cargo workspace version is the engine release version. -->
+    <EngineVersion>$([System.Text.RegularExpressions.Regex]::Match($([System.IO.File]::ReadAllText('$(MSBuildThisFileDirectory)../Cargo.toml')), '(?m)^version = &quot;([^&quot;]+)&quot;').Groups[1].Value)</EngineVersion>
+    <Version>$(EngineVersion)</Version>
+    <PackageVersion>$(EngineVersion)</PackageVersion>
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+    <ContinuousIntegrationBuild Condition="'$(CI)' == 'true'">true</ContinuousIntegrationBuild>
+    <Deterministic>true</Deterministic>
+    <PathMap>$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)..'))=/_/corfedo-search</PathMap>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+  </PropertyGroup>
+</Project>

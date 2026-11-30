@@ -1,0 +1,32 @@
+[package]
+name = "corfedo-storage"
+description = "Confined local and conditional S3 artifact storage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[features]
+default = []
+s3 = ["dep:aws-sdk-s3", "dep:base64"]
+
+[dependencies]
+corfedo-model.workspace = true
+cap-std.workspace = true
+uuid = { workspace = true, features = ["v4"] }
+sha2.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+async-trait.workspace = true
+tokio.workspace = true
+aws-sdk-s3 = { version = "1", optional = true }
+base64 = { version = "0.22", optional = true }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

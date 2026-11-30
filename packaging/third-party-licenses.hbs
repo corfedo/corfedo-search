@@ -1,0 +1,21 @@
+Third-party software notices for corfedo-engine
+
+corfedo-engine is licensed under FSL-1.1-ALv2; see LICENSE and NOTICE. The
+binary incorporates the following third-party Rust crates under their own
+licenses. The license texts below are reproduced from each crate's source.
+
+{{#each overview}}
+- {{{name}}} ({{{id}}}): {{count}} crate(s)
+{{/each}}
+{{#each licenses}}
+
+================================================================================
+{{{name}}} ({{{id}}})
+
+Used by:
+{{#each used_by}}
+- {{{crate.name}}} {{{crate.version}}}{{#if crate.repository}} ({{{crate.repository}}}){{/if}}
+{{/each}}
+
+{{{text}}}
+{{/each}}

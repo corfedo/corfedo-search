@@ -1,0 +1,70 @@
+{
+  "schema_version": 1,
+  "files": [
+    {
+      "path": "go.mod",
+      "ecosystem": "go",
+      "kind": "manifest",
+      "format": "go-mod",
+      "bytes": 117,
+      "outcome": "parsed",
+      "code": null
+    }
+  ],
+  "packages": [],
+  "requirements": [
+    {
+      "file": 0,
+      "from": null,
+      "ecosystem": "go",
+      "namespace": "github.com/gin-gonic",
+      "name": "github.com/gin-gonic/gin",
+      "constraint": "v1.9.1",
+      "dep_kind": "runtime",
+      "resolved_to": null,
+      "resolution": null,
+      "source_kind": null,
+      "source": null,
+      "reference_kind": "version",
+      "reference": null,
+      "context": null,
+      "strength": "minimum",
+      "version": "v1.9.1",
+      "supplied": null,
+      "condition": null,
+      "gap": null
+    },
+    {
+      "file": 0,
+      "from": null,
+      "ecosystem": "go",
+      "namespace": "golang.org/x",
+      "name": "golang.org/x/text",
+      "constraint": "v0.14.0",
+      "dep_kind": "runtime",
+      "resolved_to": null,
+      "resolution": null,
+      "source_kind": null,
+      "source": null,
+      "reference_kind": "version",
+      "reference": null,
+      "context": null,
+      "strength": "minimum",
+      "version": "v0.14.0",
+      "supplied": null,
+      "condition": null,
+      "gap": null
+    }
+  ],
+  "hashes": [],
+  "published": [
+    {
+      "file": 0,
+      "ecosystem": "go",
+      "namespace": "example.org/app",
+      "name": "example.org/app",
+      "source": "manifest_name"
+    }
+  ],
+  "contexts": []
+}

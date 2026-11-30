@@ -1,0 +1,165 @@
+{
+  "schema_version": 1,
+  "files": [
+    {
+      "path": "pubspec.lock",
+      "ecosystem": "pub",
+      "kind": "lockfile",
+      "format": "pubspec-lock",
+      "bytes": 537,
+      "outcome": "parsed",
+      "code": null
+    },
+    {
+      "path": "pubspec.yaml",
+      "ecosystem": "pub",
+      "kind": "manifest",
+      "format": "pubspec",
+      "bytes": 73,
+      "outcome": "parsed",
+      "code": null
+    }
+  ],
+  "packages": [
+    {
+      "file": 0,
+      "ecosystem": "pub",
+      "namespace": null,
+      "name": "http",
+      "version": "1.1.2",
+      "location": null,
+      "directory": null,
+      "dep_kind": "runtime",
+      "is_direct": true,
+      "source_kind": "registry",
+      "source": "https://pub.dev/",
+      "reference_kind": "version",
+      "reference": null,
+      "contexts": []
+    },
+    {
+      "file": 0,
+      "ecosystem": "pub",
+      "namespace": null,
+      "name": "test",
+      "version": "1.24.9",
+      "location": null,
+      "directory": null,
+      "dep_kind": "dev",
+      "is_direct": true,
+      "source_kind": "registry",
+      "source": "https://pub.dev/",
+      "reference_kind": "version",
+      "reference": null,
+      "contexts": []
+    },
+    {
+      "file": 0,
+      "ecosystem": "pub",
+      "namespace": null,
+      "name": "collection",
+      "version": "1.18.0",
+      "location": null,
+      "directory": null,
+      "dep_kind": "runtime",
+      "is_direct": false,
+      "source_kind": "registry",
+      "source": "https://pub.dev/",
+      "reference_kind": "version",
+      "reference": null,
+      "contexts": []
+    }
+  ],
+  "requirements": [
+    {
+      "file": 1,
+      "from": null,
+      "ecosystem": "pub",
+      "namespace": null,
+      "name": "http",
+      "constraint": "^1.1.0",
+      "dep_kind": "runtime",
+      "resolved_to": null,
+      "resolution": null,
+      "source_kind": null,
+      "source": null,
+      "reference_kind": null,
+      "reference": null,
+      "context": null,
+      "strength": null,
+      "version": null,
+      "supplied": null,
+      "condition": null,
+      "gap": {
+        "kind": "unsupported_form",
+        "detail": null
+      }
+    },
+    {
+      "file": 1,
+      "from": null,
+      "ecosystem": "pub",
+      "namespace": null,
+      "name": "test",
+      "constraint": "^1.24.0",
+      "dep_kind": "dev",
+      "resolved_to": null,
+      "resolution": null,
+      "source_kind": null,
+      "source": null,
+      "reference_kind": null,
+      "reference": null,
+      "context": null,
+      "strength": null,
+      "version": null,
+      "supplied": null,
+      "condition": null,
+      "gap": {
+        "kind": "unsupported_form",
+        "detail": null
+      }
+    }
+  ],
+  "hashes": [
+    {
+      "file": 0,
+      "package": 0,
+      "requirement": null,
+      "name": null,
+      "version": null,
+      "kind": "pub-archive",
+      "algorithm": "sha256",
+      "value": "abc123"
+    },
+    {
+      "file": 0,
+      "package": 1,
+      "requirement": null,
+      "name": null,
+      "version": null,
+      "kind": "pub-archive",
+      "algorithm": "sha256",
+      "value": "def456"
+    },
+    {
+      "file": 0,
+      "package": 2,
+      "requirement": null,
+      "name": null,
+      "version": null,
+      "kind": "pub-archive",
+      "algorithm": "sha256",
+      "value": "ghi789"
+    }
+  ],
+  "published": [
+    {
+      "file": 1,
+      "ecosystem": "pub",
+      "namespace": null,
+      "name": "app",
+      "source": "manifest_name"
+    }
+  ],
+  "contexts": []
+}
