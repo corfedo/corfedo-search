@@ -140,20 +140,41 @@ fn walk_haskell_tree(root: Node, source: &[u8], symbols: &mut Vec<ExtractedSymbo
 }
 
 /// The type a `data`, `newtype` or `type` declaration declares: its `name` field, or the operator
-/// of an infix head (`data a :+ b`). An operator written in prefix form (`data (:+) a b`) or a
-/// name in backticks names the operator or name itself.
+/// of an infix head (`data a :+ b`, `data (a :+ b)`). An operator written in prefix form
+/// (`data (:+) a b`) or a name in backticks names the operator or name itself.
 fn type_head_name<'t>(node: &Node<'t>, source: &[u8]) -> Option<(String, Node<'t>)> {
-    let head = child_by_field(node, "name").or_else(|| {
-        let mut cursor = node.walk();
-        let infix = node.children(&mut cursor).find(|c| c.kind() == "infix")?;
-        infix.child_by_field_name("operator")
-    })?;
+    let head = match child_by_field(node, "name") {
+        Some(head) => head,
+        None => infix_head(*node)?.child_by_field_name("operator")?,
+    };
     let name = match head.kind() {
-        "prefix_id" | "infix_id" => head.named_child(0)?,
+        "prefix_id" | "infix_id" => first_named(head)?,
         _ => head,
     };
     let text = node_text(&name, source);
     (!text.is_empty()).then(|| (text.to_owned(), name))
+}
+
+/// The `infix` head of a declaration: its only child outside a field, possibly in parentheses.
+fn infix_head(node: Node<'_>) -> Option<Node<'_>> {
+    let mut cursor = node.walk();
+    cursor.goto_first_child().then_some(())?;
+    let mut head = loop {
+        if cursor.field_name().is_none() && matches!(cursor.node().kind(), "infix" | "parens") {
+            break cursor.node();
+        }
+        cursor.goto_next_sibling().then_some(())?;
+    };
+    while head.kind() == "parens" {
+        head = first_named(head)?;
+    }
+    (head.kind() == "infix").then_some(head)
+}
+
+/// The first named child of `node` that is not a comment or another extra.
+fn first_named(node: Node<'_>) -> Option<Node<'_>> {
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor).find(|c| !c.is_extra())
 }
 
 fn haskell_name<'t>(node: &Node<'t>, source: &[u8]) -> Option<(String, Node<'t>)> {

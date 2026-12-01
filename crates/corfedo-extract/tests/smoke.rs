@@ -375,26 +375,34 @@ fn haskell_function_and_data() {
 
 #[test]
 fn haskell_type_heads_and_family_instances() {
-    let src = "data a :+ b = Pair a b\ndata (:*) a b = Times a b\ntype a :- b = Int\n\
+    let src = "data a :+ b = Pair a b\ndata ({- op -} :*) a b = Times a b\n\
+               type (a :- b) = a `Either` b\ndata a `With` b = With a b\n\
                data family F a\ndata instance F Int = FInt\nnewtype instance F Bool = FBool Bool\n\
                data Expr a where\n  Lit :: Int -> Expr Int\nnewtype N = N Int\n";
     let syms = extract("lib.hs", src);
-    let headers: Vec<(&str, SymbolType, &str)> = syms
+    let declarations: Vec<(&str, SymbolType, &str, &str)> = syms
         .iter()
         .map(|s| {
             check_geometry(s, src);
+            let name = &src[s.name_start as usize..s.name_end as usize];
             let header = &src[s.byte_start as usize..s.header_end as usize];
-            (s.name.as_str(), s.symbol_type, header)
+            (s.name.as_str(), s.symbol_type, name, header)
         })
         .collect();
     assert_eq!(
-        headers,
+        declarations,
         [
-            (":+", SymbolType::Enum, "data a :+ b ="),
-            (":*", SymbolType::Enum, "data (:*) a b ="),
-            (":-", SymbolType::TypeAlias, "type a :- b = Int"),
-            ("Expr", SymbolType::Enum, "data Expr a where"),
-            ("N", SymbolType::Enum, "newtype N ="),
+            (":+", SymbolType::Enum, ":+", "data a :+ b ="),
+            (":*", SymbolType::Enum, ":*", "data ({- op -} :*) a b ="),
+            (
+                ":-",
+                SymbolType::TypeAlias,
+                ":-",
+                "type (a :- b) = a `Either` b"
+            ),
+            ("With", SymbolType::Enum, "With", "data a `With` b ="),
+            ("Expr", SymbolType::Enum, "Expr", "data Expr a where"),
+            ("N", SymbolType::Enum, "N", "newtype N ="),
         ]
     );
 }
