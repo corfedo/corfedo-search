@@ -368,7 +368,67 @@ fn haskell_function_and_data() {
             ("Name", SymbolType::Enum),
             ("Palette", SymbolType::TypeAlias),
             ("Shape", SymbolType::Trait),
+            ("area", SymbolType::Method),
             ("render", SymbolType::Function),
+        ]
+    );
+}
+
+#[test]
+fn haskell_classes_and_families() {
+    let src = "class Eq a => Shape a where\n  area, perimeter :: a -> Double\n  (<+>) :: a -> a -> a\n\
+               \x20 area _ = 0\n  data Part a\n  type Unit a\n  type Unit a = Double\n\
+               class a :<: b where\n  inj :: a -> b\n\
+               data family F a\ntype family G a\ntype family K a where\n  K Int = Bool\n";
+    let syms = extract("lib.hs", src);
+    let declarations: Vec<(&str, SymbolType, &str, &str)> = syms
+        .iter()
+        .map(|s| {
+            check_geometry(s, src);
+            let header = &src[s.byte_start as usize..s.header_end as usize];
+            let qualified = s.qualified_name.as_deref().unwrap_or_default();
+            (
+                qualified,
+                s.symbol_type,
+                &src[s.name_start as usize..s.name_end as usize],
+                header,
+            )
+        })
+        .collect();
+    assert_eq!(
+        declarations,
+        [
+            (
+                "Shape",
+                SymbolType::Trait,
+                "Shape",
+                "class Eq a => Shape a where"
+            ),
+            (
+                "Shape.area",
+                SymbolType::Method,
+                "area",
+                "area, perimeter :: a -> Double"
+            ),
+            (
+                "Shape.perimeter",
+                SymbolType::Method,
+                "perimeter",
+                "area, perimeter :: a -> Double"
+            ),
+            (
+                "Shape.<+>",
+                SymbolType::Method,
+                "<+>",
+                "(<+>) :: a -> a -> a"
+            ),
+            ("Shape.Part", SymbolType::Enum, "Part", "data Part a"),
+            ("Shape.Unit", SymbolType::TypeAlias, "Unit", "type Unit a"),
+            (":<:", SymbolType::Trait, ":<:", "class a :<: b where"),
+            (":<:.inj", SymbolType::Method, "inj", "inj :: a -> b"),
+            ("F", SymbolType::Enum, "F", "data family F a"),
+            ("G", SymbolType::TypeAlias, "G", "type family G a"),
+            ("K", SymbolType::TypeAlias, "K", "type family K a where"),
         ]
     );
 }
@@ -401,6 +461,7 @@ fn haskell_type_heads_and_family_instances() {
                 "type (a :- b) = a `Either` b"
             ),
             ("With", SymbolType::Enum, "With", "data a `With` b ="),
+            ("F", SymbolType::Enum, "F", "data family F a"),
             ("Expr", SymbolType::Enum, "Expr", "data Expr a where"),
             ("N", SymbolType::Enum, "N", "newtype N ="),
         ]
