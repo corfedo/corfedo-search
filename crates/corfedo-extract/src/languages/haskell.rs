@@ -153,7 +153,7 @@ fn push(
 fn type_head_name<'t>(node: &Node<'t>, source: &[u8]) -> Option<(String, Node<'t>)> {
     let head = match child_by_field(node, "name") {
         Some(head) => head,
-        None => infix_head(*node)?.child_by_field_name("operator")?,
+        None => infix_operator(*node)?,
     };
     declared_name(head, source)
 }
@@ -178,6 +178,11 @@ fn signature_names(node: Node<'_>) -> Vec<Node<'_>> {
         }
         None => node.child_by_field_name("name").into_iter().collect(),
     }
+}
+
+/// The operator of a declaration's infix head (`data a :+ b`, `class (a :<: b)`).
+pub(super) fn infix_operator(node: Node<'_>) -> Option<Node<'_>> {
+    infix_head(node)?.child_by_field_name("operator")
 }
 
 /// The `infix` head of a declaration: its only child outside a field, possibly in parentheses.

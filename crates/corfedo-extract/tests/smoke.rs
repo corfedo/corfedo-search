@@ -378,7 +378,7 @@ fn haskell_function_and_data() {
 fn haskell_classes_and_families() {
     let src = "class Eq a => Shape a where\n  area, perimeter :: a -> Double\n  (<+>) :: a -> a -> a\n\
                \x20 area _ = 0\n  data Part a\n  type Unit a\n  type Unit a = Double\n\
-               class a :<: b where\n  inj :: a -> b\n\
+               class a :<: b where\n  inj :: a -> b\nclass (Wrap f) where\n  wrap :: a -> f a\n\
                data family F a\ntype family G a\ntype family K a where\n  K Int = Bool\n";
     let syms = extract("lib.hs", src);
     let declarations: Vec<(&str, SymbolType, &str, &str)> = syms
@@ -426,6 +426,8 @@ fn haskell_classes_and_families() {
             ("Shape.Unit", SymbolType::TypeAlias, "Unit", "type Unit a"),
             (":<:", SymbolType::Trait, ":<:", "class a :<: b where"),
             (":<:.inj", SymbolType::Method, "inj", "inj :: a -> b"),
+            ("Wrap", SymbolType::Trait, "Wrap", "class (Wrap f) where"),
+            ("Wrap.wrap", SymbolType::Method, "wrap", "wrap :: a -> f a"),
             ("F", SymbolType::Enum, "F", "data family F a"),
             ("G", SymbolType::TypeAlias, "G", "type family G a"),
             ("K", SymbolType::TypeAlias, "K", "type family K a where"),
