@@ -398,6 +398,8 @@ pub(crate) fn name_geometry(
     let (start, end) = (name.start_byte(), name.end_byte());
     let mut header = declaration.end_byte();
     let (mut declarator, mut error) = (None, None);
+    let path = ancestors(declaration, name);
+    let mut up = path.iter().flatten().copied().skip(1);
     let mut node = Some(name);
     while let Some(n) = node {
         if n.start_byte() < declaration.start_byte() || n.end_byte() > declaration.end_byte() {
@@ -421,12 +423,33 @@ pub(crate) fn name_geometry(
         if n.id() == declaration.id() {
             break;
         }
-        node = n.parent();
+        node = if path.is_some() {
+            up.next()
+        } else {
+            n.parent()
+        };
     }
     if let Some(at) = declarator.or(error) {
         header = at;
     }
     (start as u32, end as u32, header.max(end) as u32)
+}
+
+/// `name` and its ancestors up to `declaration`, found from `declaration` down, or `None` when
+/// `declaration` does not contain `name`. `Node::parent` searches from the root, through the earlier
+/// children of every ancestor, which is quadratic for many declarations in one large node.
+fn ancestors<'t>(
+    declaration: tree_sitter::Node<'t>,
+    name: tree_sitter::Node<'t>,
+) -> Option<Vec<tree_sitter::Node<'t>>> {
+    let mut path = vec![declaration];
+    let mut node = declaration;
+    while node.id() != name.id() {
+        node = node.child_with_descendant(name)?;
+        path.push(node);
+    }
+    path.reverse();
+    Some(path)
 }
 
 /// The end of the token before `node`, comments skipped, or `node`'s start without one.

@@ -306,6 +306,22 @@ fn haskell_class_members_charge_their_qualified_names() {
 }
 
 #[test]
+fn declarations_inside_a_large_node_extract_in_linear_time() {
+    // Comments in the class head make the class node wide; each member's geometry stays local.
+    let source = format!(
+        "class {}C a where\n{}",
+        "{- c -} ".repeat(20_000),
+        (0..20_000)
+            .map(|i| format!("  m{i} :: a\n"))
+            .collect::<String>()
+    );
+    let started = std::time::Instant::now();
+    let symbols = LanguageRegistry::new().extract_from_file("wide.hs", source.as_bytes());
+    assert_eq!(symbols.len(), 20_001);
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+}
+
+#[test]
 fn haskell_wide_signatures_extract_in_linear_time() {
     let names = (0..50_000)
         .map(|i| format!("m{i}"))
