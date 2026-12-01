@@ -34,7 +34,7 @@ code reads behind the web app, Corfedo AI, the API and MCP. It is one component 
 ## Search and read code across your repositories
 
 - [Search across your indexed repositories in one query](https://docs.corfedo.ai/use/search/).
-- Exact text and regular expressions, with filters for language, path and symbol. See the
+- Describe the code, match exact text or use regular expressions, with filters for language, path and symbol. See the
   [search syntax](https://docs.corfedo.ai/reference/search-syntax/).
 - [Symbols and usages](https://docs.corfedo.ai/use/code/): where a name is declared and where it is used.
 - Read files and share links to the exact lines you read.
@@ -42,7 +42,7 @@ code reads behind the web app, Corfedo AI, the API and MCP. It is one component 
 - [Credential masking](https://docs.corfedo.ai/workspace/privacy/credential-masking/), on by default: recognized
   tokens, keys and passwords are masked before the repository is indexed.
 
-## Work on the engine
+## Build and test Corfedo Search
 
 The `corfedo-engine` executable runs as an indexer, which fetches a repository at a commit and publishes its index,
 or as a search node, which loads those indexes and answers the platform's calls.
