@@ -50,7 +50,7 @@ fn walk_haskell_tree(root: Node, source: &[u8], symbols: &mut Vec<ExtractedSymbo
             continue;
         }
 
-        if kind == "type_alias" {
+        if kind == "type_synonym" {
             if let Some((name, name_node)) = haskell_name(&node, source) {
                 let (start_line, end_line, byte_start, byte_end) = node_geometry(node);
                 let (name_start, name_end, header_end) =
@@ -71,7 +71,7 @@ fn walk_haskell_tree(root: Node, source: &[u8], symbols: &mut Vec<ExtractedSymbo
             continue;
         }
 
-        if kind == "adt" || kind == "newtype" {
+        if kind == "data_type" || kind == "newtype" {
             if let Some((name, name_node)) = haskell_name(&node, source) {
                 let (start_line, end_line, byte_start, byte_end) = node_geometry(node);
                 let (name_start, name_end, header_end) =

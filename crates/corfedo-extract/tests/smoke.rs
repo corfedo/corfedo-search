@@ -351,12 +351,26 @@ fn lua_function() {
 
 #[test]
 fn haskell_function_and_data() {
-    let src = "data Color = Red | Green | Blue\n\nrender :: Color -> String\nrender c = show c\n";
+    let src = "data Color = Red | Green | Blue\n\nnewtype Name = Name String\n\ntype Palette = [Color]\n\nclass Shape a where\n  area :: a -> Double\n\nrender :: Color -> String\nrender c = show c\n";
     let syms = extract("lib.hs", src);
-    assert!(!syms.is_empty(), "expected haskell symbols in {syms:?}");
     for s in &syms {
         check_geometry(s, src);
     }
+    let mut kinds: Vec<(&str, SymbolType)> = syms
+        .iter()
+        .map(|s| (s.name.as_str(), s.symbol_type))
+        .collect();
+    kinds.sort_by_key(|(name, _)| *name);
+    assert_eq!(
+        kinds,
+        [
+            ("Color", SymbolType::Enum),
+            ("Name", SymbolType::Enum),
+            ("Palette", SymbolType::TypeAlias),
+            ("Shape", SymbolType::Trait),
+            ("render", SymbolType::Function),
+        ]
+    );
 }
 
 #[test]

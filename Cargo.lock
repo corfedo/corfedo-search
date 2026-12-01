@@ -3980,8 +3980,9 @@ dependencies = [
 
 [[package]]
 name = "tree-sitter-haskell"
-version = "0.23.1"
-source = "git+https://github.com/tree-sitter-grammars/tree-sitter-haskell?rev=7fa19f1#7fa19f195803a77855f036ee7f49e4b22856e338"
+version = "0.24.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "781de30e0d1ec8e6db4ed799d36ce1cedaf4684374dada45ebe2a8ea44c3f814"
 dependencies = [
  "cc",
  "tree-sitter-language",

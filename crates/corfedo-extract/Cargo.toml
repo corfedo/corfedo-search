@@ -34,7 +34,7 @@ tree-sitter-bash = "0.25"
 tree-sitter-elixir = "0.3"
 tree-sitter-dart = "0.2"
 tree-sitter-lua = "0.5"
-tree-sitter-haskell = { git = "https://github.com/tree-sitter-grammars/tree-sitter-haskell", rev = "7fa19f1" }
+tree-sitter-haskell = "0.24.1"
 tree-sitter-ocaml = "0.25"
 tree-sitter-fsharp = "0.3"
 tree-sitter-zig = "1"
