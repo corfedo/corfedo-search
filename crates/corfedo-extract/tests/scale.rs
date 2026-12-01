@@ -269,8 +269,8 @@ fn haskell_class_members_charge_their_qualified_names() {
     let listed = format!("class {} a where\n  {names} :: a\n", "C".repeat(4096));
     // An infix head names the class by its operator.
     let infix = format!(
-        "class a {} b where\n{}",
-        format!(":{}", "<".repeat(4095)),
+        "class a :{} b where\n{}",
+        "<".repeat(4095),
         (0..20_000)
             .map(|i| format!("  m{i} :: a\n"))
             .collect::<String>()

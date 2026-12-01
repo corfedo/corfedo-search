@@ -78,7 +78,7 @@ fn walk_haskell_tree(root: Node, source: &[u8], symbols: &mut Vec<ExtractedSymbo
                 let Some((name, name_node)) = type_head_name(&node, source) else {
                     continue;
                 };
-                let members = Rc::new([context.as_slice(), &[name.clone()]].concat());
+                let members = Rc::new([context.as_slice(), std::slice::from_ref(&name)].concat());
                 push(symbols, node, name, name_node, &context, SymbolType::Trait);
                 let Some(body) = node.child_by_field_name("declarations") else {
                     continue;
