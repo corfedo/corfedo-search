@@ -374,6 +374,32 @@ fn haskell_function_and_data() {
 }
 
 #[test]
+fn haskell_type_heads_and_family_instances() {
+    let src = "data a :+ b = Pair a b\ndata (:*) a b = Times a b\ntype a :- b = Int\n\
+               data family F a\ndata instance F Int = FInt\nnewtype instance F Bool = FBool Bool\n\
+               data Expr a where\n  Lit :: Int -> Expr Int\nnewtype N = N Int\n";
+    let syms = extract("lib.hs", src);
+    let headers: Vec<(&str, SymbolType, &str)> = syms
+        .iter()
+        .map(|s| {
+            check_geometry(s, src);
+            let header = &src[s.byte_start as usize..s.header_end as usize];
+            (s.name.as_str(), s.symbol_type, header)
+        })
+        .collect();
+    assert_eq!(
+        headers,
+        [
+            (":+", SymbolType::Enum, "data a :+ b ="),
+            (":*", SymbolType::Enum, "data (:*) a b ="),
+            (":-", SymbolType::TypeAlias, "type a :- b = Int"),
+            ("Expr", SymbolType::Enum, "data Expr a where"),
+            ("N", SymbolType::Enum, "newtype N ="),
+        ]
+    );
+}
+
+#[test]
 fn ocaml_let_and_type() {
     let src = "type color = Red | Blue\n\nlet greet name = Printf.printf \"hi %s\" name\n";
     let syms = extract("main.ml", src);

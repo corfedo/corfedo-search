@@ -9,6 +9,17 @@ use tree_sitter::{Language, Node, Tree};
 use super::{child_by_field, node_geometry, node_text, qualified_name};
 use crate::symbol::{ExtractedSymbol, SymbolType};
 
+/// Data and newtype declarations end their header before their constructors.
+const HEADER: super::Header = super::Header {
+    declarators: &[],
+    body: |node| match node.kind() {
+        "data_type" | "newtype" => node
+            .child_by_field_name("constructors")
+            .or_else(|| node.child_by_field_name("constructor")),
+        _ => None,
+    },
+};
+
 struct WorkItem<'a> {
     node: Node<'a>,
     context: Rc<Vec<String>>,
@@ -50,11 +61,16 @@ fn walk_haskell_tree(root: Node, source: &[u8], symbols: &mut Vec<ExtractedSymbo
             continue;
         }
 
+        // `data instance` and `newtype instance` define a case of a family declared elsewhere.
+        if kind == "data_instance" {
+            continue;
+        }
+
         if kind == "type_synonym" {
-            if let Some((name, name_node)) = haskell_name(&node, source) {
+            if let Some((name, name_node)) = type_head_name(&node, source) {
                 let (start_line, end_line, byte_start, byte_end) = node_geometry(node);
                 let (name_start, name_end, header_end) =
-                    super::name_geometry(node, name_node, &super::FIELDS);
+                    super::name_geometry(node, name_node, &HEADER);
                 symbols.push(ExtractedSymbol {
                     name: name.clone(),
                     qualified_name: Some(qualified_name(&context, &name)),
@@ -72,10 +88,10 @@ fn walk_haskell_tree(root: Node, source: &[u8], symbols: &mut Vec<ExtractedSymbo
         }
 
         if kind == "data_type" || kind == "newtype" {
-            if let Some((name, name_node)) = haskell_name(&node, source) {
+            if let Some((name, name_node)) = type_head_name(&node, source) {
                 let (start_line, end_line, byte_start, byte_end) = node_geometry(node);
                 let (name_start, name_end, header_end) =
-                    super::name_geometry(node, name_node, &super::FIELDS);
+                    super::name_geometry(node, name_node, &HEADER);
                 symbols.push(ExtractedSymbol {
                     name: name.clone(),
                     qualified_name: Some(qualified_name(&context, &name)),
@@ -121,6 +137,23 @@ fn walk_haskell_tree(root: Node, source: &[u8], symbols: &mut Vec<ExtractedSymbo
             });
         }
     }
+}
+
+/// The type a `data`, `newtype` or `type` declaration declares: its `name` field, or the operator
+/// of an infix head (`data a :+ b`). An operator written in prefix form (`data (:+) a b`) or a
+/// name in backticks names the operator or name itself.
+fn type_head_name<'t>(node: &Node<'t>, source: &[u8]) -> Option<(String, Node<'t>)> {
+    let head = child_by_field(node, "name").or_else(|| {
+        let mut cursor = node.walk();
+        let infix = node.children(&mut cursor).find(|c| c.kind() == "infix")?;
+        infix.child_by_field_name("operator")
+    })?;
+    let name = match head.kind() {
+        "prefix_id" | "infix_id" => head.named_child(0)?,
+        _ => head,
+    };
+    let text = node_text(&name, source);
+    (!text.is_empty()).then(|| (text.to_owned(), name))
 }
 
 fn haskell_name<'t>(node: &Node<'t>, source: &[u8]) -> Option<(String, Node<'t>)> {
