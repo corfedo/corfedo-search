@@ -65,5 +65,9 @@ checks files against the query in the pinned builds, ranks them with `corfedo-sc
 `corfedo-discovery`, and returns a bounded page with a continuation. Content calls read files, symbols, trees and
 chunks of a pinned build. See [RPC execution](operations/rpc-and-telemetry.md).
 
+Ranking multiplies a file's match score by per-file factors. A declaration of a query word raises the score. Test
+and generated files each get 0.5 unless the query prefers them, vendored and binary files each get 0.2, and the
+factors multiply. `crates/corfedo-search/src/score.rs` holds the formula.
+
 Each request keeps the snapshot it started with, so later publications, removals and evictions never change a
 running query.

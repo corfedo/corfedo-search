@@ -1,15 +1,12 @@
 # Corfedo.Engine.Protocol
 
-Internal infrastructure contracts between Corfedo Platform and Corfedo Search.
-The package provides protobuf DTOs and gRPC clients/server bases in
-`Corfedo.Engine.Protocol.V1`. It targets .NET Standard 2.0.
+The internal gRPC contract between Corfedo Platform and the Corfedo Search engine: protobuf DTOs and gRPC
+clients and server bases in `Corfedo.Engine.Protocol.V1`, for .NET Standard 2.0.
 
-Platform uses a pinned `PackageReference`. Its adapters map these DTOs to the
-platform's own operation contracts. Engine DTOs are not public API or SDK
-models. SDKs and the public CLI consume the platform public API only.
+It is not a public API. To call Corfedo from your own code, use the
+[.NET SDK](https://github.com/corfedo/corfedo-dotnet-sdk) or the [HTTP API](https://docs.corfedo.ai/connect/api/).
 
-The package version equals the search workspace release version. Protocol
-sources and generation tooling are not required by consumers.
+Each package version matches the Corfedo Search release with the same number.
 
 ## License
 

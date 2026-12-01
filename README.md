@@ -13,7 +13,7 @@
   <a href="https://docs.corfedo.ai/"><img src="https://img.shields.io/badge/docs-docs.corfedo.ai-783B56.svg" alt="Documentation"></a>
 </p>
 
-<p align="center"><strong>The search engine behind Corfedo: one query across all your repositories.</strong></p>
+<p align="center"><strong>The search engine behind Corfedo: one query across every repository you index.</strong></p>
 
 [Corfedo](https://corfedo.ai) is a self-hosted code search and AI service. It indexes the repositories you choose
 across your code hosts and answers searches and questions across them, for people and coding agents.
@@ -31,21 +31,18 @@ code reads behind the web app, Corfedo AI, the API and MCP. It is one component 
   <img src="docs/images/search-hero.png" alt="A search for backoff jitter -file:test on the live demo finds 16,429 files in 581 repositories. The matches are counted by repository and owner on the left, and jitter.go from dapr/dapr shows its matching lines on the right.">
 </picture>
 
-## What the engine gives you
+## Search and read code across your repositories
 
-- [One search across every repository you index](https://docs.corfedo.ai/use/search/). Ranking boosts files that declare
-  a name you typed and lowers tests, generated and vendored code. A query that asks for tests or generated code
-  does not lower them.
-- Words, exact phrases and regular expressions, with filters for language, path and symbol names. Repository and
-  owner filters come with Corfedo Platform. See the [search syntax](https://docs.corfedo.ai/reference/search-syntax/).
+- [Search across your indexed repositories in one query](https://docs.corfedo.ai/use/search/).
+- Exact text and regular expressions, with filters for language, path and symbol. See the
+  [search syntax](https://docs.corfedo.ai/reference/search-syntax/).
 - [Symbols and usages](https://docs.corfedo.ai/use/code/): where a name is declared and where it is used.
-- File reads at the indexed commit. Links to lines name their commit, so they never show different code.
-- [Packages each repository uses](https://docs.corfedo.ai/use/security/dependencies/), read from its manifests and
-  lockfiles with the declared and the resolved versions. Corfedo Platform answers which repositories use a package.
+- Read files and share links to the exact lines you read.
+- [See which packages and versions each repository uses](https://docs.corfedo.ai/use/security/dependencies/).
 - [Credential masking](https://docs.corfedo.ai/workspace/privacy/credential-masking/), on by default: recognized
   tokens, keys and passwords are masked before the repository is indexed.
 
-## For developers
+## Work on the engine
 
 The `corfedo-engine` executable runs as an indexer, which fetches a repository at a commit and publishes its index,
 or as a search node, which loads those indexes and answers the platform's calls.
