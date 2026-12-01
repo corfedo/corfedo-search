@@ -67,8 +67,8 @@ pub(super) fn inspect(tree: &tree_sitter::Tree) -> Result<Quality, ExtractionErr
 }
 
 /// The number of names `node` declares and their bookkeeping bytes: its `name` field, each name of
-/// a Haskell signature's name list (`a, b :: t`), or the operator of a Haskell class's infix head
-/// (`class a :<: b`), which qualifies the class's members.
+/// a Haskell signature's name list (`a, b :: t`), or the operator of a Haskell class's or family's
+/// infix head (`class a :<: b`, `type family a :+ b`).
 fn name_cost(node: tree_sitter::Node) -> (usize, usize) {
     // Owned string/vector bookkeeping, separator and UTF-8 name bytes.
     let cost =
@@ -86,7 +86,7 @@ fn name_cost(node: tree_sitter::Node) -> (usize, usize) {
         kind => node
             .child_by_field_name("name")
             .or_else(|| {
-                (kind == "class")
+                matches!(kind, "class" | "type_family" | "data_family")
                     .then(|| super::haskell::infix_operator(node))
                     .flatten()
             })

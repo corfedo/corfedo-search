@@ -87,16 +87,21 @@ fn walk_haskell_tree(root: Node, source: &[u8], symbols: &mut Vec<ExtractedSymbo
                 for member in body.named_children(&mut cursor) {
                     match member.kind() {
                         "signature" => {
-                            for name_node in signature_names(member) {
+                            // The names of one signature share its header, found once.
+                            let names = signature_names(member);
+                            let Some(&last) = names.last() else {
+                                continue;
+                            };
+                            let header_end = super::name_geometry(member, last, &HEADER).2;
+                            for name_node in names {
                                 if let Some((name, name_node)) = declared_name(name_node, source) {
-                                    push(
-                                        symbols,
-                                        member,
+                                    let symbol = Declared {
+                                        node: member,
                                         name,
                                         name_node,
-                                        &members,
-                                        SymbolType::Method,
-                                    );
+                                        header_end,
+                                    };
+                                    symbol.push(symbols, &members, SymbolType::Method);
                                 }
                             }
                         }
@@ -132,20 +137,40 @@ fn push(
     context: &[String],
     symbol_type: SymbolType,
 ) {
-    let (start_line, end_line, byte_start, byte_end) = node_geometry(node);
-    let (name_start, name_end, header_end) = super::name_geometry(node, name_node, &HEADER);
-    symbols.push(ExtractedSymbol {
-        qualified_name: Some(qualified_name(context, &name)),
+    let header_end = super::name_geometry(node, name_node, &HEADER).2;
+    let symbol = Declared {
+        node,
         name,
-        symbol_type,
-        start_line,
-        end_line,
-        byte_start,
-        byte_end,
-        name_start,
-        name_end,
+        name_node,
         header_end,
-    });
+    };
+    symbol.push(symbols, context, symbol_type);
+}
+
+/// A declaration `node` named `name` by `name_node`, whose header ends at `header_end`.
+struct Declared<'t> {
+    node: Node<'t>,
+    name: String,
+    name_node: Node<'t>,
+    header_end: u32,
+}
+
+impl Declared<'_> {
+    fn push(self, symbols: &mut Vec<ExtractedSymbol>, context: &[String], symbol_type: SymbolType) {
+        let (start_line, end_line, byte_start, byte_end) = node_geometry(self.node);
+        symbols.push(ExtractedSymbol {
+            qualified_name: Some(qualified_name(context, &self.name)),
+            name: self.name,
+            symbol_type,
+            start_line,
+            end_line,
+            byte_start,
+            byte_end,
+            name_start: self.name_node.start_byte() as u32,
+            name_end: self.name_node.end_byte() as u32,
+            header_end: self.header_end,
+        });
+    }
 }
 
 /// The type or class a declaration declares: its `name` field, or the operator of an infix head
@@ -235,7 +260,7 @@ impl super::LanguageWalker for HaskellWalker {
     }
 
     fn extensions(&self) -> &[&str] {
-        &["hs", "lhs"]
+        &["hs"]
     }
 
     fn name(&self) -> &str {

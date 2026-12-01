@@ -533,6 +533,7 @@ fn language_classifier_matches_walker_name() {
     assert_eq!(reg.language_for_path("a.dart"), Some("dart"));
     assert_eq!(reg.language_for_path("a.lua"), Some("lua"));
     assert_eq!(reg.language_for_path("a.hs"), Some("haskell"));
+    assert_eq!(reg.language_for_path("a.lhs"), None);
     assert_eq!(reg.language_for_path("a.ml"), Some("ocaml"));
     assert_eq!(reg.language_for_path("a.fs"), Some("fsharp"));
     assert_eq!(reg.language_for_path("a.zig"), Some("zig"));

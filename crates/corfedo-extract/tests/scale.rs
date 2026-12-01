@@ -259,6 +259,20 @@ fn csharp_conditional_braces_recover_declarations_without_masking_literal_direct
     assert!(result.diagnostics.is_empty());
 }
 
+/// A distinct Haskell operator body for `i`, from symbol characters that never start a comment or
+/// form a reserved operator after `:`.
+fn operator(mut i: usize) -> String {
+    const SYMBOLS: &[u8] = b"!#$%&*+./<=>?^|";
+    let mut op = String::from("+");
+    loop {
+        op.push(char::from(SYMBOLS[i % SYMBOLS.len()]));
+        i /= SYMBOLS.len();
+        if i == 0 {
+            return op;
+        }
+    }
+}
+
 #[test]
 fn haskell_class_members_charge_their_qualified_names() {
     // One signature names many members, each qualified by the long class name.
@@ -275,12 +289,33 @@ fn haskell_class_members_charge_their_qualified_names() {
             .map(|i| format!("  m{i} :: a\n"))
             .collect::<String>()
     );
-    for source in [listed, infix] {
+    // Associated families with infix heads, each qualified by the long class name.
+    let families = format!(
+        "class {} a where\n{}",
+        "C".repeat(4096),
+        (0..20_000)
+            .map(|i| format!("  type family a :{} b\n", operator(i)))
+            .collect::<String>()
+    );
+    for source in [listed, infix, families] {
         assert!(matches!(
             LanguageRegistry::new().extract("members.hs", source.as_bytes()),
             Err(corfedo_extract::ExtractionError::Limit)
         ));
     }
+}
+
+#[test]
+fn haskell_wide_signatures_extract_in_linear_time() {
+    let names = (0..50_000)
+        .map(|i| format!("m{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let source = format!("class C a where\n  {names} :: a\n");
+    let started = std::time::Instant::now();
+    let symbols = LanguageRegistry::new().extract_from_file("wide.hs", source.as_bytes());
+    assert_eq!(symbols.len(), 50_001);
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
 }
 
 #[test]
