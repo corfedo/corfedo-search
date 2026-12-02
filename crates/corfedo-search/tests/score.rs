@@ -53,6 +53,24 @@ fn term_weights_divide_idf_by_its_mean() {
     assert_eq!(term_weights(&terms, 0, &[0, 0]), [1.0, 0.2]);
 }
 
+/// The search gives a query with one ranking term its role weight without reading build
+/// statistics: whatever `N` and `df` are, the term's idf ratio is exactly 1.
+#[test]
+fn one_term_weighs_its_role_weight_whatever_the_statistics() {
+    for role in [TermRole::Topic, TermRole::Request] {
+        let terms = [term("alpha", role)];
+        for files in [0, 1, 2, 7, 100, 4_093, 1 << 20, u64::from(u32::MAX) * 64] {
+            for df in [0, 1, files / 3, files.saturating_sub(1), files, files * 2] {
+                assert_eq!(
+                    term_weights(&terms, files, &[df]),
+                    [weight(role)],
+                    "{files} files, df {df}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn evidence_sums_its_signals() {
     assert_eq!(evidence(tokens(0, false, false, false), 0.0), 0.0);

@@ -218,7 +218,9 @@ impl<'a> Selector<'a> {
     /// The selector of `plan` over `shards`, the admitted shards of `scope`, which holds every
     /// shard of the pinned builds in position order, with the module ranking `modules`. Computes
     /// the term factors of every repository with an admitted shard, the repositories dealt to
-    /// the calling thread and to extra workers of `workers`; `None` when the work stopped.
+    /// the calling thread and to extra workers of `workers`; `None` when the work stopped. With
+    /// one ranking term its idf ratio is 1 in every build, so its factor is its weight and no
+    /// build statistics are read.
     pub(super) fn new(
         plan: &'a QueryPlan,
         scope: &[&'a LoadedShard],
@@ -231,10 +233,12 @@ impl<'a> Selector<'a> {
         let terms = plan.query().ranking_terms();
         let forms: Vec<TermForms> = terms.iter().map(TermForms::new).collect();
         let mut factors = Vec::new();
-        if !terms.is_empty() {
-            let mut admitted: Vec<RepositoryId> =
-                shards.iter().map(|s| shard_position(s).0).collect();
-            admitted.dedup();
+        let mut admitted: Vec<RepositoryId> = shards.iter().map(|s| shard_position(s).0).collect();
+        admitted.dedup();
+        if let [term] = terms {
+            let factor = vec![score::weight(term.role)];
+            factors = admitted.iter().map(|r| (*r, factor.clone())).collect();
+        } else if !terms.is_empty() {
             let builds: Vec<&[&LoadedShard]> = scope
                 .chunk_by(|a, b| shard_position(a).0 == shard_position(b).0)
                 .filter(|build| admitted.binary_search(&shard_position(build[0]).0).is_ok())
