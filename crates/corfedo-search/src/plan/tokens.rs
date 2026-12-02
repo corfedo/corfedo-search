@@ -8,6 +8,10 @@
 //! content count is the number of those token starts. A term's forms are distinct and none is a
 //! prefix of another, so each key matches at most one of them and each token start counts once.
 //!
+//! A lookup scans the key range of each path form once. The lowercase of every content form
+//! starts with exactly one path form, so the keys a content form matches lie in that path
+//! form's range, and the scan reads their content and declared lists there.
+//!
 //! Work units: one per key a scan reads ([`corfedo_shard::TokenPrefixed::scanned`]) and one per
 //! posting or bitmap word of every list read, also when a lookup finds nothing; the statistics
 //! add, per term and shard, the bytes of a bitmap over the shard's files and one unit per word
@@ -19,8 +23,28 @@ use corfedo_model::WorkMeter;
 use corfedo_query::analysis::Term;
 use corfedo_shard::{TokenField, TokenList, TokenPostings};
 
-/// Every field of the token postings, as a mask.
-const ALL_FIELDS: u8 = 0xf;
+/// The content and declared-name fields, as a mask.
+const WRITTEN: u8 = TokenField::Content as u8 | TokenField::Declared as u8;
+
+/// The fields a lookup reads. Each set has a path field, whose lists need every path form's
+/// range read: a set of content fields alone would read keys outside the content forms' ranges
+/// and charge them.
+#[derive(Clone, Copy)]
+enum Fields {
+    /// Every field.
+    All,
+    /// The fields of the statistics' `df`: content and path.
+    Frequency,
+}
+
+impl Fields {
+    fn mask(self) -> u8 {
+        match self {
+            Self::All => 0xf,
+            Self::Frequency => TokenField::Content as u8 | TokenField::Path as u8,
+        }
+    }
+}
 
 /// A term's forms for token-postings lookups.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,14 +52,36 @@ pub struct TermForms {
     content: Vec<String>,
     path: Vec<String>,
     case: bool,
+    /// For a case-sensitive term, per path form the indices of the content forms whose
+    /// lowercase starts with it; empty otherwise. Each content form is in one group: its
+    /// lowercase is the lowercase of a cut part, which a path form starts, and two path forms
+    /// that both started it would start each other.
+    groups: Vec<Vec<usize>>,
 }
 
 impl TermForms {
     pub fn new(term: &Term) -> Self {
+        let (content, path, case) = (
+            term.content_forms(),
+            term.path_forms(),
+            term.case_sensitive(),
+        );
+        let groups = if case {
+            path.iter()
+                .map(|p| {
+                    (0..content.len())
+                        .filter(|&c| content[c].to_ascii_lowercase().starts_with(p.as_str()))
+                        .collect()
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         Self {
-            content: term.content_forms(),
-            path: term.path_forms(),
-            case: term.case_sensitive(),
+            content,
+            path,
+            case,
+            groups,
         }
     }
 
@@ -54,17 +100,14 @@ impl TermForms {
         self.case
     }
 
-    /// The scans of the term: forms, whether they match as written, and the fields of the keys
-    /// they match that hold the term's evidence. A case-insensitive term's content forms are
-    /// its path forms, so one scan reads every field.
-    fn scans(&self) -> [(&[String], bool, u8); 2] {
-        const CONTENT: u8 = TokenField::Content as u8 | TokenField::Declared as u8;
-        const PATH: u8 = TokenField::File as u8 | TokenField::Path as u8;
-        if self.case {
-            [(&self.content, true, CONTENT), (&self.path, false, PATH)]
-        } else {
-            [(&self.path, false, CONTENT | PATH), (&[], false, 0)]
-        }
+    /// Whether `key`, a key in the range of path form `form`, holds the term's content and
+    /// declared evidence: always for a case-insensitive term, whose content forms are its path
+    /// forms, and otherwise when it starts with a content form of the form's group as written.
+    fn written(&self, form: usize, key: &[u8]) -> bool {
+        !self.case
+            || self.groups[form]
+                .iter()
+                .any(|&c| key.starts_with(self.content[c].as_bytes()))
     }
 }
 
@@ -94,50 +137,47 @@ impl TokenEvidence {
 fn each_list<'a>(
     postings: TokenPostings<'a>,
     term: &TermForms,
-    fields: u8,
+    fields: Fields,
     meter: &mut WorkMeter,
     mut list: impl FnMut(TokenField, TokenList<'a>),
 ) -> Option<()> {
-    for (forms, case, scanned) in term.scans() {
-        let mask = scanned & fields;
-        if mask == 0 {
-            continue;
+    let fields = fields.mask();
+    for (f, form) in term.path.iter().enumerate() {
+        let form = form.as_bytes();
+        let bound = postings.search_bound();
+        if bound > 0 && !meter.spend(bound) {
+            return None;
         }
-        for form in forms {
-            let form = form.as_bytes();
-            let bound = postings.search_bound();
-            if bound > 0 && !meter.spend(bound) {
+        let mut keys = postings.prefixed(form);
+        meter.refund(bound - keys.scanned());
+        loop {
+            let bound = keys.next_bound();
+            if bound == 0 {
+                break;
+            }
+            if !meter.spend(bound) {
                 return None;
             }
-            let mut keys = postings.prefixed(form);
-            meter.refund(bound - keys.scanned());
-            loop {
-                let bound = keys.next_bound();
-                if bound == 0 {
-                    break;
-                }
-                if !meter.spend(bound) {
-                    return None;
-                }
-                let before = keys.scanned();
-                let entry = keys.next();
-                meter.refund(bound - (keys.scanned() - before));
-                let Some(entry) = entry else {
-                    break;
-                };
-                if case && !entry.key.as_bytes().starts_with(form) {
+            let before = keys.scanned();
+            let entry = keys.next();
+            meter.refund(bound - (keys.scanned() - before));
+            let Some(entry) = entry else {
+                break;
+            };
+            let mask = if term.written(f, entry.key.as_bytes()) {
+                fields
+            } else {
+                fields & !WRITTEN
+            };
+            for field in TokenField::ALL {
+                if mask & field.bit() == 0 {
                     continue;
                 }
-                for field in TokenField::ALL {
-                    if mask & field.bit() == 0 {
-                        continue;
+                if let Some(files) = entry.list(field) {
+                    if !meter.spend(decode_cost(files.files)) {
+                        return None;
                     }
-                    if let Some(files) = entry.list(field) {
-                        if !meter.spend(decode_cost(files.files)) {
-                            return None;
-                        }
-                        list(field, files);
-                    }
+                    list(field, files);
                 }
             }
         }
@@ -157,7 +197,7 @@ pub fn file_evidence(
     }
     let mut evidence = vec![TokenEvidence::default(); postings.universe() as usize];
     let mut touched: Vec<u32> = vec![];
-    each_list(postings, term, ALL_FIELDS, meter, |field, list| {
+    each_list(postings, term, Fields::All, meter, |field, list| {
         // Content lists carry one count per file; the others none.
         let mut counts = list.counts();
         for file in list.files.iter() {
@@ -242,7 +282,7 @@ pub(crate) fn text_node_words(
     }
     let mut marked = Marked::new(postings.universe());
     for term in terms {
-        each_list(postings, term, ALL_FIELDS, meter, |_, list| {
+        each_list(postings, term, Fields::All, meter, |_, list| {
             marked.mark(list)
         })?;
     }
@@ -265,7 +305,6 @@ pub fn statistics<'a>(
     terms: &[TermForms],
     meter: &mut WorkMeter,
 ) -> Option<Statistics> {
-    const FIELDS: u8 = TokenField::Content as u8 | TokenField::Path as u8;
     if !meter.spend(0) {
         return None;
     }
@@ -282,7 +321,9 @@ pub fn statistics<'a>(
                 return None;
             }
             let mut marked = Marked::new(postings.universe());
-            each_list(postings, term, FIELDS, meter, |_, list| marked.mark(list))?;
+            each_list(postings, term, Fields::Frequency, meter, |_, list| {
+                marked.mark(list)
+            })?;
             if !meter.spend(words) {
                 return None;
             }

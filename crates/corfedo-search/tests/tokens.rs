@@ -427,3 +427,203 @@ fn lookups_that_read_nothing_still_stop() {
             .contains(&PartialReason::Cancelled)
     );
 }
+
+/// A symbol whose written forms are not prefixes of each other while one lowercase form is a
+/// prefix of the other: `Http` and `HTTPClient` stay content forms, and `http` is the only path
+/// form. Evidence, text-node sets and `df` equal a direct scan.
+#[test]
+fn forms_that_differ_by_case_equal_a_direct_scan() {
+    let build = build();
+    let t = term("Http-HTTPClient", TermKind::Symbol, &[]);
+    let forms = TermForms::new(&t);
+    assert!(forms.case_sensitive());
+    assert_eq!(forms.content(), ["Http", "HTTPClient"]);
+    assert_eq!(forms.path(), ["http"]);
+    let (mut counted, mut df) = (false, 0);
+    for shard in &build {
+        let reader = &shard.reader;
+        let want: Vec<(u32, TokenEvidence)> = (0..reader.file_count())
+            .map(|o| (o, scan(reader, o, &t)))
+            .filter(|(_, e)| e.any())
+            .collect();
+        counted |= want.iter().any(|(_, e)| e.count > 0);
+        df += want.iter().filter(|(_, e)| e.count > 0 || e.path).count() as u64;
+        let got = file_evidence(reader.token_postings(), &forms, &mut unlimited()).unwrap();
+        assert_eq!(got, want);
+        let files: Vec<u32> = want.iter().map(|(o, _)| *o).collect();
+        let forms = std::slice::from_ref(&forms);
+        let got = text_node_files(reader.token_postings(), forms, &mut unlimited()).unwrap();
+        assert_eq!(got, files);
+    }
+    assert!(counted);
+    let got = statistics(
+        build.iter().map(|s| s.reader.token_postings()),
+        std::slice::from_ref(&forms),
+        &mut unlimited(),
+    )
+    .unwrap();
+    assert_eq!(got.df, [df]);
+}
+
+#[test]
+fn a_case_sensitive_term_scans_its_range_once() {
+    let shard = charged_shard();
+    let postings = shard.reader.token_postings();
+    let looked = TermForms::new(&term("gammaRay", TermKind::Symbol, &[]));
+    assert_eq!(looked.content(), ["gammaRay"]);
+    assert_eq!(looked.path(), ["gammaray"]);
+    // The block search reads the block's first key; the scan reads `a` to `g` and `gamma` below
+    // the range, `gammaRay` in it and `go`, which ends it; the one list read is the content
+    // posting of `gammaRay`.
+    let mut work = unlimited();
+    let got = file_evidence(postings, &looked, &mut work).unwrap();
+    assert_eq!(got, [(0, tokens(1, false, false, false))]);
+    assert_eq!(work.summary().work_units, 1 + 8 + 1 + 1 + 1);
+}
+
+const CONTENT_FIELDS: [TokenField; 2] = [TokenField::Content, TokenField::Declared];
+const PATH_FIELDS: [TokenField; 2] = [TokenField::File, TokenField::Path];
+
+/// A lookup that scans the content forms and then the path forms of a term, each in its own
+/// range, with the charges of the token-postings lookups: the reference for the work of one
+/// scan per path form. `fields` selects the lists read.
+fn separate_scans(
+    postings: corfedo_shard::TokenPostings<'_>,
+    forms: &TermForms,
+    fields: &[TokenField],
+    meter: &mut WorkMeter,
+) -> Option<()> {
+    let scans: [(&[String], bool, &[TokenField]); 2] = [
+        (forms.content(), true, &CONTENT_FIELDS),
+        (forms.path(), false, &PATH_FIELDS),
+    ];
+    for (forms, written, scanned) in scans {
+        let read: Vec<TokenField> = scanned
+            .iter()
+            .copied()
+            .filter(|f| fields.contains(f))
+            .collect();
+        if read.is_empty() {
+            continue;
+        }
+        for form in forms {
+            let bound = postings.search_bound();
+            if bound > 0 && !meter.spend(bound) {
+                return None;
+            }
+            let mut keys = postings.prefixed(form.as_bytes());
+            meter.refund(bound - keys.scanned());
+            loop {
+                let bound = keys.next_bound();
+                if bound == 0 {
+                    break;
+                }
+                if !meter.spend(bound) {
+                    return None;
+                }
+                let before = keys.scanned();
+                let entry = keys.next();
+                meter.refund(bound - (keys.scanned() - before));
+                let Some(entry) = entry else { break };
+                if written && !entry.key.as_bytes().starts_with(form.as_bytes()) {
+                    continue;
+                }
+                for field in &read {
+                    if let Some(list) = entry.list(*field) {
+                        let units = match list.files {
+                            PostingList::Bitmap { words, .. } => words.len() as u64 / 8,
+                            list => u64::from(list.len()),
+                        };
+                        if !meter.spend(units) {
+                            return None;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Some(())
+}
+
+/// Case-sensitive terms over shards where the two scans differ: a range read for path lists
+/// only (`Gamma` in 256 paths), and several path forms with groups of content forms whose
+/// ranges start in different blocks (`Alpha-Bravo-ALPHAX`).
+fn charge_cases() -> Vec<(Fixture, Term)> {
+    let gamma = fixture(
+        identity(4, 4),
+        0,
+        1,
+        (0..256)
+            .map(|i| file(&format!("aaa/Gamma/{i:03}.txt"), "omega\n"))
+            .collect(),
+    );
+    let fillers = (0..14u8)
+        .flat_map(|i| {
+            let c = char::from(b'a' + i);
+            [format!("bet{c}"), format!("zz{c}")]
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let first = format!("Alpha {fillers} bqa bzz");
+    let groups = fixture(
+        identity(5, 5),
+        0,
+        1,
+        (0..1600)
+            .map(|i| {
+                let path = char::from_u32(0x4e00 + i).unwrap().to_string();
+                file(&path, if i == 0 { &first } else { "ALPHAX" })
+            })
+            .collect(),
+    );
+    vec![
+        (charged_shard(), term("gammaRay", TermKind::Symbol, &[])),
+        (gamma, term("Gamma", TermKind::Symbol, &[])),
+        (groups, term("Alpha-Bravo-ALPHAX", TermKind::Symbol, &[])),
+    ]
+}
+
+/// Under every work limit, a lookup that scanning the content and path forms separately
+/// completes also completes, and with no more work units.
+#[test]
+fn one_scan_per_path_form_completes_within_the_work_of_separate_scans() {
+    for (shard, t) in charge_cases() {
+        let postings = shard.reader.token_postings();
+        let forms = TermForms::new(&t);
+        let words = u64::from(postings.universe()).div_ceil(64);
+        let frequency = [TokenField::Content, TokenField::Path];
+        let mut completed = 0;
+        for limit in 1..2048 {
+            let mut separate = meter(limit);
+            let separate_done =
+                separate_scans(postings, &forms, &TokenField::ALL, &mut separate).is_some();
+            let mut merged = meter(limit);
+            let merged_done = file_evidence(postings, &forms, &mut merged).is_some();
+            assert!(
+                !separate_done || merged_done,
+                "{}: evidence, limit {limit}",
+                t.text
+            );
+            if separate_done {
+                completed += 1;
+                assert!(merged.summary().work_units <= separate.summary().work_units);
+            }
+            let mut separate = meter(limit);
+            let separate_done = separate.spend(words * 8)
+                && separate_scans(postings, &forms, &frequency, &mut separate).is_some()
+                && separate.spend(words);
+            let mut merged = meter(limit);
+            let merged_done =
+                statistics([postings], std::slice::from_ref(&forms), &mut merged).is_some();
+            assert!(
+                !separate_done || merged_done,
+                "{}: df, limit {limit}",
+                t.text
+            );
+            if separate_done {
+                assert!(merged.summary().work_units <= separate.summary().work_units);
+            }
+        }
+        assert!(completed > 0, "{}", t.text);
+    }
+}
