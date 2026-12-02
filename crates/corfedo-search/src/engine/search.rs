@@ -153,10 +153,11 @@ impl SearchEngine {
         // File-match hits are rendered with the table of the ranking terms' forms, whose
         // preparation is reserved before it is built.
         let terms = if result_type == ResultType::FileMatch {
-            if !meter.spend(FormTable::preparation_units(selector.forms())) {
+            let captured = plan.captured_terms(selector.forms());
+            if !meter.spend(FormTable::preparation_units(selector.forms(), captured)) {
                 return Err(no_progress(meter.finish(), pruned));
             }
-            Some(FormTable::new(selector.forms()))
+            Some(FormTable::new(selector.forms(), captured))
         } else {
             None
         };

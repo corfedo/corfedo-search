@@ -24,12 +24,15 @@ pub(super) const RENDER_RANGES: usize = 1 << 16;
 const ROOT_UNITS: u64 = 256;
 
 /// The content forms of a query's ranking terms in one trie over their ASCII-lowercased bytes,
-/// built once per search, so one pass over a hit's content finds the forms of every term.
+/// built once per search, so one pass over a hit's content finds the forms of every term. Terms
+/// whose occurrences a hit's capture already holds ([`QueryPlan::captured_terms`]) are left out.
 pub(super) struct FormTable {
     /// Per lowercased first byte, the node of that byte; 0 for none.
     root: Box<[u32; 256]>,
     /// The nodes, the root at 0, a node's depth the length of the forms that end at it.
     nodes: Vec<FormNode>,
+    /// The terms in the table, bit `t` for term `t`.
+    rendered: u128,
 }
 
 #[derive(Default)]
@@ -49,12 +52,18 @@ struct FormEnd {
 }
 
 impl FormTable {
-    pub(super) fn new(terms: &[TermForms]) -> Self {
+    /// The table of the terms of `terms` that are not in `captured`, bit `t` for term `t`.
+    pub(super) fn new(terms: &[TermForms], captured: u128) -> Self {
         let mut table = Self {
             root: Box::new([0; 256]),
             nodes: vec![FormNode::default()],
+            rendered: 0,
         };
         for (term, forms) in terms.iter().enumerate() {
+            if captured >> term & 1 == 1 {
+                continue;
+            }
+            table.rendered |= 1 << term;
             for form in forms.content() {
                 let mut at = 0;
                 for b in form.bytes() {
@@ -74,13 +83,15 @@ impl FormTable {
         table
     }
 
-    /// The preparation units of the table of `terms`, known before it is built: its root and one
-    /// per byte of each form.
-    pub(super) fn preparation_units(terms: &[TermForms]) -> u64 {
+    /// The preparation units of the table of `terms` without `captured`, known before it is
+    /// built: its root and one per byte of each form.
+    pub(super) fn preparation_units(terms: &[TermForms], captured: u128) -> u64 {
         ROOT_UNITS
             + terms
                 .iter()
-                .flat_map(TermForms::content)
+                .enumerate()
+                .filter(|(t, _)| captured >> t & 1 == 0)
+                .flat_map(|(_, forms)| forms.content())
                 .map(|f| f.len() as u64)
                 .sum::<u64>()
     }
@@ -112,12 +123,13 @@ impl FormTable {
         node
     }
 
-    /// Adds to `found` the range of each content form of a term in `terms`, bit `t` for term
-    /// `t`, that begins at a token start of `content`, in file order: each range once, also
-    /// where forms overlap or one is a prefix of another, the first [`RENDER_RANGES`] and the
-    /// next when there are more. One pass over `content` looks up the bytes at each token start
-    /// in the table, up to the start of the range after the first [`RENDER_RANGES`]; `None`
-    /// when the work stopped.
+    /// Adds to `found`, which holds a hit's captured ranges in file order, the range of each
+    /// content form of a term in `terms` and in the table, bit `t` for term `t`, that begins at
+    /// a token start of `content` and is not a captured range, in file order: each range once,
+    /// also where forms overlap or one is a prefix of another. One pass over `content` looks up
+    /// the bytes at each token start in the table, up to where [`RENDER_RANGES`] distinct
+    /// ranges, captured or found, begin before it: a range from there is not among the first
+    /// [`RENDER_RANGES`]. Without such a term it reads nothing. `None` when the work stopped.
     pub(super) fn occurrences(
         &self,
         terms: u128,
@@ -125,24 +137,40 @@ impl FormTable {
         meter: &mut WorkMeter,
         found: &mut Vec<ByteRange>,
     ) -> Option<()> {
+        let terms = terms & self.rendered;
         if terms == 0 {
             return Some(());
         }
-        // One unit per byte: its token-start test and the first byte of a lookup from it. When
-        // the ranges stop, the bytes after the start of the last one are refunded.
-        if !meter.spend(content.len() as u64) {
+        let base = found.len();
+        // Where the ranges are cut after `added` found ones: a range that begins at or after the
+        // start of the captured range with RENDER_RANGES - `added` captured ranges before it
+        // follows RENDER_RANGES distinct ranges.
+        let cutoff = |found: &[ByteRange], added: usize| {
+            RENDER_RANGES.checked_sub(added).map_or(0, |k| {
+                found[..base]
+                    .get(k)
+                    .map_or(content.len(), |r| r.start() as usize)
+            })
+        };
+        let mut limit = cutoff(found, 0);
+        // One unit per byte up to the cut: its token-start test and the first byte of a lookup
+        // from it. The bytes the scan does not reach are refunded.
+        if !meter.spend(limit as u64) {
             return None;
         }
-        let base = found.len();
-        for start in 0..content.len() {
+        let charged = limit;
+        let mut start = 0;
+        while start < limit {
             let Some(mut at) = self.child(0, content[start]) else {
+                start += 1;
                 continue;
             };
             if !token_start(content, start) {
+                start += 1;
                 continue;
             }
             let mut end = start + 1;
-            loop {
+            'forms: loop {
                 for form in &self.nodes[at as usize].forms {
                     if (terms >> form.term) & 1 == 0 {
                         continue;
@@ -161,10 +189,19 @@ impl FormTable {
                     if found.len() > base && found.last() == Some(&range) {
                         continue;
                     }
+                    // A captured range counts once; captured ranges do not overlap, so at most
+                    // one begins here.
+                    if found[..base]
+                        .binary_search_by_key(&range.start(), |r| r.start())
+                        .is_ok_and(|i| found[i] == range)
+                    {
+                        continue;
+                    }
                     found.push(range);
-                    if found.len() - base > RENDER_RANGES {
-                        meter.refund((content.len() - start - 1) as u64);
-                        return Some(());
+                    limit = limit.min(cutoff(found, found.len() - base));
+                    // Longer forms from this start sort after this range.
+                    if limit <= start {
+                        break 'forms;
                     }
                 }
                 if end == content.len() || self.nodes[at as usize].children.is_empty() {
@@ -178,7 +215,9 @@ impl FormTable {
                     None => break,
                 }
             }
+            start += 1;
         }
+        meter.refund((charged - start.min(charged)) as u64);
         Some(())
     }
 }

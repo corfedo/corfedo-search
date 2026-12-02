@@ -252,6 +252,43 @@ fn overlapping_ranges_merge_and_touching_ones_stay_apart() {
     assert_eq!(ranges(&query, reader, 0, max), [(0, 6)]);
 }
 
+/// An identifier literal's capture holds the token-start occurrences of its term, so the search
+/// renders them without the term scan. Where two occurrences of the literal can overlap, the
+/// capture gives the leftmost without overlap and the term scan adds the one at a token start
+/// inside another: in `statuStatus`, `status` at 4 (captured) and at 9. The ranges equal the
+/// reference in every case and case mode.
+#[test]
+fn identifier_literals_render_the_occurrences_of_their_terms() {
+    let max = SearchOptions::default().max_file_bytes;
+    let content = "let statuStatus = status;\nparse_header(x); ParseHeader parse_headers\n";
+    let cases = [
+        ("status", CaseMode::No, vec![(4, 15), (18, 24)]),
+        ("parse_header", CaseMode::No, vec![(26, 38), (55, 67)]),
+        ("parse_header", CaseMode::Yes, vec![(26, 38), (55, 67)]),
+        ("ParseHeader", CaseMode::Auto, vec![(43, 54)]),
+        ("Parse_Header", CaseMode::No, vec![(26, 38), (55, 67)]),
+    ];
+    for (text, case_mode, expected) in cases {
+        let query = prepare(SearchAst::Literal {
+            text: text.into(),
+            field: None,
+            case_mode,
+        });
+        let (corpus, hits) = first_page(
+            vec![file("a.rs", content)],
+            &query,
+            options(ResultType::FileMatch, 5, max),
+        );
+        assert_eq!(pairs(&hits[0]), expected, "{text} {case_mode:?}");
+        let reader = reader(&corpus, &hits[0].rank.identity.file);
+        assert_eq!(
+            ranges(&query, reader, 0, max),
+            expected,
+            "{text} {case_mode:?}"
+        );
+    }
+}
+
 /// A file with `retry` outside a declaration (line 0), on the first line of the declaration
 /// `retry_policy` (line 7) and inside it (line 14), the lines far enough apart to be separate
 /// chunks.
@@ -964,4 +1001,145 @@ fn a_range_captured_and_found_as_a_term_occurrence_counts_once_at_the_cut() {
         [(0, 1), first, second, third, fourth, line(32_768)[0]]
     );
     assert!(content_match.ranges_truncated);
+}
+
+/// An identifier literal whose ranges merge with another content leaf's keeps its term
+/// occurrences at the cut: in 40,000 `retry-ab` lines the literals `retry`, `retry-a` and `-ab`
+/// capture merged ranges, and the token starts of `retry` count as distinct ranges before the
+/// cut as they do without workers and with them.
+#[test]
+fn an_identifier_literal_merged_with_other_captures_keeps_its_occurrences_at_the_cut() {
+    const FIRST: &str = "retry\n";
+    const LINE: &str = "retry-ab\n";
+    let query = prepare(and(vec![
+        literal_query("retry"),
+        literal_query("retry-a"),
+        literal_query("-ab"),
+    ]));
+    let mut options = options(
+        ResultType::FileMatch,
+        4,
+        SearchOptions::default().max_file_bytes,
+    );
+    options.max_ranges_per_hit = 6;
+    let parts = (0..2)
+        .map(|p| {
+            (0..2)
+                .map(|i| {
+                    after_first(
+                        &format!("src/p{p}{i}.rs"),
+                        FIRST,
+                        LINE,
+                        40_000,
+                        (32_767, 32_769),
+                    )
+                })
+                .collect()
+        })
+        .collect();
+    let corpus = Corpus::served(repository(1, parts));
+    let (hits, _, _) = capped_pages(&corpus, &query, options);
+    assert_eq!(hits.len(), 4);
+    let at = |k| offset(FIRST, LINE, k);
+    let merged = |k| (at(k), at(k) + 8);
+    let expected = vec![
+        (0, 5),
+        merged(1),
+        merged(2),
+        merged(3),
+        merged(32_767),
+        (at(32_768), at(32_768) + 5),
+    ];
+    assert_eq!(pairs(&hits[0]), expected);
+}
+
+/// The term occurrences of an identifier literal count toward the cut when a regex's capture
+/// spans them: 65,536 `retry` lines under one `retry.*end` match leave ranges out.
+#[test]
+fn an_identifier_literal_under_a_spanning_capture_leaves_ranges_out() {
+    let source = format!("{}end\n", "retry\n".repeat(65_536));
+    let query = prepare(and(vec![literal_query("retry"), regex("(?s:retry.*end)")]));
+    let (_, hits) = first_page(
+        vec![file("a.rs", &source)],
+        &query,
+        options(
+            ResultType::FileMatch,
+            1,
+            SearchOptions::default().max_file_bytes,
+        ),
+    );
+    assert!(hits[0].content_match.as_ref().unwrap().ranges_truncated);
+}
+
+/// The scan of a sparse term stops where the captured ranges of an identifier literal and the
+/// term's ranges found so far reach the cut: with `config` after or before 65,537 or 65,536
+/// `zip` lines and 1 MiB of spaces, the hits render within the budget that the scan of both
+/// terms needed, without reading the spaces.
+#[test]
+fn the_term_scan_stops_where_captured_and_found_ranges_reach_the_cut() {
+    let query = prepare(and(vec![literal_query("zip"), text("config")]));
+    let spaces = " ".repeat(1 << 20);
+    for (source, budget) in [
+        (
+            format!("{}{spaces}config\n", "zip\n".repeat(65_537)),
+            3_400_000,
+        ),
+        (
+            format!("config\n{}{spaces}", "zip\n".repeat(65_536)),
+            6_000_000,
+        ),
+    ] {
+        let corpus = Corpus::served(repository(
+            1,
+            vec![vec![file("a.rs", &source), file("b.rs", &source)]],
+        ));
+        let options = options(
+            ResultType::FileMatch,
+            2,
+            SearchOptions::default().max_file_bytes,
+        );
+        let full = corpus.search(&query, options, UNBOUNDED, None).unwrap();
+        assert_eq!(file_hits(&full).len(), 2);
+        let bounded = corpus.search(&query, options, budget, None).unwrap();
+        assert!(bounded.results == full.results);
+        // Two hits of 1.3 MiB: reading the spaces would cost over 2 M units more.
+        assert!(
+            full.execution.work_units < budget - 1_000_000,
+            "{}",
+            full.execution.work_units
+        );
+    }
+}
+
+/// A literal whose occurrences another capturing leaf can overlap keeps its term occurrences,
+/// which count at the cut: with a second literal, a regex, a literal in a disjunction, and two
+/// identifiers whose ends overlap (`parse` and `error` in `parsError`), the capped hits equal
+/// the reference without workers and with them.
+#[test]
+fn literals_overlapped_by_other_captures_render_as_the_reference_at_the_cut() {
+    const FIRST: &str = "retry\n";
+    const LINE: &str = "retry-ab\n";
+    let retries = |path: &str| after_first(path, FIRST, LINE, 40_000, (32_767, 32_769));
+    let mut options = options(
+        ResultType::FileMatch,
+        4,
+        SearchOptions::default().max_file_bytes,
+    );
+    options.max_ranges_per_hit = 6;
+    for query in [
+        and(vec![literal_query("retry"), literal_query("retry-ab")]),
+        and(vec![literal_query("retry"), regex("retry-ab")]),
+        and(vec![
+            literal_query("retry"),
+            or(vec![
+                literal_query("never_matches"),
+                literal_query("retry-ab"),
+            ]),
+        ]),
+    ] {
+        capped(retries, &prepare(query), options);
+    }
+    let parses = |path: &str| after_first(path, "parse\n", "parsError\n", 25_000, (21_844, 21_846));
+    let query = and(vec![literal_query("parse"), literal_query("error")]);
+    capped(parses, &prepare(query), options);
 }

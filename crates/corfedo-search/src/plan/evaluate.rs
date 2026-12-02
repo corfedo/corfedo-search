@@ -6,6 +6,7 @@ use super::{
     candidates::leaf_postings,
     matching::{Occurrences, RegexUnits, matches_bytes, probe_bytes, symbol_matches},
     postings::Postings,
+    tokens::TermForms,
 };
 use corfedo_model::{ByteRange, PartialReason, WorkMeter};
 use corfedo_query::Field;
@@ -40,6 +41,82 @@ impl QueryPlan {
             source_touched: false,
         }
     }
+
+    /// The ranking terms of `terms`, bit `t` for term `t`, whose token-start occurrences in a
+    /// hit are among the ranges its capture holds ([`FileEvaluator::capture`]): when the tree's
+    /// only content or symbol-name leaf is a content literal in its root conjunction, the terms
+    /// with one content form that is the literal's whole text, ASCII case aside when the literal
+    /// matches case-insensitively and as written when it matches case-sensitively, and no two
+    /// occurrences of the literal can overlap. Every hit matches that literal, its capture holds
+    /// exactly the literal's occurrences, since no other leaf's ranges merge with them, and a
+    /// form occurrence at a token start is one of them with the same range. The hit's distinct
+    /// ranges are then the same with or without the term's occurrences.
+    pub(crate) fn captured_terms(&self, terms: &[TermForms]) -> u128 {
+        let capturing = self
+            .leaves
+            .iter()
+            .filter(|l| matches!(l.field, Field::Content | Field::SymbolName))
+            .count();
+        if capturing != 1 {
+            return 0;
+        }
+        let mut literals = Vec::new();
+        self.root_literals(&self.expression, &mut literals);
+        let mut captured = 0u128;
+        for (t, term) in terms.iter().enumerate().take(u128::BITS as usize) {
+            let [form] = term.content() else {
+                continue;
+            };
+            if literals.iter().any(|(needle, case)| {
+                let same = if *case {
+                    term.case_sensitive() && form == needle
+                } else {
+                    form.eq_ignore_ascii_case(needle)
+                };
+                same && !self_overlapping(needle.as_bytes(), *case)
+            }) {
+                captured |= 1 << t;
+            }
+        }
+        captured
+    }
+
+    /// The content literals of the root conjunction of `expr` as (text, case-sensitive).
+    fn root_literals<'p>(&'p self, expr: &Expr, out: &mut Vec<(&'p str, bool)>) {
+        match expr {
+            Expr::And(children) => {
+                for child in children {
+                    self.root_literals(child, out);
+                }
+            }
+            Expr::Leaf(i) => {
+                let leaf = &self.leaves[*i];
+                if let Matcher::Bytes {
+                    needle,
+                    case,
+                    exact: false,
+                    ..
+                } = &leaf.matcher
+                    && leaf.field == Field::Content
+                {
+                    out.push((needle, *case));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Whether two occurrences of `needle` can overlap: a proper prefix of it equals its suffix of
+/// the same length, compared as written when `case` and ASCII case-insensitively otherwise.
+fn self_overlapping(needle: &[u8], case: bool) -> bool {
+    let fold = |b: u8| if case { b } else { b.to_ascii_lowercase() };
+    (1..needle.len()).any(|len| {
+        needle[..len]
+            .iter()
+            .zip(&needle[needle.len() - len..])
+            .all(|(a, b)| fold(*a) == fold(*b))
+    })
 }
 
 pub(crate) struct FileEvaluator<'a, 'c> {

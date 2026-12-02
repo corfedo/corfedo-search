@@ -45,7 +45,7 @@ fn the_term_scan_stops_after_the_render_cap_and_one_more() {
         .iter()
         .map(crate::plan::tokens::TermForms::new)
         .collect();
-    let table = FormTable::new(&terms);
+    let table = FormTable::new(&terms, 0);
     let content = "retry\n".repeat(100_000);
     let mut found = vec![];
     let mut work = meter();
@@ -59,6 +59,86 @@ fn the_term_scan_stops_after_the_render_cap_and_one_more() {
     assert_eq!(found, expected);
     let ranges = RENDER_RANGES as u64 + 1;
     assert_eq!(work.summary().work_units, 6 * (ranges - 1) + 1 + 4 * ranges);
+}
+
+/// The terms of a query whose occurrences the capture of every hit holds: one content form that
+/// is the whole text of a content literal of the root conjunction, in a case the literal's
+/// matching covers, a literal whose occurrences cannot overlap, and no other content or
+/// symbol-name leaf whose ranges could merge with the literal's.
+#[test]
+fn captured_terms_are_those_of_root_identifier_literals() {
+    let content = |text: &str, case_mode| SearchAst::Literal {
+        text: text.into(),
+        field: None,
+        case_mode,
+    };
+    let captured = |ast: SearchAst| {
+        let plan = crate::plan::QueryPlan::new(ast).unwrap();
+        let forms: Vec<_> = plan
+            .query()
+            .ranking_terms()
+            .iter()
+            .map(crate::plan::tokens::TermForms::new)
+            .collect();
+        (plan.captured_terms(&forms), forms.len())
+    };
+    let long = "a_very_long_identifier_of_more_than_32_bytes";
+    let path = SearchAst::Literal {
+        text: "src".into(),
+        field: Some(Field::Path),
+        case_mode: CaseMode::No,
+    };
+    for (ast, expected) in [
+        (content("parse_header", CaseMode::No), (1, 1)),
+        (content("parse_header", CaseMode::Auto), (1, 1)),
+        (content("ParseHeader", CaseMode::Auto), (1, 1)),
+        (content("ParseHeader", CaseMode::No), (1, 1)),
+        (content("ParseHeader", CaseMode::Yes), (1, 1)),
+        // Case-sensitive literal, case-insensitive term: the term matches `PARSE_HEADER` too.
+        (content("parse_header", CaseMode::Yes), (0, 1)),
+        // `status` can overlap itself (`statuStatus`).
+        (content("status", CaseMode::No), (0, 1)),
+        // The form is cut at 32 bytes.
+        (content(long, CaseMode::No), (0, 1)),
+        // One term per part of a qualified name.
+        (content("Header::parse", CaseMode::No), (0, 2)),
+        (
+            SearchAst::And(vec![content("parse_header", CaseMode::No), path.clone()]),
+            (1, 1),
+        ),
+        // A second content leaf's ranges can merge with the literal's.
+        (
+            SearchAst::And(vec![
+                content("parse_header", CaseMode::No),
+                content("ParseHeader", CaseMode::Auto),
+            ]),
+            (0, 2),
+        ),
+        (
+            SearchAst::And(vec![
+                content("parse_header", CaseMode::No),
+                SearchAst::Text {
+                    text: "config".into(),
+                },
+            ]),
+            // The ranking terms in canonical order: `config`, then the literal's.
+            (0b10, 2),
+        ),
+        // A literal in a disjunction is not captured for every hit.
+        (
+            SearchAst::Or(vec![content("parse_header", CaseMode::No), path.clone()]),
+            (0, 1),
+        ),
+        // A text node's term is not a literal's.
+        (
+            SearchAst::Text {
+                text: "parse header".into(),
+            },
+            (0, 2),
+        ),
+    ] {
+        assert_eq!(captured(ast.clone()), expected, "{ast:?}");
+    }
 }
 
 fn meter() -> WorkMeter {
