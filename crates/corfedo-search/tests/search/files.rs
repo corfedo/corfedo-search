@@ -625,6 +625,80 @@ fn pages_equal_the_reference_on_the_hand_built_fixtures() {
     assert!(granted.load(Ordering::Acquire) > 0, "the steps fan out");
 }
 
+/// One repository whose shards a thread scores in turn: a large shard where most files carry
+/// the terms, a small one, a large one where other files and other terms carry them, and one
+/// without a candidate. The thread's buffers hold each shard's candidates after a shard of
+/// another size and other evidence, and the pages equal the reference.
+#[test]
+fn pages_equal_the_reference_over_shards_of_other_sizes_and_evidence() {
+    use corfedo_extract::SymbolType;
+    let declared = |path: &str, content: &str, name: &str, kind| {
+        let mut f = file(path, content);
+        let start = content.find(name).unwrap() as u32;
+        f.symbols = vec![symbol(&f, name, kind, start, start + name.len() as u32)];
+        f
+    };
+    let large = |tag: &str, every: usize| -> Vec<FileInput> {
+        (0..90)
+            .map(|i| {
+                let path = format!("src/{tag}/RetryPolicy{i:02}.rs");
+                match i % every {
+                    0 => declared(
+                        &path,
+                        "struct RetryPolicy; retry budget\n",
+                        "RetryPolicy",
+                        SymbolType::Struct,
+                    ),
+                    1 => file(&path, "RetryPolicy retry RetryPolicy\n"),
+                    2 => declared(
+                        &path,
+                        "class RetryPolicy { budget }\n",
+                        "RetryPolicy",
+                        SymbolType::Class,
+                    ),
+                    3 => file(&format!("docs/{tag}{i:02}.md"), "budget budget budget\n"),
+                    _ => file(&format!("lib/{tag}{i:02}.rs"), "nothing here\n"),
+                }
+            })
+            .collect()
+    };
+    let fixtures = repository(
+        41,
+        vec![
+            large("a", 4),
+            vec![
+                file("src/one.rs", "retry\n"),
+                file("src/two.rs", "budget RetryPolicy\n"),
+            ],
+            large("b", 7),
+            vec![file("src/none.rs", "nothing\n")],
+        ],
+    );
+    let mut seed = Seed(0x5107);
+    let corpus = Corpus::new(fixtures, &mut seed, true);
+    let (pool, _) = counting_pool();
+    let mut coverage = Coverage::default();
+    for (q, ast) in [
+        text("RetryPolicy retry budget"),
+        text("retry budget"),
+        literal_query("RetryPolicy"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        compare(
+            &corpus,
+            &prepare(ast),
+            SearchOptions::default().max_file_bytes,
+            &mut seed,
+            &pool,
+            &format!("query {q}"),
+            &mut coverage,
+        );
+    }
+    assert!(coverage.hits > 100, "{coverage:?}");
+}
+
 #[test]
 fn pages_equal_the_reference_on_random_corpora_trees_and_module_rankings() {
     let mut seed = Seed(0x5e1ec7);

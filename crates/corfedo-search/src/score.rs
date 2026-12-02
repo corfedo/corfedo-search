@@ -114,10 +114,22 @@ pub fn score(
     } else {
         let mut sum = 0.0;
         for (t, w) in weights.iter().enumerate() {
-            sum += w * evidence(t);
+            sum = add_term(sum, *w, evidence(t));
         }
         sum
     };
+    combine(prior, module, sum)
+}
+
+/// `sum + weight · evidence`: the sum of [`score`] after one more term.
+#[inline]
+pub fn add_term(sum: f64, weight: f64, evidence: f64) -> f64 {
+    sum + weight * evidence
+}
+
+/// `prior × module × sum`: [`score`] from its sum over the terms.
+#[inline]
+pub fn combine(prior: f64, module: f64, sum: f64) -> f64 {
     prior * module * sum
 }
 

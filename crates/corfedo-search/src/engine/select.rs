@@ -3,9 +3,13 @@
 //!
 //! A repository's factors come from the statistics of its pinned build over every shard of the
 //! build, also shards the superindex excludes. A candidate's evidence comes from token postings
-//! ([`tokens::file_evidence`]), its definition factor from the symbol table ([`declarations`]),
+//! ([`tokens::each_evidence`]), its definition factor from the symbol table ([`declarations`]),
 //! its prior from its file record and its module factor from the module ranking; the score and
-//! the rank are [`crate::score`]'s.
+//! the rank are [`crate::score`]'s. A shard's candidates are scored a term at a time: each
+//! term's postings and declarations in the shard are read and charged, and those of the shard's
+//! candidates are added to their sums ([`score::add_term`]) in term order, the order
+//! [`score::score`] adds them in, so the sums are the same; a term adds nothing to a candidate
+//! without its evidence.
 //!
 //! The statistics are computed per repository and a pass scores per shard, on the calling thread
 //! and, with a [`WorkerPool`], on extra workers that take the following repositories or shards
@@ -25,7 +29,7 @@ use crate::plan::sets::Candidates;
 use crate::plan::tokens::{self, TermForms, TokenEvidence};
 use crate::score;
 use corfedo_query::analysis::{Term, TermKind, TraitPreference};
-use corfedo_shard::{ShardReader, SymbolView};
+use corfedo_shard::{ShardReader, SymbolView, TokenField};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -85,52 +89,131 @@ pub(super) fn declarations<'r>(
     }
 }
 
-/// Per file of `reader` that declares `name` under `case` ([`declarations`]), in ordinal order,
-/// the greatest kind factor among those declarations: the `definition` of a symbol term with
-/// text `name`; `None` when the work stopped.
-fn definitions(
-    reader: &ShardReader,
-    name: &str,
-    case: bool,
-    meter: &mut WorkMeter,
-) -> Option<Vec<(u32, f64)>> {
-    let mut found: Vec<(u32, f64)> = Vec::new();
-    declarations(reader, name, case, meter, |symbol| {
-        if let Some(kind) = crate::content::canonical_kind(symbol.kind()) {
-            found.push((symbol.file(), score::definition_factor(kind)));
-        }
-    })?;
-    found.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(b.1.total_cmp(&a.1)));
-    found.dedup_by_key(|(file, _)| *file);
-    Some(found)
+/// A thread's buffers for scoring one shard's candidates at a time, one slot per candidate
+/// ([`Candidates::slot`]). Every slot is zero between shards: a shard's scoring clears the
+/// slots it wrote before the next shard is scored. The buffers grow, zeroed, to a shard's
+/// number of candidates when a candidate of it first has evidence of a term and they are
+/// shorter, at most once per shard whatever its number of candidates, and a shard without
+/// evidence allocates nothing. They are dropped when the thread's part of the pass ends.
+#[derive(Default)]
+struct Scratch {
+    /// The candidates before each word of the candidate bitmap.
+    prefix: Vec<u32>,
+    slots: Slots,
 }
 
-/// A term's evidence and definition factors in one shard, read in ascending file ordinal.
-struct TermLookup {
-    /// The files with evidence, in ordinal order.
-    evidence: Vec<(u32, TokenEvidence)>,
-    /// The files with a definition factor, in ordinal order.
-    definitions: Vec<(u32, f64)>,
-    at: (usize, usize),
+/// The per-candidate buffers of a [`Scratch`].
+#[derive(Default)]
+struct Slots {
+    /// Per slot, the score's sum over the ranking terms added so far.
+    sums: Vec<f64>,
+    /// Per slot, the ranking terms with a content count above zero in it, bit `t` for term `t`.
+    contents: Vec<u128>,
+    /// Per slot, the content count of the term being added.
+    counts: Vec<u32>,
+    /// Per slot, the declared, path and file evidence of the term being added, bits
+    /// [`DECLARED`], [`PATH`] and [`FILE`].
+    flags: Vec<u8>,
+    /// Per slot, the greatest kind factor of the declarations of the term being added, 0
+    /// without one: every kind factor is at least 1 and an `f32` ([`score::definition_factor`]).
+    definitions: Vec<f32>,
+    /// The slots with evidence or a declaration of the term being added: slot `s` is bit
+    /// `s % 64` of word `s / 64`.
+    touched: Vec<u64>,
+    /// The slots the shard being scored wrote, as `touched`.
+    written: Vec<u64>,
+    /// The words of `touched` and `written` that hold a slot of the shard being scored.
+    words: usize,
 }
 
-impl TermLookup {
-    /// The evidence and the definition factor of file `ordinal`, which follows the files asked
-    /// before.
-    fn of(&mut self, ordinal: u32) -> (TokenEvidence, f64) {
-        fn seek<T: Copy + Default>(list: &[(u32, T)], at: &mut usize, ordinal: u32) -> T {
-            while list.get(*at).is_some_and(|(file, _)| *file < ordinal) {
-                *at += 1;
+/// The bits of [`Slots::flags`].
+const DECLARED: u8 = 1;
+const PATH: u8 = 2;
+const FILE: u8 = 4;
+
+impl Slots {
+    /// Zeroes the slots the last shard wrote, for a shard of `candidates` candidates.
+    fn start(&mut self, candidates: u32) {
+        let words = self.words.min(self.written.len());
+        for (w, word) in self.written[..words].iter_mut().enumerate() {
+            let mut bits = std::mem::take(word);
+            if bits != 0 {
+                self.touched[w] = 0;
             }
-            match list.get(*at) {
-                Some((file, value)) if *file == ordinal => *value,
-                _ => T::default(),
+            while bits != 0 {
+                let s = w * 64 + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                self.sums[s] = 0.0;
+                self.contents[s] = 0;
+                self.counts[s] = 0;
+                self.flags[s] = 0;
+                self.definitions[s] = 0.0;
             }
         }
-        (
-            seek(&self.evidence, &mut self.at.0, ordinal),
-            seek(&self.definitions, &mut self.at.1, ordinal),
-        )
+        self.words = (candidates as usize).div_ceil(64);
+    }
+
+    /// Slot `s` of a shard of `candidates` candidates, marked touched by the term being added
+    /// and written by the shard; the buffers grow to `candidates` slots first when they are
+    /// shorter.
+    fn touch(&mut self, s: u32, candidates: u32) -> usize {
+        let slots = candidates as usize;
+        if self.sums.len() < slots {
+            // Every slot of a shorter buffer is zero: the shard wrote nothing yet, since a write
+            // would have grown the buffers, and the last shard's slots are cleared.
+            let words = slots.div_ceil(64);
+            *self = Self {
+                sums: vec![0.0; slots],
+                contents: vec![0; slots],
+                counts: vec![0; slots],
+                flags: vec![0; slots],
+                definitions: vec![0.0; slots],
+                touched: vec![0; words],
+                written: vec![0; words],
+                words,
+            };
+        }
+        let s = s as usize;
+        self.touched[s / 64] |= 1 << (s % 64);
+        self.written[s / 64] |= 1 << (s % 64);
+        s
+    }
+
+    /// Adds the evidence of term `t` with `factor` to the sums and content bits of the slots it
+    /// touched, and clears its evidence; with no factor it only clears.
+    fn add_term(&mut self, t: usize, factor: Option<f64>) {
+        for w in 0..self.words.min(self.touched.len()) {
+            let mut bits = std::mem::take(&mut self.touched[w]);
+            while bits != 0 {
+                let s = w * 64 + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let flags = std::mem::take(&mut self.flags[s]);
+                let tokens = TokenEvidence {
+                    count: std::mem::take(&mut self.counts[s]),
+                    declared: flags & DECLARED != 0,
+                    path: flags & PATH != 0,
+                    file: flags & FILE != 0,
+                };
+                let definition = f64::from(std::mem::take(&mut self.definitions[s]));
+                if let Some(factor) = factor {
+                    let evidence = score::evidence(tokens, definition);
+                    self.sums[s] = score::add_term(self.sums[s], factor, evidence);
+                    if tokens.count > 0 {
+                        self.contents[s] |= 1 << t;
+                    }
+                }
+            }
+        }
+    }
+
+    /// The sum of slot `s`: zero for a slot no term wrote.
+    fn sum(&self, s: usize) -> f64 {
+        self.sums.get(s).copied().unwrap_or(0.0)
+    }
+
+    /// The content bits of slot `s`: zero for a slot no term wrote.
+    fn contents(&self, s: usize) -> u128 {
+        self.contents.get(s).copied().unwrap_or(0)
     }
 }
 
@@ -339,17 +422,28 @@ impl<'a> Selector<'a> {
             self.shards.len(),
             meter,
             |items, meter| {
-                // A thread's containers take their capacity when it starts, so its allocations
-                // do not depend on the number of candidates.
+                // A thread's kept candidates take their capacity when it starts and its scratch
+                // grows at most once per shard, so its allocations do not depend on the number
+                // of candidates.
                 let mut part = Part {
                     kept: BinaryHeap::with_capacity(bound),
                     more: false,
                     shards: Vec::new(),
                 };
+                let mut scratch = Scratch::default();
                 while let Some(s) = items.next() {
                     if stopped.load(Ordering::Acquire)
                         || self
-                            .score(s, after, bound, contexts, &mut part, items, meter)
+                            .score(
+                                s,
+                                after,
+                                bound,
+                                contexts,
+                                &mut part,
+                                &mut scratch,
+                                items,
+                                meter,
+                            )
                             .is_none()
                     {
                         stopped.store(true, Ordering::Release);
@@ -411,6 +505,7 @@ impl<'a> Selector<'a> {
         bound: usize,
         contexts: bool,
         part: &mut Part<'a>,
+        scratch: &mut Scratch,
         items: &mut dyn Items,
         meter: &mut WorkMeter,
     ) -> Option<()> {
@@ -423,35 +518,21 @@ impl<'a> Selector<'a> {
         if matches!(files, Candidates::Empty(_)) {
             return Some(());
         }
-        let postings = reader.token_postings();
-        let mut lookups = Vec::with_capacity(self.terms.len());
-        for (term, forms) in self.terms.iter().zip(&self.forms) {
-            let evidence = tokens::file_evidence(postings, forms, meter)?;
-            let definitions = if term.kind == TermKind::Symbol {
-                definitions(reader, &term.text, forms.case_sensitive(), meter)?
-            } else {
-                Vec::new()
-            };
-            lookups.push(TermLookup {
-                evidence,
-                definitions,
-                at: (0, 0),
-            });
-        }
-        let preparation = meter.summary().work_units - spent;
-        items.prepared(
-            &|| fan_out_size(shard, 0, preparation + u64::from(files.len())),
-            meter,
-        );
+        let candidates = files.slots(&mut scratch.prefix);
         let (repository_id, partition) = shard_position(shard);
         let factors = self.factors(repository_id);
+        self.add_terms(reader, &files, candidates, factors, scratch, meter)?;
+        let preparation = meter.summary().work_units - spent;
+        items.prepared(
+            &|| fan_out_size(shard, 0, preparation + u64::from(candidates)),
+            meter,
+        );
         part.shards.push((s, 0, None));
-        for ordinal in files.iter() {
+        for (slot, ordinal) in files.iter().enumerate() {
             if !meter.spend(1) {
                 return None;
             }
             let file = reader.file(ordinal);
-            let mut contents = 0u128;
             let module_rank = if self.modules.is_empty() {
                 None
             } else {
@@ -459,17 +540,16 @@ impl<'a> Selector<'a> {
                     .get(&(repository_id, directory(file.path())))
                     .copied()
             };
-            let value = score::score(
+            // As [`score::score`]: the sum is 1 without factors.
+            let sum = if factors.is_empty() {
+                1.0
+            } else {
+                scratch.slots.sum(slot)
+            };
+            let value = score::combine(
                 score::prior(file.traits(), self.preference),
                 score::module_factor(module_rank),
-                factors,
-                |t| {
-                    let (tokens, definition) = lookups[t].of(ordinal);
-                    if tokens.count > 0 {
-                        contents |= 1 << t;
-                    }
-                    score::evidence(tokens, definition)
-                },
+                sum,
             );
             let rank = score::rank(
                 score::relevance(value),
@@ -491,6 +571,12 @@ impl<'a> Selector<'a> {
                 let evicted = part.kept.pop().expect("a kept candidate");
                 part.evicted(evicted.shard);
             }
+            // As [`score::score`]: without factors no term counts.
+            let contents = if factors.is_empty() {
+                0
+            } else {
+                scratch.slots.contents(slot)
+            };
             part.kept.push(Kept {
                 rank,
                 shard: s,
@@ -503,6 +589,61 @@ impl<'a> Selector<'a> {
             part.shards.pop();
         } else if contexts {
             *slot = Some(context);
+        }
+        Some(())
+    }
+
+    /// Reads the evidence of each ranking term in the shard of `reader`, and adds that of its
+    /// candidates `files` to their sums and content bits in `scratch`, term by term with the
+    /// term's factor in `factors`; `None` when the work stopped. A term without a factor adds
+    /// nothing, as in [`score::score`].
+    fn add_terms(
+        &self,
+        reader: &ShardReader,
+        files: &Candidates,
+        candidates: u32,
+        factors: &[f64],
+        scratch: &mut Scratch,
+        meter: &mut WorkMeter,
+    ) -> Option<()> {
+        let Scratch { prefix, slots } = scratch;
+        slots.start(candidates);
+        if self.terms.is_empty() {
+            return Some(());
+        }
+        let postings = reader.token_postings();
+        for (t, (term, forms)) in self.terms.iter().zip(&self.forms).enumerate() {
+            tokens::each_evidence(postings, forms, meter, |file, field, count| {
+                if let Some(s) = files.slot(prefix, file) {
+                    let s = slots.touch(s, candidates);
+                    match field {
+                        TokenField::Content => {
+                            slots.counts[s] = slots.counts[s].saturating_add(count);
+                        }
+                        TokenField::Declared => slots.flags[s] |= DECLARED,
+                        TokenField::Path => slots.flags[s] |= PATH,
+                        TokenField::File => slots.flags[s] |= FILE,
+                    }
+                }
+            })?;
+            if term.kind == TermKind::Symbol {
+                declarations(
+                    reader,
+                    &term.text,
+                    forms.case_sensitive(),
+                    meter,
+                    |symbol| {
+                        let kind = crate::content::canonical_kind(symbol.kind());
+                        if let (Some(kind), Some(s)) = (kind, files.slot(prefix, symbol.file())) {
+                            let s = slots.touch(s, candidates);
+                            // Exact: the factor is an `f32` widened.
+                            let factor = score::definition_factor(kind) as f32;
+                            slots.definitions[s] = slots.definitions[s].max(factor);
+                        }
+                    },
+                )?;
+            }
+            slots.add_term(t, factors.get(t).copied());
         }
         Some(())
     }

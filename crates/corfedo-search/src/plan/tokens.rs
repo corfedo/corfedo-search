@@ -130,6 +130,16 @@ impl TokenEvidence {
     pub fn any(self) -> bool {
         self.count > 0 || self.declared || self.path || self.file
     }
+
+    /// Adds a posting of `field` with the content count `count`, zero for the other fields.
+    pub(crate) fn add(&mut self, field: TokenField, count: u32) {
+        match field {
+            TokenField::Content => self.count = self.count.saturating_add(count),
+            TokenField::Declared => self.declared = true,
+            TokenField::Path => self.path = true,
+            TokenField::File => self.file = true,
+        }
+    }
 }
 
 /// Calls `list` for each list of the fields in `fields` of the keys the term's forms match,
@@ -185,6 +195,27 @@ fn each_list<'a>(
     Some(())
 }
 
+/// Calls `posting` with each posting of the term's evidence in a shard: the file, the field
+/// and, for content, the file's count; a file's [`TokenEvidence`] is the [`TokenEvidence::add`]
+/// of its postings. `None` when the work stopped.
+pub(crate) fn each_evidence(
+    postings: TokenPostings<'_>,
+    term: &TermForms,
+    meter: &mut WorkMeter,
+    mut posting: impl FnMut(u32, TokenField, u32),
+) -> Option<()> {
+    if !meter.spend(0) {
+        return None;
+    }
+    each_list(postings, term, Fields::All, meter, |field, list| {
+        // Content lists carry one count per file; the others none.
+        let mut counts = list.counts();
+        for file in list.files.iter() {
+            posting(file, field, counts.next().unwrap_or(0));
+        }
+    })
+}
+
 /// A term's evidence per file of a shard: the files with evidence ([`TokenEvidence::any`]) in
 /// ordinal order; `None` when the work stopped.
 pub fn file_evidence(
@@ -192,29 +223,16 @@ pub fn file_evidence(
     term: &TermForms,
     meter: &mut WorkMeter,
 ) -> Option<Vec<(u32, TokenEvidence)>> {
-    if !meter.spend(0) {
-        return None;
-    }
     let mut evidence = vec![TokenEvidence::default(); postings.universe() as usize];
     let mut touched: Vec<u32> = vec![];
-    each_list(postings, term, Fields::All, meter, |field, list| {
-        // Content lists carry one count per file; the others none.
-        let mut counts = list.counts();
-        for file in list.files.iter() {
-            let count = counts.next().unwrap_or(0);
-            let Some(e) = evidence.get_mut(file as usize) else {
-                continue;
-            };
-            if !e.any() {
-                touched.push(file);
-            }
-            match field {
-                TokenField::Content => e.count = e.count.saturating_add(count),
-                TokenField::Declared => e.declared = true,
-                TokenField::Path => e.path = true,
-                TokenField::File => e.file = true,
-            }
+    each_evidence(postings, term, meter, |file, field, count| {
+        let Some(e) = evidence.get_mut(file as usize) else {
+            return;
+        };
+        if !e.any() {
+            touched.push(file);
         }
+        e.add(field, count);
     })?;
     touched.sort_unstable();
     touched.dedup();

@@ -100,6 +100,40 @@ impl Candidates {
         }
     }
 
+    /// Fills `prefix` with the candidates before each word of a bitmap, empty for the other
+    /// sets, for [`Self::slot`]; the number of candidates.
+    pub(crate) fn slots(&self, prefix: &mut Vec<u32>) -> u32 {
+        prefix.clear();
+        match self {
+            Self::All(n) => *n,
+            Self::Empty(_) => 0,
+            Self::Bits(b) => {
+                let mut before = 0;
+                for word in &b.words {
+                    prefix.push(before);
+                    before += word.count_ones();
+                }
+                before
+            }
+        }
+    }
+
+    /// The slot of candidate `ordinal`, its index among the candidates in ascending order, with
+    /// `prefix` from [`Self::slots`]; `None` when `ordinal` is not a candidate.
+    #[inline]
+    pub(crate) fn slot(&self, prefix: &[u32], ordinal: u32) -> Option<u32> {
+        match self {
+            Self::All(n) => (ordinal < *n).then_some(ordinal),
+            Self::Empty(_) => None,
+            Self::Bits(b) => {
+                let w = ordinal as usize / 64;
+                let word = *b.words.get(w)?;
+                let bit = 1u64 << (ordinal % 64);
+                (word & bit != 0).then(|| prefix[w] + (word & (bit - 1)).count_ones())
+            }
+        }
+    }
+
     pub(crate) fn bitmap(universe: u32, meter: &mut WorkMeter) -> Option<Self> {
         meter
             .spend(u64::from(universe).div_ceil(64) * 8)
