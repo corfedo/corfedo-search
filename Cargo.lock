@@ -802,7 +802,7 @@ checksum = "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b"
 
 [[package]]
 name = "corfedo-deps"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "globset",
  "quick-xml",
@@ -820,7 +820,7 @@ dependencies = [
 
 [[package]]
 name = "corfedo-discovery"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "corfedo-model",
  "corfedo-module-extract",
@@ -837,7 +837,7 @@ dependencies = [
 
 [[package]]
 name = "corfedo-extract"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "corfedo-model",
  "regex",
@@ -873,7 +873,7 @@ dependencies = [
 
 [[package]]
 name = "corfedo-host"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -912,7 +912,7 @@ dependencies = [
 
 [[package]]
 name = "corfedo-indexer"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -937,7 +937,7 @@ dependencies = [
 
 [[package]]
 name = "corfedo-model"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "serde",
  "sha2 0.11.0",
@@ -947,7 +947,7 @@ dependencies = [
 
 [[package]]
 name = "corfedo-module-extract"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "corfedo-extract",
  "corfedo-model",
@@ -961,7 +961,7 @@ dependencies = [
 
 [[package]]
 name = "corfedo-protocol"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "corfedo-discovery",
  "corfedo-model",
@@ -980,7 +980,7 @@ dependencies = [
 
 [[package]]
 name = "corfedo-query"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "globset",
  "regex",
@@ -990,7 +990,7 @@ dependencies = [
 
 [[package]]
 name = "corfedo-runtime"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1023,7 +1023,7 @@ dependencies = [
 
 [[package]]
 name = "corfedo-scoring"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "corfedo-query",
  "serde",
@@ -1033,7 +1033,7 @@ dependencies = [
 
 [[package]]
 name = "corfedo-search"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "corfedo-discovery",
  "corfedo-extract",
@@ -1058,7 +1058,7 @@ dependencies = [
 
 [[package]]
 name = "corfedo-shard"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "anyhow",
  "corfedo-extract",
@@ -1075,7 +1075,7 @@ dependencies = [
 
 [[package]]
 name = "corfedo-storage"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "async-trait",
  "aws-sdk-s3",
@@ -1091,7 +1091,7 @@ dependencies = [
 
 [[package]]
 name = "corfedo-telemetry"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "http 1.5.0",
  "opentelemetry",
@@ -1106,7 +1106,7 @@ dependencies = [
 
 [[package]]
 name = "corfedo-tokenizer"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "tantivy",
  "tempfile",

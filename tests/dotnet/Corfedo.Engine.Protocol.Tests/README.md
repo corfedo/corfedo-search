@@ -3,7 +3,7 @@
 A standalone .NET 10 console conformance check using a normal pinned dependency:
 
 ```xml
-<PackageReference Include="Corfedo.Engine.Protocol" Version="[0.0.1]" />
+<PackageReference Include="Corfedo.Engine.Protocol" Version="[0.0.2]" />
 <PackageReference Include="Grpc.Net.Client" Version="[2.84.0]" />
 ```
 
