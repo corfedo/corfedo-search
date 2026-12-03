@@ -352,6 +352,11 @@ impl<'a> ModuleTerms<'a> {
         self.term_count.div_ceil(MODULE_BLOCK_KEYS)
     }
 
+    /// Work units of one [`Self::lookup`]: the block search's comparisons and a block's terms.
+    pub fn lookup_cost(self) -> u64 {
+        1 + u64::from(self.block_count().max(1).ilog2()) + u64::from(MODULE_BLOCK_KEYS)
+    }
+
     /// The body and arena offsets of `block`.
     fn block(self, block: u32) -> Option<(usize, usize)> {
         let at = block as usize * BLOCK_HEADER;

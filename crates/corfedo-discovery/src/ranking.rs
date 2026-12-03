@@ -23,7 +23,10 @@ use crate::{
 use corfedo_model::*;
 use corfedo_shard::{ModuleCategory, ModuleField, ModuleList, ModulePostings, field_norm};
 use corfedo_tokenizer::{analyze_spans, build_stemmed_code_analyzer};
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
+use std::{
+    cmp::Reverse,
+    collections::{BTreeMap, BTreeSet, BinaryHeap},
+};
 
 const K1: f32 = 1.2;
 const B: f32 = 0.75;
@@ -271,10 +274,13 @@ struct PartView {
     chosen: Option<usize>,
 }
 
+/// A term's list in one field.
+type TermList<'a> = (usize, ModuleField, ModuleList<'a>);
+
 /// A segment a ranking reads: its parts and the lists of the terms it holds, by term and field.
 struct Found<'a> {
     parts: Vec<PartView>,
-    lists: Vec<(usize, ModuleField, ModuleList<'a>)>,
+    lists: Vec<TermList<'a>>,
 }
 
 /// One list's postings during scoring.
@@ -304,11 +310,133 @@ fn chosen_postings(list: ModuleList<'_>, parts: &[PartView], meter: &mut WorkMet
     Some(count)
 }
 
-/// Ranks the in-scope modules of the chosen builds that match any term. Each term lookup in a
-/// segment costs a work unit, and so does each module the scoring visits in a segment with
-/// in-scope builds; counting a term's modules in a segment that also holds builds that are not
-/// chosen costs one unit per posting, and lists without chosen modules are not visited.
-/// Returns at most [`MODULE_DEPTH`] modules, or `None` when the meter stops the ranking.
+/// What scoring reads besides the lists: the snapshot's view, the step, the named
+/// repositories, each term's field weights, and the per-term accumulators and best modules it
+/// fills.
+struct Scoring<'s, 'v> {
+    view: &'v index::View,
+    rank: &'s RankScope<'s>,
+    named: &'s BTreeMap<RepositoryId, f32>,
+    weights: Vec<[Option<Weight>; corfedo_shard::MODULE_FIELDS]>,
+    /// Per term, the best field score and the sum of its field scores for the module scored.
+    accumulated: Vec<(f32, f32, bool)>,
+    top: Top,
+}
+
+impl Scoring<'_, '_> {
+    /// Whether part `p` holds a chosen build of the read scope.
+    fn scored(&self, p: &PartView) -> bool {
+        p.chosen.is_some_and(|c| {
+            self.rank
+                .scope
+                .contains_repository(self.view.chosen[c].pin.repository_id)
+        })
+    }
+
+    /// Scores the modules of `parts` in `lists`, whose modules are numbered from the parts'
+    /// bases, spending one unit per posting read; `None` when the meter stops.
+    fn score(
+        &mut self,
+        parts: &[PartView],
+        lists: Vec<TermList<'_>>,
+        meter: &mut WorkMeter,
+    ) -> Option<()> {
+        let mut cursors: Vec<Cursor<'_>> = lists
+            .into_iter()
+            .map(|(term, field, list)| {
+                let mut postings = list.postings();
+                Cursor {
+                    term,
+                    field,
+                    current: postings.next(),
+                    postings,
+                }
+            })
+            .collect();
+        // The next module of every cursor; equal modules pop in list order, which keeps each
+        // term's field scores summed in field order.
+        let mut heap: BinaryHeap<Reverse<(u32, usize)>> = (cursors.iter().enumerate())
+            .filter_map(|(i, c)| c.current.map(|(m, _)| Reverse((m, i))))
+            .collect();
+        let mut group: Vec<usize> = Vec::with_capacity(cursors.len());
+        let mut part = 0usize;
+        while let Some(&Reverse((module, _))) = heap.peek() {
+            group.clear();
+            while let Some(&Reverse((m, i))) = heap.peek() {
+                if m != module {
+                    break;
+                }
+                heap.pop();
+                group.push(i);
+            }
+            if !meter.spend(group.len() as u64) {
+                return None;
+            }
+            while part < parts.len() && parts[part].base + parts[part].count <= module {
+                part += 1;
+            }
+            let scored = parts.get(part).copied().filter(|p| self.scored(p));
+            if let Some(p) = scored {
+                let chosen_index = p.chosen.expect("scored part");
+                let chosen = &self.view.chosen[chosen_index];
+                let local = module - p.base;
+                let record = chosen.index().module(local);
+                for &i in &group {
+                    let c = &cursors[i];
+                    let (_, frequency) = c.current.expect("a cursor of the module");
+                    let weight = self.weights[c.term][c.field.index()]
+                        .as_ref()
+                        .expect("a list of a chosen module counts in its document frequency");
+                    let s = weight.score(record.norms[c.field.index()], frequency);
+                    let a = &mut self.accumulated[c.term];
+                    if a.2 {
+                        a.0 = a.0.max(s);
+                        a.1 += s;
+                    } else {
+                        *a = (s, s, true);
+                    }
+                }
+                let mut raw = 0.0f32;
+                for a in self.accumulated.iter_mut().filter(|a| a.2) {
+                    raw += a.0 + (a.1 - a.0) * TIE_BREAKER;
+                    *a = (0.0, 0.0, false);
+                }
+                let quality = (f64::from(record.quality_millis) / 1000.0) as f32;
+                let mut score = raw / (raw + SATURATION) * (1.0 + quality * 0.25);
+                if self.rank.prefer_tests && record.category == ModuleCategory::Tests {
+                    score *= TEST_PREFERENCE;
+                } else if record.category != ModuleCategory::Source {
+                    score *= NON_SOURCE;
+                }
+                if let Some(coverage) = self.named.get(&chosen.pin.repository_id) {
+                    score *= 1.0 + NAME_LIFT * coverage;
+                }
+                self.top.push(Ranked {
+                    score,
+                    ordinal: chosen.base + u64::from(local),
+                    chosen: chosen_index,
+                    module: local,
+                });
+            }
+            for &i in &group {
+                let c = &mut cursors[i];
+                c.current = c.postings.next();
+                if let Some((m, _)) = c.current {
+                    heap.push(Reverse((m, i)));
+                }
+            }
+        }
+        Some(())
+    }
+}
+
+/// Ranks the in-scope modules of the chosen builds that match any term. The statistics are
+/// those of every chosen build: each term lookup in a segment costs [`corfedo_shard::ModuleTerms::lookup_cost`]
+/// units, and counting a term's modules in a segment that also holds builds that are not
+/// chosen costs one unit per posting. Scoring reads, per segment with in-scope builds, either
+/// the segment's lists or, when fewer units, the term lists of each in-scope build's own index,
+/// and spends one unit per posting it reads. Lists without chosen modules are not read. Returns
+/// at most [`MODULE_DEPTH`] modules, or `None` when the meter stops the ranking.
 fn rank_text(
     snapshot: &DiscoverySnapshot,
     rank: &RankScope,
@@ -317,9 +445,8 @@ fn rank_text(
     meter: &mut WorkMeter,
 ) -> Option<Vec<Ranked>> {
     let view = &snapshot.view;
-    let mut top = Top::new(MODULE_DEPTH);
     if view.modules == 0 {
-        return Some(top.into_sorted_vec());
+        return Some(Top::new(MODULE_DEPTH).into_sorted_vec());
     }
     let mut df = vec![[0u64; corfedo_shard::MODULE_FIELDS]; terms.len()];
     let mut found: Vec<Found<'_>> = vec![];
@@ -338,7 +465,7 @@ fn rank_text(
         let index = Segment::terms(segment);
         let mut lists = vec![];
         for (t, term) in terms.iter().enumerate() {
-            if !meter.spend(1) {
+            if !meter.spend(index.lookup_cost()) {
                 return None;
             }
             let Some(entry) = index.lookup(term.as_bytes()) else {
@@ -366,106 +493,75 @@ fn rank_text(
     }
     let means: [f32; corfedo_shard::MODULE_FIELDS] =
         std::array::from_fn(|f| view.field_tokens[f] as f32 / view.modules as f32);
-    let weights: Vec<[Option<Weight>; corfedo_shard::MODULE_FIELDS]> = df
-        .iter()
-        .map(|df| {
-            std::array::from_fn(|f| {
-                (df[f] > 0)
-                    .then(|| Weight::new(df[f], view.modules, means[f], boost(ModuleField::ALL[f])))
+    let mut scoring = Scoring {
+        view,
+        rank,
+        named,
+        weights: df
+            .iter()
+            .map(|df| {
+                std::array::from_fn(|f| {
+                    (df[f] > 0).then(|| {
+                        Weight::new(df[f], view.modules, means[f], boost(ModuleField::ALL[f]))
+                    })
+                })
             })
-        })
-        .collect();
-    // Per term, the best field score and the sum of its field scores for the module scored.
-    let mut accumulated = vec![(0.0f32, 0.0f32, false); terms.len()];
+            .collect(),
+        accumulated: vec![(0.0f32, 0.0f32, false); terms.len()],
+        top: Top::new(MODULE_DEPTH),
+    };
     for Found { parts, lists } in found {
-        let scored = |p: &PartView| {
-            p.chosen.is_some_and(|c| {
-                rank.scope
-                    .contains_repository(view.chosen[c].pin.repository_id)
-            })
-        };
-        if !parts.iter().any(scored) {
+        let scored: Vec<PartView> = parts
+            .iter()
+            .copied()
+            .filter(|p| scoring.scored(p))
+            .collect();
+        if scored.is_empty() {
             continue;
         }
-        let mut cursors: Vec<Cursor<'_>> = lists
-            .into_iter()
-            .map(|(term, field, list)| {
-                let mut postings = list.postings();
-                Cursor {
-                    term,
-                    field,
-                    current: postings.next(),
-                    postings,
-                }
+        // Only terms with lists in the segment can be in its builds' own term lists.
+        let mut matched: Vec<usize> = lists.iter().map(|(t, _, _)| *t).collect();
+        matched.dedup();
+        // The segment's postings against a lookup of each matched term in every in-scope build
+        // and the in-scope share of the postings, estimated by the builds' share of modules.
+        let merged: u64 = lists.iter().map(|(_, _, l)| u64::from(l.count())).sum();
+        let modules: u64 = parts.iter().map(|p| u64::from(p.count)).sum();
+        let in_scope: u64 = scored.iter().map(|p| u64::from(p.count)).sum();
+        let lookups: u64 = (scored.iter())
+            .map(|p| {
+                matched.len() as u64
+                    * view.chosen[p.chosen.expect("scored")]
+                        .index()
+                        .terms()
+                        .lookup_cost()
             })
-            .collect();
-        let mut part = 0usize;
-        while let Some(module) = cursors
-            .iter()
-            .filter_map(|c| c.current.map(|(m, _)| m))
-            .min()
-        {
-            if !meter.spend(1) {
-                return None;
-            }
-            while part < parts.len() && parts[part].base + parts[part].count <= module {
-                part += 1;
-            }
-            let Some(p) = parts.get(part).filter(|p| scored(p)) else {
-                for c in cursors
-                    .iter_mut()
-                    .filter(|c| c.current.is_some_and(|(m, _)| m == module))
-                {
-                    c.current = c.postings.next();
+            .sum();
+        let own = u128::from(lookups)
+            + u128::from(merged) * u128::from(in_scope) / u128::from(modules.max(1));
+        if parts.len() == 1 || u128::from(merged) <= own {
+            scoring.score(&parts, lists, meter)?;
+            continue;
+        }
+        for p in scored {
+            let chosen = &view.chosen[p.chosen.expect("scored part")];
+            let index = chosen.index().terms();
+            let mut lists = vec![];
+            for &t in &matched {
+                if !meter.spend(index.lookup_cost()) {
+                    return None;
                 }
-                continue;
-            };
-            let chosen_index = p.chosen.expect("scored part");
-            let chosen = &view.chosen[chosen_index];
-            let local = module - p.base;
-            let record = chosen.index().module(local);
-            for c in cursors.iter_mut() {
-                let Some((m, frequency)) = c.current else {
+                let Some(entry) = index.lookup(terms[t].as_bytes()) else {
                     continue;
                 };
-                if m != module {
-                    continue;
+                for field in ModuleField::ALL {
+                    if let Some(list) = entry.lists[field.index()] {
+                        lists.push((t, field, list));
+                    }
                 }
-                let weight = weights[c.term][c.field.index()]
-                    .as_ref()
-                    .expect("a list of a chosen module counts in its document frequency");
-                let s = weight.score(record.norms[c.field.index()], frequency);
-                let a = &mut accumulated[c.term];
-                if a.2 {
-                    a.0 = a.0.max(s);
-                    a.1 += s;
-                } else {
-                    *a = (s, s, true);
-                }
-                c.current = c.postings.next();
             }
-            let mut raw = 0.0f32;
-            for a in accumulated.iter_mut().filter(|a| a.2) {
-                raw += a.0 + (a.1 - a.0) * TIE_BREAKER;
-                *a = (0.0, 0.0, false);
-            }
-            let quality = (f64::from(record.quality_millis) / 1000.0) as f32;
-            let mut score = raw / (raw + SATURATION) * (1.0 + quality * 0.25);
-            if rank.prefer_tests && record.category == ModuleCategory::Tests {
-                score *= TEST_PREFERENCE;
-            } else if record.category != ModuleCategory::Source {
-                score *= NON_SOURCE;
-            }
-            if let Some(coverage) = named.get(&chosen.pin.repository_id) {
-                score *= 1.0 + NAME_LIFT * coverage;
-            }
-            top.push(Ranked {
-                score,
-                ordinal: chosen.base + u64::from(local),
-                chosen: chosen_index,
-                module: local,
-            });
+            let own = [PartView { base: 0, ..p }];
+            scoring.score(&own, lists, meter)?;
         }
     }
-    Some(top.into_sorted_vec())
+    Some(scoring.top.into_sorted_vec())
 }

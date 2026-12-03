@@ -319,7 +319,7 @@ fn a_cancelled_ranking_is_stopped() {
 }
 
 #[test]
-fn a_merged_segment_meters_the_modules_of_other_repositories_it_walks_past() {
+fn a_narrow_scope_scores_only_its_builds_in_a_merged_segment_with_global_statistics() {
     let others: Vec<_> = (0..100)
         .map(|i| module(2, &format!("src/m{i:03}"), "parser", 500))
         .collect();
@@ -329,14 +329,24 @@ fn a_merged_segment_meters_the_modules_of_other_repositories_it_walks_past() {
     ]);
     let merged = compacted(&separate);
     assert_eq!(merged.segment_count(), 1);
-    // Scoped to repository 1, the merged segment's list also holds repository 2's modules.
-    let (ranking, units) = rank(&merged, &[1], "parser", false);
-    assert_eq!(ranking, rank(&separate, &[1], "parser", false).0);
-    assert!(units > 100, "{units}");
+    // Scoped to repository 1, the merged segment's lists also hold repository 2's modules; the
+    // ranking reads repository 1's own lists instead, with the statistics of both.
+    let (narrow, narrow_units) = rank(&merged, &[1], "parser", false);
+    assert_eq!(narrow, rank(&separate, &[1], "parser", false).0);
+    assert!(narrow_units < 100, "{narrow_units}");
+    // Scoped to both, it walks the merged lists, a unit per posting, which reads no more than
+    // the separate segments.
+    let (wide, wide_units) = rank(&merged, &[1, 2], "parser", false);
+    let (separate_wide, separate_units) = rank(&separate, &[1, 2], "parser", false);
+    assert_eq!(wide, separate_wide);
+    assert!(
+        wide_units > 100 && wide_units <= separate_units,
+        "{wide_units} against {separate_units}"
+    );
     let mut short = meter(50);
     assert_eq!(
         merged
-            .rank_modules(&scope(&[1]), "parser", false, &mut short)
+            .rank_modules(&scope(&[1, 2]), "parser", false, &mut short)
             .unwrap(),
         ModuleRanking::Stopped
     );
