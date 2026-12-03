@@ -54,16 +54,58 @@ pub fn module(repo_id: u64, path: &str, term: &str, quality: u32) -> ModuleMetad
     }
 }
 
-/// The module records object of a build's partition 0 with this name and these modules.
-pub fn payload(name: &str, modules: &[ModuleMetadata]) -> Vec<u8> {
-    serde_json::to_vec(&serde_json::json!({ "repository_name": name, "modules": modules })).unwrap()
+/// Partition 0 of build `build` of repository `id`, with the module index of `name` and
+/// `modules`, admitted from a temporary file.
+pub fn partition_zero(
+    id: u64,
+    build: u128,
+    name: &str,
+    modules: &[ModuleMetadata],
+) -> std::sync::Arc<corfedo_shard::ShardReader> {
+    use corfedo_shard::*;
+    use sha2::Digest;
+    let content = content(id, build);
+    let artifact_id: ArtifactId = uuid::Uuid::from_u128(build + (u128::from(id) << 64))
+        .to_string()
+        .parse()
+        .unwrap();
+    let partition = Some(Partition::new(0, 1).unwrap());
+    let header = ArtifactHeader {
+        content: content.clone(),
+        artifact_id,
+        kind: ArtifactKind::Shard,
+        partition,
+    };
+    let index = encode_module_index(name, modules).unwrap();
+    let bytes = encode_shard(&header, vec![], index).unwrap();
+    let reference = ArtifactReference::new(
+        artifact_id,
+        content,
+        ArtifactKind::Shard,
+        ArtifactFormatVersion::new(FORMAT_VERSION).unwrap(),
+        partition,
+        sha2::Sha256::digest(&bytes).into(),
+        bytes.len() as u64,
+        StorageLocation::new(
+            "local".into(),
+            StorageKey::new("shard.corfedo".into()).unwrap(),
+        )
+        .unwrap(),
+        shard_resident_bytes(&bytes).unwrap(),
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("shard.corfedo");
+    write_artifact(&path, &bytes).unwrap();
+    std::sync::Arc::new(ShardReader::admit(&path, &reference).unwrap())
 }
 
-pub fn records(id: u64, name: &str, modules: &[ModuleMetadata]) -> ModuleRecords {
-    ModuleRecords::decode(&payload(name, modules), repo(id)).unwrap()
+/// The one-build segment of a partition 0, uncharged.
+pub fn segment(reader: std::sync::Arc<corfedo_shard::ShardReader>) -> Segment {
+    Segment::build(reader, |_| Ok(None)).unwrap()
 }
 
-/// A repository's build for [`build`]: its id, name, build and modules.
+/// A repository's build for [`snapshot`]: its id, name, build and modules.
 pub struct Repository {
     pub id: u64,
     pub name: String,
@@ -80,25 +122,32 @@ pub fn repository(id: u64, name: &str, build: u128, modules: Vec<ModuleMetadata>
     }
 }
 
-/// Builds a snapshot of the repositories' module records, added in ascending repository id.
-pub fn build(
-    mut repositories: Vec<Repository>,
-    max_index_bytes: Option<usize>,
-    cancellation: &Cancellation,
-) -> Result<DiscoverySnapshot, DiscoveryError> {
-    repositories.sort_by_key(|r| r.id);
-    let mut builder = SnapshotBuilder::for_records(tenant(), max_index_bytes, cancellation)?;
-    for r in repositories {
-        builder.add_records(
-            BuildPin::from(&content(r.id, r.build)),
-            records(r.id, &r.name, &r.modules),
-        )?;
-    }
-    builder.finish()
+/// An index of the repositories' builds, one uncharged segment each, at assignment revision 1.
+pub fn snapshot(repositories: Vec<Repository>) -> DiscoverySnapshot {
+    let revision = AssignmentRevision::new(1).unwrap();
+    let segments = repositories
+        .iter()
+        .map(|r| {
+            (
+                revision,
+                segment(partition_zero(r.id, r.build, &r.name, &r.modules)),
+            )
+        })
+        .collect();
+    DiscoverySnapshot::new(tenant())
+        .update(&[], &[], segments)
+        .unwrap()
 }
 
-pub fn snapshot(repositories: Vec<Repository>) -> DiscoverySnapshot {
-    build(repositories, None, &Cancellation::default()).unwrap()
+/// The index with all its segments merged into one, uncharged.
+pub fn compacted(index: &DiscoverySnapshot) -> DiscoverySnapshot {
+    let inputs = index.segments().to_vec();
+    let merged = index.merge(&inputs, &Overlap::unlimited()).unwrap();
+    index
+        .replacement(&inputs, merged.into_iter().collect(), None)
+        .unwrap()
+        .fund(None)
+        .0
 }
 
 pub fn meter(max_work_units: u64) -> WorkMeter {

@@ -10,8 +10,8 @@ pub const SECTION_SYMBOL_POSTINGS: u32 = 8;
 pub const SECTION_PATH_POSTINGS: u32 = 9;
 pub const SECTION_SOURCE: u32 = 10;
 pub const SECTION_TOKEN_POSTINGS: u32 = 11;
-/// The module records of a build: a JSON object in partition 0, zero bytes in every other partition.
-pub const SECTION_MODULE_RECORDS: u32 = 12;
+/// The module index of a build ([`crate::ModuleIndex`]) in partition 0, zero bytes in every other partition.
+pub const SECTION_MODULE_INDEX: u32 = 12;
 pub const SHARD_SECTIONS: usize = 12;
 pub const DATASET_SECTIONS: usize = 2;
 pub const FILE_RECORD: usize = 48;
@@ -47,7 +47,7 @@ pub(crate) fn trait_flags(traits: corfedo_scoring::FileTraits) -> u16 {
 /// start and the header's length after the name, lines, file, parent, kind and the name's length.
 pub const SYMBOL_RECORD: usize = 52;
 pub const ALIGN: usize = 8;
-/// Posting sections, Source, token postings and module records start on their own 4 KiB pages
+/// Posting sections, Source, token postings and the module index start on their own 4 KiB pages
 /// so that reads of one family never fault in the pages of another. A format constant, not the host page size.
 pub const PAGE_ALIGN: usize = 4096;
 pub const NO_PARENT: u32 = u32::MAX;

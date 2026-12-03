@@ -299,10 +299,9 @@ pub fn shard_peak(output: &corfedo_indexer::BuildOutput) -> u64 {
     shard + corfedo_shard::SHARD_LOAD_BYTES
 }
 
-/// The records payload length and module share of the build's partition 0, as its artifact
-/// declares the share beside its reader and segment.
-pub fn module_share(output: &corfedo_indexer::BuildOutput) -> (u64, u64) {
-    let (a, path) = output
+/// The module share the build's partition 0 declares beside its reader and superindex share.
+pub fn module_share(output: &corfedo_indexer::BuildOutput) -> u64 {
+    let (_, path) = output
         .artifacts
         .iter()
         .find(|(a, _)| {
@@ -311,25 +310,22 @@ pub fn module_share(output: &corfedo_indexer::BuildOutput) -> (u64, u64) {
         .expect("partition 0");
     let bytes = std::fs::read(path).unwrap();
     let (_, sections) = corfedo_shard::decode_sections(&bytes).unwrap();
-    let payload = sections[corfedo_shard::layout::SECTION_MODULE_RECORDS as usize - 1].len();
-    let kept = a.resident_bytes() - corfedo_shard::shard_resident_bytes(&bytes).unwrap();
-    (payload as u64, kept / 2)
-}
-
-/// What a search node charges to rebuild a module index from the partition 0s of `outputs`.
-pub fn rebuild_envelope(outputs: &[&corfedo_indexer::BuildOutput]) -> u64 {
-    corfedo_discovery::index::module_index_envelope(outputs.iter().map(|o| module_share(o)))
+    let section =
+        &bytes[sections[corfedo_shard::layout::SECTION_MODULE_INDEX as usize - 1].clone()];
+    corfedo_shard::ModuleLayout::parse(section)
+        .unwrap()
+        .share_bytes()
 }
 
 /// Waits until the tenant's module index in service holds exactly `builds`, and returns it.
 pub async fn indexed(
     node: &corfedo_host::search::Node,
     builds: &[BuildPin],
-) -> Arc<corfedo_host::search::ModuleIndex> {
+) -> corfedo_discovery::index::DiscoverySnapshot {
     let mut changed = node.subscribe();
     loop {
         if let Some(index) = node.module_index(TENANT.parse().unwrap())
-            && index.snapshot().builds() == builds
+            && index.builds() == builds
         {
             return index;
         }
@@ -340,38 +336,64 @@ pub async fn indexed(
     }
 }
 
-/// The module records object of `repository` named `name`, with a valid module per path.
-pub fn module_records(repository: u64, name: &str, paths: &[&str]) -> Vec<u8> {
+/// The module index section of `repository` named `name`, with a valid module per path.
+pub fn module_section(repository: u64, name: &str, paths: &[&str]) -> Vec<u8> {
     let modules: Vec<_> = paths.iter().map(|path| module(repository, path)).collect();
-    serde_json::to_vec(&serde_json::json!({ "repository_name": name, "modules": modules })).unwrap()
+    corfedo_module_extract::encode_module_index(name, &modules).unwrap()
 }
 
 /// Publishes the one-partition shard of `build` of the test tenant's `repository` with the
-/// module records `records`. Beside its reader and segment it declares twice their module share,
-/// or `kept` bytes when given.
-pub async fn records_shard(
+/// module index section `section`. Beside its reader and superindex share it declares the
+/// section's module share, or `kept` bytes when given.
+pub async fn module_shard(
     root: &Path,
     local: &corfedo_storage::LocalFs,
     repository: u64,
     build: u128,
-    records: &[u8],
+    section: &[u8],
     kept: Option<u64>,
 ) -> ArtifactReference {
     let partition = Partition::new(0, 1).unwrap();
-    partition_shard(root, local, repository, build, partition, records, kept).await
+    partition_shard(root, local, repository, build, partition, section, kept).await
 }
 
 /// Publishes `partition` of `build` of the test tenant's `repository`, a partition 0 with the
-/// module records `records`. Beside its reader and segment it declares twice their module share,
-/// or `kept` bytes when given.
+/// module index section `section`. Beside its reader and superindex share it declares the
+/// section's module share, or `kept` bytes when given.
 pub async fn partition_shard(
     root: &Path,
     local: &corfedo_storage::LocalFs,
     repository: u64,
     build: u128,
     partition: Partition,
-    records: &[u8],
+    section: &[u8],
     kept: Option<u64>,
+) -> ArtifactReference {
+    edited_shard(
+        root,
+        local,
+        repository,
+        build,
+        partition,
+        section,
+        kept,
+        |_| {},
+    )
+    .await
+}
+
+/// Publishes a shard as [`partition_shard`] does, with its encoded bytes changed by `edit`
+/// before they are hashed.
+#[allow(clippy::too_many_arguments)]
+pub async fn edited_shard(
+    root: &Path,
+    local: &corfedo_storage::LocalFs,
+    repository: u64,
+    build: u128,
+    partition: Partition,
+    section: &[u8],
+    kept: Option<u64>,
+    edit: impl FnOnce(&mut Vec<u8>),
 ) -> ArtifactReference {
     use corfedo_shard::{ArtifactHeader, FORMAT_VERSION, FileInput, encode_shard};
     let mut content = content(build, &"a".repeat(40));
@@ -392,11 +414,13 @@ pub async fn partition_shard(
             symbols: vec![],
             class: Default::default(),
         }],
-        records.to_vec(),
+        section.to_vec(),
     )
     .unwrap();
+    let mut bytes = bytes;
+    edit(&mut bytes);
     let kept = kept.unwrap_or_else(|| {
-        corfedo_discovery::index::module_records_resident_bytes(records).map_or(0, |s| 2 * s)
+        corfedo_shard::ModuleLayout::parse(section).map_or(0, |l| l.share_bytes())
     });
     let reference = ArtifactReference::new(
         id,
@@ -408,7 +432,7 @@ pub async fn partition_shard(
         bytes.len() as u64,
         StorageLocation::new(
             "local".into(),
-            StorageKey::new(format!("records/{id}")).unwrap(),
+            StorageKey::new(format!("modules/{id}")).unwrap(),
         )
         .unwrap(),
         corfedo_shard::shard_resident_bytes(&bytes).unwrap() + kept,

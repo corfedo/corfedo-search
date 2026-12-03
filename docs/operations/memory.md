@@ -13,7 +13,7 @@ limit where available.
 | --- | --- | --- |
 | `CORFEDO_MAX_MEMORY_BYTES` | configured | The node's admission envelope. |
 | Headroom | `CORFEDO_MEMORY_HEADROOM_BYTES`, a third of the envelope by default | Runtime, authority and cache metadata, query work, allocator retention. |
-| Overlap pool | 1/10 of the envelope | Superindex compactions in progress, and the segments they replaced while old requests still read them. |
+| Overlap pool | 1/10 of the envelope | Superindex and module index compactions in progress, and the segments they replaced while old requests still read them. |
 | Managed memory | the envelope less headroom and the overlap pool | Loads, readers, segments and module indexes. |
 
 The node registers managed memory as `managed_memory_bytes`, and Control admits placements against it using each
@@ -33,42 +33,37 @@ return to the system.
 | Owner | Charged bytes |
 | --- | --- |
 | Shard load | Its `resident_bytes` plus `ShardLoadBytes` (869,632): content budgets of 8 bytes per file (800,000 at 100,000 files), a 4 KiB language key list (1,024 entries) and 64 KiB of fixed state (hashing, UTF-8, section table, posting layouts and encoder, owners). A cached shard needs only the key list and fixed state. |
-| Loaded shard | Its reader (`size_of::<ShardReader>()` with its fixed layout) and its superindex share, both declared in `resident_bytes`. The superindex share is the most the shard's keys take in any merged segment. A build's partition 0 also declares twice its build's module share and keeps that part charged while loaded, without decoding the records. |
-| Module share | ⌈3/8 × the build's decoded module records⌉ + 8 KiB, decoded with a 256-byte repository name. |
-| Module index rebuild | `ModuleIndexBuildBytes` (104 MiB: the 32 MiB writer arena, index files in flight, segment serialization and queued documents), `ModuleIndexBaseBytes` (1 MiB) of base slack, and the largest `records payload + 3 × module share` among the chosen builds, for decoding one build at a time. At the end the base slack is split from the rebuild's charge. |
-| Module index | The module shares its rebuild counted, of every partition 0 it chose (also those left out because their records do not decode), and its base slack. It retains at most those. |
-| Module index build | What the build retains as it adds each build's records: compact module records, build pins, repository names and terms, and the index files, counting files still being written at twice their length and map entries at the B-tree's minimum node occupancy. The finished index is charged its records and pins, names, index space usage and ordinal map. |
+| Loaded shard | Its reader (`size_of::<ShardReader>()` with its fixed layout) and its superindex share, both declared in `resident_bytes`. The superindex share is the most the shard's keys take in any merged segment. A build's partition 0 also declares its build's module share and keeps it charged while loaded. |
+| Module share | Computed from the header of the build's module index (section 12 of its partition 0): 256 bytes, the index's term bytes, 5 bytes per term, 8 bytes per 16 terms, 14 bytes per term list and its posting bytes. It is the most the build's modules take in any merged module segment. |
 | Superindex segment | Its struct and encoded posting arrays; a one-shard segment reads its keys from the shard and holds only its struct and language keys. It is charged to managed memory while the tenant's current superindex holds it, and to the overlap pool after a compaction replaced it. |
 | Superindex slack | Per tenant, what each segment's live shards declare beyond the segment's bytes. A segment and its slack are charged the larger of two amounts: its live shards' superindex shares, or the segment's bytes. |
 | Compaction | In the overlap pool, before writing: the merge scratch, then the larger of two amounts: the new segment (struct and the four posting arrays, sized by a first merge pass) with its `Arc` header and scratch, or the segments it replaces. A rewrite done in parts holds each part beside the parts built before it, and at the end the larger of its new segments and the segment it replaces. |
+| Module segment | Its struct; a one-build segment reads the build's module index from the shard, and a merged segment holds its builds' module ranges and its own term index. It is charged like a superindex segment: to managed memory while the tenant's current module index holds it, and to the overlap pool after a compaction replaced it. |
+| Module slack | Per tenant, what each module segment's loaded builds declare beyond the segment's bytes. A segment and its slack are charged the larger of the loaded builds' module shares and the segment's bytes. |
+| Module compaction | In the overlap pool, before writing: the merge scratch (a stream per input, an entry per build and 32 bytes per module), then the larger of two amounts: the scratch with the new segment, sized by a measuring pass, or the segments it replaces. |
 
-A shard whose reader and superindex share exceed its declaration fails with `load-memory-estimate`: the declaration needs
-correcting. A rebuild leaves out, as `FAILED` with `load-memory-estimate`, a partition 0 whose module share
-exceeds half of what it keeps. The builder commits when its open index files hold one writer arena and fails a
-rebuild that would retain more than its shares and base slack. A withdrawn partition 0's share stays charged
-until an index without its build is in service and the previous one is dropped; a rebuild starts only after that,
-so at most two indexes hold a build's share.
+A shard whose reader, superindex share and module share exceed its declaration fails with `load-memory-estimate`:
+the declaration needs correcting. Admission checks a partition 0's module index completely; one that is malformed
+fails the load with `invalid-artifact`.
 
 ## Admission
 
 Memory decides only at admission, before downloading: a reservation holds the load's whole charge, shrinks after
 preparation and passes retained charges on without a gap. Queued work is taken by descending charge, so once a
-load waits for memory, transfer or disk, smaller loads behind it wait too. One module index rebuild runs per
-tenant and takes a load slot. A tenant's first rebuild waits like a load; later rebuilds are still tried, since
-they hold no transfer or disk, release withdrawn partition 0s' shares and replace a declared base slack.
+load waits for memory, transfer or disk, smaller loads behind it wait too.
 
 A load that does not fit consumes no attempts and is checked again on every scheduler pass:
 
-- `load-memory-capacity` (`FAILED`): the installed loads' declared bytes, each index's base slack and its charge
-  exceed managed memory. It loads once removals free room.
-- `load-memory-wait`: transient owners hold the memory (running loads and rebuilds, old requests, removed shards'
-  postings in merged segments). Its transfers do not restart, and the compactor rewrites segments to free
-  memory; see [compaction](#compaction).
+- `load-memory-capacity` (`FAILED`): the installed loads' declared bytes and its charge exceed managed memory. It
+  loads once removals free room.
+- `load-memory-wait`: transient owners hold the memory (running loads, old requests, removed shards' postings and
+  removed builds' terms in merged segments). Its transfers do not restart, and the compactor rewrites segments to
+  free memory; see [compaction](#compaction).
 
 A new assignment does not enlarge the budget. Publication and removal reserve nothing, so a removal applies at
 once on a full node, and a failed admission leaves the published snapshot intact. A removed shard's superindex share
-is released at once, except the bytes of a merged segment beyond what its remaining shards declare. Those stay
-charged until the segment is rewritten. Cancellation does not release a
+and a removed partition 0's module share are released at once, except the bytes of a merged segment beyond what
+its remaining shards or builds declare. Those stay charged until the segment is rewritten. Cancellation does not release a
 running blocking owner's reservation. Readers, segments and module indexes keep their charges until their last
 owner, possibly an old request, drops. An empty published registry releases its superindex owners; old snapshots
 keep theirs.
@@ -92,6 +87,12 @@ shard is removed. When a load waits for memory, the segments whose bytes exceed 
 rewritten, and their removed shards' postings are released. These rewrites wait in line with calls for a compute
 slot.
 
+The same policy compacts each tenant's module index, by its loaded partition 0s instead of shards, with the same
+segment cap and overlap pool. A module compaction runs on the thread that holds its compute slot, and a rewrite of
+a module segment is never split: it is never larger than the segment it replaces. When a load waits for memory,
+module segments are rewritten only when the superindex's rewrites freed nothing, since superindex segments are the
+larger and a load that still waits asks again.
+
 ## Sizing
 
 Measured on one five-repository tenant of 4.0 GB in 709 shards, a compacted superindex takes 66 MB, about 16 to
@@ -113,7 +114,7 @@ The `runtime capacity` log line reports managed charges, the overlap pool's char
 `CORFEDO_MAX_BUILD_MEMORY_BYTES` is one working-memory envelope shared by an indexer's running builds. Each build
 reserves 8 MiB for its disk-backed inventory scan, then releases it and requests its full extraction and encoding
 estimate. The estimate uses source sizes, parser eligibility, path and diagnostic metadata, the partition size
-(or the largest text file when that is larger), enabled dataset limits and the module records of the searched
+(or the largest text file when that is larger), enabled dataset limits and the module evidence of the searched
 text files.
 
 Admission is first in, first out, so larger builds are not bypassed indefinitely. A waiting attempt keeps its

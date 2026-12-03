@@ -32,8 +32,8 @@ fn check(label: &str, inputs: Vec<FileInput>) {
         kind: ArtifactKind::Shard,
         partition: Some(Partition::new(0, 1).unwrap()),
     };
-    let records = br#"{"repository_name":"acme/repo","modules":[]}"#.to_vec();
-    let bytes = corfedo_shard::encode_shard(&header, inputs, records).unwrap();
+    let modules = corfedo_module_extract::encode_module_index("acme/repo", &[]).unwrap();
+    let bytes = corfedo_shard::encode_shard(&header, inputs, modules).unwrap();
     let (_, ranges) = decode_sections(&bytes).unwrap();
     let len = |id: usize| ranges[id - 1].len() as u64;
     // A posting section's header holds its posting count at offset 24.
@@ -161,7 +161,7 @@ fn estimate(root: &std::path::Path, dependencies: bool) -> BuildMemoryEstimate {
 }
 
 #[test]
-fn the_module_records_share_counts_only_files_that_give_module_evidence() {
+fn the_module_evidence_share_counts_only_files_that_give_module_evidence() {
     let root = tempfile::tempdir().unwrap();
     for name in ["a.lock", "b.lock"] {
         std::fs::write(root.path().join(name), "x".repeat(64 * 1024)).unwrap();

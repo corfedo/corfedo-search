@@ -148,19 +148,35 @@ pub fn fixture_with_id(
     files: Vec<FileInput>,
     artifact_id: ArtifactId,
 ) -> Fixture {
+    // Partition 0 holds a module index without modules.
+    static EMPTY: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    let modules = if ordinal == 0 {
+        EMPTY
+            .get_or_init(|| corfedo_module_extract::encode_module_index("acme/repo", &[]).unwrap())
+            .clone()
+    } else {
+        vec![]
+    };
+    fixture_with_modules(content, ordinal, count, files, artifact_id, modules)
+}
+
+/// A fixture whose partition holds the module index section `modules`: a module index for
+/// partition 0, empty for the others.
+pub fn fixture_with_modules(
+    content: ContentIdentity,
+    ordinal: u32,
+    count: u32,
+    files: Vec<FileInput>,
+    artifact_id: ArtifactId,
+    modules: Vec<u8>,
+) -> Fixture {
     let header = ArtifactHeader {
         content: content.clone(),
         artifact_id,
         kind: ArtifactKind::Shard,
         partition: Some(Partition::new(ordinal, count).unwrap()),
     };
-    // Partition 0 holds module records without modules.
-    let records = if ordinal == 0 {
-        br#"{"repository_name":"acme/repo","modules":[]}"#.to_vec()
-    } else {
-        vec![]
-    };
-    let bytes = encode_shard(&header, files, records).unwrap();
+    let bytes = encode_shard(&header, files, modules).unwrap();
     use sha2::{Digest, Sha256};
     let reference = ArtifactReference::new(
         artifact_id,

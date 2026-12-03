@@ -12,7 +12,7 @@ pub enum MemoryClass {
     Loading,
     Reader,
     Superindex,
-    /// Module index shares and base slack.
+    /// Module index segments and the slack of the module shares beyond them.
     Modules,
     Building,
 }

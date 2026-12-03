@@ -5,13 +5,9 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use corfedo_model::{Diagnostic, RepositoryPath};
-use corfedo_module_extract::ModuleExtractor;
-use corfedo_shard::MAX_METADATA_BYTES;
+use corfedo_module_extract::{ModuleExtractor, ModuleIndexWriter};
 use serde::{Deserialize, Serialize};
-use std::{
-    io::{self, Write},
-    path::PathBuf,
-};
+use std::path::PathBuf;
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct ModuleFile {
@@ -29,40 +25,26 @@ impl SortRecord for ModuleFile {
     }
 }
 
-/// The module records of a build: the JSON object `{ "repository_name": …, "modules": [ … ] }`
-/// of at most `MAX_METADATA_BYTES`.
+/// The module index of a build (section 12 of its partition 0) with its module count and the
+/// extraction diagnostics.
 pub(crate) struct ModuleOutput {
-    pub records: Vec<u8>,
+    pub index: Vec<u8>,
     pub count: u64,
     pub diagnostics: Vec<Diagnostic>,
 }
 
-impl Write for ModuleOutput {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if bytes.len() > MAX_METADATA_BYTES.saturating_sub(self.records.len()) {
-            return Err(io::Error::other("module dataset metadata budget"));
-        }
-        self.records.extend_from_slice(bytes);
-        Ok(bytes.len())
+/// Adds a directory's modules, which follow the previous directories' modules in path order.
+fn append(
+    writer: &mut ModuleIndexWriter,
+    output: &mut ModuleOutput,
+    extractor: ModuleExtractor,
+) -> Result<()> {
+    for module in extractor.finish() {
+        writer.add(&module)?;
+        output.count += 1;
+        output.diagnostics.extend(module.diagnostics);
     }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-impl ModuleOutput {
-    fn append(&mut self, extractor: ModuleExtractor) -> Result<()> {
-        for module in extractor.finish() {
-            if self.count > 0 {
-                self.write_all(b",")?;
-            }
-            serde_json::to_writer(&mut *self, &module)?;
-            self.count += 1;
-            self.diagnostics.extend(module.diagnostics);
-        }
-        Ok(())
-    }
+    Ok(())
 }
 
 pub(crate) fn extract(
@@ -78,21 +60,18 @@ pub(crate) fn extract(
     };
     let mut extractor = new_extractor();
     let mut directory = String::new();
+    let mut writer = ModuleIndexWriter::new(&options.repository_name)?;
     let mut output = ModuleOutput {
-        records: Vec::new(),
+        index: Vec::new(),
         count: 0,
         diagnostics: vec![],
     };
-    output.write_all(br#"{"repository_name":"#)?;
-    serde_json::to_writer(&mut output, &options.repository_name)?;
-    output.write_all(br#","modules":"#)?;
-    output.write_all(b"[")?;
     for record in sorted.records()? {
         cancel.check()?;
         let record = record?;
         let dir = record.key().0;
         if dir != directory {
-            output.append(extractor)?;
+            append(&mut writer, &mut output, extractor)?;
             extractor = new_extractor();
             directory = dir.to_owned();
         }
@@ -109,9 +88,8 @@ pub(crate) fn extract(
             .with_context(|| format!("module extraction failed: {}", file.path.as_str()))?;
     }
     cancel.check()?;
-    output.append(extractor)?;
-    output.write_all(b"]")?;
-    output.write_all(b"}")?;
+    append(&mut writer, &mut output, extractor)?;
+    output.index = writer.finish()?;
     Ok(output)
 }
 

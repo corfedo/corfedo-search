@@ -3,8 +3,7 @@
 #![deny(unsafe_code)]
 
 use tantivy::tokenizer::{
-    AsciiFoldingFilter, Language, LowerCaser, RemoveLongFilter, Stemmer, TextAnalyzer,
-    TokenizerManager,
+    AsciiFoldingFilter, Language, LowerCaser, RemoveLongFilter, Stemmer, TokenizerManager,
 };
 
 mod code_tokenizer;
@@ -14,6 +13,7 @@ mod path_tokenizer;
 pub use code_tokenizer::CodeTokenizer;
 pub use identifier_tokenizer::IdentifierTokenizer;
 pub use path_tokenizer::PathTokenizer;
+pub use tantivy::tokenizer::TextAnalyzer;
 
 /// Name used to register the split-token analyzer.  Bind to `content_code`,
 /// `symbol_code`, `symbol_signature`.
@@ -85,6 +85,14 @@ pub fn analyze(analyzer: &mut TextAnalyzer, text: &str) -> Vec<String> {
         out.push(stream.token().text.clone());
     }
     out
+}
+
+/// Run an analyzer over `text`, calling `term` with each token in order.
+pub fn analyze_each(analyzer: &mut TextAnalyzer, text: &str, mut term: impl FnMut(&str)) {
+    let mut stream = analyzer.token_stream(text);
+    while stream.advance() {
+        term(&stream.token().text);
+    }
 }
 
 /// Run an analyzer over `text` and return each token with the byte range of `text` it came from.

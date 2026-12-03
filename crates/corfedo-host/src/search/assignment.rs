@@ -7,7 +7,7 @@
 use super::authority::{AUTHORITY_RECORD, Authority};
 use super::load_error::LoadFailure;
 use super::refusal::AssignmentRefusal;
-use super::{Key, LoadState, Node, Serving, State, Task, modules};
+use super::{LoadState, Node, Serving, State, Task, modules};
 use anyhow::{Result, ensure};
 use corfedo_model::*;
 use corfedo_protocol::engine as p;
@@ -22,7 +22,7 @@ use std::{
 /// A validated snapshot's authority and serving state, applied only after its authority is durable.
 struct PreparedSnapshot {
     authority: Authority,
-    tasks: BTreeMap<Key, Task>,
+    tasks: BTreeMap<ArtifactId, Task>,
     /// The tenants' desired sets, staged against the serving registry.
     desired: StagedDesired,
     wanted: BTreeSet<ArtifactId>,
@@ -134,10 +134,8 @@ impl Node {
             tasks, first_loads, ..
         } = &mut *s;
         first_loads.reconcile(tasks);
-        self.publish_serving(&s, |v| {
-            v.confirmed = true;
-            v.modules.retain(|tenant, _| s.modules.contains_key(tenant));
-        });
+        self.publish_modules(&mut s);
+        self.publish_serving(&s, |v| v.confirmed = true);
         let cached: Vec<_> = s.cache.keys().copied().collect();
         for id in cached {
             if wanted.contains(&id) {
@@ -199,7 +197,7 @@ impl Node {
         let mut tasks = BTreeMap::new();
         let mut wanted = BTreeSet::new();
         let now = tokio::time::Instant::now();
-        let task = |key: Key, references: Vec<ArtifactReference>| Task {
+        let task = |key: ArtifactId, references: Vec<ArtifactReference>| Task {
             key,
             revision: incoming.snapshot_revision,
             references,
@@ -209,7 +207,6 @@ impl Node {
             attempts: 0,
             state: LoadState::Queued,
             failure: None,
-            modules: None,
             retry_at: now,
         };
         // An entry refused alone is not loaded; readiness reports it failed with the refusal.
@@ -219,7 +216,7 @@ impl Node {
             task
         };
         // A kept entry keeps its load, unless the entry was refused before.
-        let kept_task = |key: &Key| {
+        let kept_task = |key: &ArtifactId| {
             s.tasks
                 .get(key)
                 .filter(|t| !matches!(t.failure, Some(LoadFailure::Refused(_))))
@@ -239,7 +236,6 @@ impl Node {
         > = BTreeMap::new();
         let mut placements: BTreeMap<BuildPin, Vec<Placement>> = BTreeMap::new();
         let mut seen = BTreeSet::new();
-        let mut placed = BTreeSet::new();
         // Both placement lists are sorted by artifact ID, so one forward walk finds each kept placement.
         let mut kept = previous.search.iter().peekable();
 
@@ -256,7 +252,6 @@ impl Node {
                 continue;
             };
 
-            placed.insert(a.content().tenant_id);
             // A placement kept from the accepted snapshot stays valid. Control writes any other
             // placement's assignment revision as the snapshot revision it bumps the node to, so
             // it is newer than the accepted snapshot and at most this one.
@@ -280,18 +275,15 @@ impl Node {
                 AssignmentRefusal::Invalid
             );
 
-            let key = Key::Shard(a.id());
+            let key = a.id();
             if let Err(refusal) = self.check_reference(&authority.known, &a) {
                 build.3.get_or_insert(refusal);
-                tasks.insert(key.clone(), refused(task(key, vec![a]), refusal));
+                tasks.insert(key, refused(task(key, vec![a]), refusal));
                 continue;
             }
             authority.known.insert(a.id(), a.clone());
             let loading = identical.then(|| kept_task(&key)).flatten();
-            tasks.insert(
-                key.clone(),
-                loading.unwrap_or_else(|| task(key, vec![a.clone()])),
-            );
+            tasks.insert(key, loading.unwrap_or_else(|| task(key, vec![a.clone()])));
             placements.entry(pin).or_default().push(Placement {
                 artifact: a,
                 assignment_revision: revision,
@@ -313,17 +305,10 @@ impl Node {
             // The other partitions of a build with a missing or refused partition are refused
             // with it.
             for p in placements {
-                let key = Key::Shard(p.artifact.id());
+                let key = p.artifact.id();
                 let refusal = refusal.unwrap_or(AssignmentRefusal::Invalid);
-                tasks.insert(key.clone(), refused(task(key, vec![p.artifact]), refusal));
+                tasks.insert(key, refused(task(key, vec![p.artifact]), refusal));
             }
-        }
-
-        // Each tenant with search placements has one module index task, kept across sets.
-        for tenant in placed {
-            let key = Key::Modules(tenant);
-            let kept = s.tasks.get(&key).cloned();
-            tasks.insert(key.clone(), kept.unwrap_or_else(|| task(key, vec![])));
         }
 
         // Stage each tenant's desired placements against the serving registry; a shard already
@@ -342,10 +327,7 @@ impl Node {
             let snapshot = registry.snapshot(tenant);
             for token in tokens {
                 if snapshot.loaded_shard(token.artifact.id()).is_some() {
-                    tasks
-                        .get_mut(&Key::Shard(token.artifact.id()))
-                        .expect("task")
-                        .state = LoadState::Installed;
+                    tasks.get_mut(&token.artifact.id()).expect("task").state = LoadState::Installed;
                 }
             }
         }

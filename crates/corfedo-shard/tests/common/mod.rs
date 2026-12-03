@@ -13,9 +13,12 @@ pub fn header() -> ArtifactHeader {
     }
 }
 
-/// Module records of partition 0 without modules.
+/// The module index of partition 0 without modules.
 pub fn records() -> Vec<u8> {
-    br#"{"repository_name":"acme/repo","modules":[]}"#.to_vec()
+    ModuleIndexBuilder::new("acme/repo", vec!["repo".into()], vec!["acm".into()])
+        .unwrap()
+        .finish()
+        .unwrap()
 }
 
 pub fn input(path: &str, text: &str) -> FileInput {

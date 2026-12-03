@@ -1,13 +1,13 @@
-//! The load scheduler: it admits queued loads and module index rebuilds within the node's load,
-//! transfer, disk and memory limits, applies finished attempts to their tasks and publishes
-//! installed shards, and runs the compactor beside them.
+//! The load scheduler: it admits queued loads within the node's load, transfer, disk and memory
+//! limits, applies finished attempts to their tasks and publishes installed shards with their
+//! builds' module index segments, and runs the compactor beside them.
 use super::load::{Data, Prepared};
 use super::load_error::LoadFailure;
-use super::modules::{self, Excluded};
-use super::{Key, LoadState, Node, Serving, State, Task, memory};
+use super::modules;
+use super::{LoadState, Node, Serving, Task, memory};
 use anyhow::Result;
 use corfedo_model::*;
-use corfedo_search::registry::{InstallToken, PreparedShard};
+use corfedo_search::registry::{InstallToken, PreparedShard, RegistryError};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, atomic::Ordering},
@@ -16,16 +16,14 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 impl Node {
-    /// What the installed loads declare: the resident bytes of loaded shards and the base slack
-    /// of each module index in service. Memory the node holds beyond it is transient or
-    /// reclaimable.
-    fn declared_bytes(tasks: &BTreeMap<Key, Task>, serving: &Serving) -> u64 {
+    /// What the installed loads declare: the resident bytes of loaded shards. Memory the node
+    /// holds beyond it is transient or reclaimable.
+    fn declared_bytes(tasks: &BTreeMap<ArtifactId, Task>) -> u64 {
         tasks
             .values()
             .filter(|t| t.state == LoadState::Installed)
             .map(memory::resident)
-            .sum::<u64>()
-            + corfedo_discovery::index::MODULE_INDEX_BASE_BYTES * serving.modules.len() as u64
+            .sum()
     }
 
     fn log_capacity(&self, s: &Shortfall) {
@@ -78,40 +76,26 @@ impl Node {
                     let mut reservation = reserved;
                     let mut disk_reservation = downloading;
                     let mut s = this.state.lock().expect("node state");
-                    let serving = this.serving();
-                    let State {
-                        tasks, first_loads, ..
-                    } = &mut *s;
-                    if first_loads.prune(tasks) {
-                        // A tenant whose first loads ended is compacted at once.
-                        this.compaction.notify_one();
-                    }
-                    modules::prepare_rebuilds(&mut s, &serving);
+                    this.publish_modules(&mut s);
                     let disk = s.cache_bytes();
                     let cached: BTreeSet<_> = s.cache.keys().copied().collect();
-                    let declared = Self::declared_bytes(&s.tasks, &serving);
+                    let declared = Self::declared_bytes(&s.tasks);
                     let managed = this.config.managed_memory_bytes();
-                    // A module index rebuild is a candidate only in a pass that gave it inputs.
                     let mut candidates: Vec<_> = s
                         .tasks
                         .values_mut()
                         .filter(|task| {
                             matches!(task.state, LoadState::Queued | LoadState::Retrying)
                                 && task.retry_at <= tokio::time::Instant::now()
-                                && (!matches!(task.key, Key::Modules(_)) || task.modules.is_some())
                         })
                         .collect();
                     // Large transient peaks must run before smaller loads consume retained
                     // headroom.
                     candidates.sort_by_key(|task| std::cmp::Reverse(memory::peak(task)));
-                    // Once a load waits, smaller loads behind it wait too. A rebuild of a tenant
-                    // with an index in service is still tried: it holds no transfer or disk, it
-                    // releases the module shares of withdrawn partition 0s that a waiting load may
-                    // need, and its base slack replaces one already declared. A first rebuild waits
-                    // like a load.
+                    // Once a load waits, smaller loads behind it wait too.
                     let mut waiting = false;
                     // A load that downloads takes one of the node's load slots; a load from the
-                    // cache and a rebuild run beside them, up to one per core.
+                    // cache runs beside them, up to one per core.
                     let (mut downloads, mut local) =
                         (occupied_downloads, occupied - occupied_downloads);
                     for task in candidates {
@@ -126,12 +110,7 @@ impl Node {
                         } {
                             continue;
                         }
-                        if waiting
-                            && !matches!(
-                                task.key,
-                                Key::Modules(tenant) if serving.modules.contains_key(&tenant)
-                            )
-                        {
+                        if waiting {
                             continue;
                         }
                         if matches!(task.state, LoadState::Queued | LoadState::Retrying)
@@ -154,7 +133,8 @@ impl Node {
                                 // stays queued and is reported failed; each pass checks it again,
                                 // so it loads once removals free that room. Any other shortfall is
                                 // memory that transient owners or removed shards hold: the load
-                                // waits, and the compactor reclaims removed shards' segments.
+                                // waits, and the compactor reclaims the segments of removed
+                                // shards and builds.
                                 Err(_) => {
                                     let failure = if declared.saturating_add(peak) > managed {
                                         LoadFailure::MemoryCapacity
@@ -192,18 +172,9 @@ impl Node {
                             waiting = true;
                         }
                     }
-                    // A rebuild refused for memory capacity is reported until a rebuild succeeds.
-                    let State { tasks, modules, .. } = &mut *s;
-                    for (tenant, m) in modules.iter_mut() {
-                        if let Some(failure @ LoadFailure::MemoryCapacity) =
-                            tasks.get(&Key::Modules(*tenant)).and_then(|t| t.failure)
-                        {
-                            m.refused = true;
-                            if !serving.modules.contains_key(tenant) {
-                                m.first_failure = Some(failure);
-                            }
-                        }
-                    }
+                    // A load refused for memory capacity ends: it may end its tenant's first
+                    // loads.
+                    this.publish_modules(&mut s);
                     (selected, rejected)
                 })
                 .await?;
@@ -316,10 +287,10 @@ impl Node {
         // Prepared shards are collected per tenant and published after the loop, one batch per
         // tenant.
         type Installing = (
-            Key,
+            ArtifactId,
             InstallToken,
             PreparedShard,
-            Option<Arc<modules::ModuleShare>>,
+            Option<modules::ModuleShare>,
         );
         let mut shards: BTreeMap<TenantId, Vec<Installing>> = BTreeMap::new();
 
@@ -352,26 +323,6 @@ impl Node {
                             .entry(tenant)
                             .or_default()
                             .push((task.key, token, *prepared, share));
-                    }
-                    Data::Modules(rebuilt) => {
-                        let Key::Modules(tenant) = task.key else {
-                            anyhow::bail!("module index task")
-                        };
-                        let builds = rebuilt.index.snapshot().builds().len();
-                        let excluded = self.install_modules(&mut s, &task, tenant, *rebuilt);
-                        let target = LoadTarget::new(&serving, &task);
-                        if task.attempts > 1 {
-                            events.push(LoadEvent::Recovered {
-                                target: LoadTarget::new(&serving, &task),
-                                attempt: task.attempts,
-                            });
-                        }
-                        events.push(LoadEvent::ModulesInstalled {
-                            target,
-                            builds,
-                            attempt: task.attempts,
-                            excluded,
-                        });
                     }
                 },
                 Err(error) => {
@@ -406,20 +357,6 @@ impl Node {
                             u64::from(self.config.common.retry_ms) * u64::from(t.attempts),
                         );
 
-                    if let Key::Modules(tenant) = task.key {
-                        t.modules = None;
-                        let m = state.modules.get_mut(&tenant).expect("module index state");
-                        if !serving.modules.contains_key(&tenant) {
-                            m.first_failure = Some(failure);
-                        }
-                        // A partition 0 installed or withdrawn during a failed rebuild is new work.
-                        if std::mem::take(&mut m.stale) && t.state == LoadState::Failed {
-                            t.state = LoadState::Queued;
-                            t.attempts = 0;
-                            t.failure = None;
-                        }
-                    }
-
                     events.push(LoadEvent::Failed {
                         target,
                         attempt: t.attempts,
@@ -434,20 +371,50 @@ impl Node {
         }
 
         for (tenant, batch) in shards {
-            let (keys, batch): (Vec<_>, Vec<_>) = batch
-                .into_iter()
-                .map(|(key, token, prepared, share)| {
-                    let revision = token.assignment_revision;
-                    ((key, revision, share), (token, prepared))
-                })
-                .unzip();
+            // A batch's partition 0s join the tenant's module index when it publishes them; their
+            // shares must be charged as the index is, else they fail publication.
+            let mut installing = modules::Installing::default();
+            let mut keys = vec![];
+            let mut prepared = vec![];
+            for (key, token, shard, share) in batch {
+                let revision = token.assignment_revision;
+                let partition_0 = share.is_some();
+                if let Some(share) = share {
+                    installing.push(share);
+                }
+                keys.push((key, revision, partition_0));
+                prepared.push((token, shard));
+            }
+            let admitted = installing.is_empty() || installing.admitted(&s, tenant);
+            let mut results = Vec::with_capacity(keys.len());
+            let mut batch = vec![];
+            for (&(_, _, partition_0), shard) in keys.iter().zip(prepared) {
+                if partition_0 && !admitted {
+                    results.push(Some(Err(RegistryError::Memory(MemoryError::Unaccounted))));
+                } else {
+                    results.push(None);
+                    batch.push(shard);
+                }
+            }
             // Publication reserves no memory: the batch's readers, segments and module shares are
             // charged at preparation, and ordinal tables are outside the managed budget.
-            let results = serving.search.registry().install_batch(tenant, batch);
-            for ((key, revision, share), result) in keys.into_iter().zip(results) {
-                if let (Ok(_), Key::Shard(id), Some(share)) = (&result, &key, share) {
-                    modules::installed(&mut s, tenant, *id, revision, share);
-                }
+            let mut installed = serving
+                .search
+                .registry()
+                .install_batch(tenant, batch)
+                .into_iter();
+            let results: Vec<_> = results
+                .into_iter()
+                .map(|r| r.unwrap_or_else(|| installed.next().expect("install result")))
+                .collect();
+            let revisions = (keys.iter().zip(&results))
+                .filter(|((_, _, partition_0), _)| *partition_0)
+                .map(|((_, revision, _), result)| result.is_ok().then_some(*revision))
+                .collect();
+            if admitted {
+                modules::installed(&mut s, tenant, installing, revisions);
+            }
+            for ((key, _, _), result) in keys.into_iter().zip(results) {
                 let target = LoadTarget::new(&serving, &s.tasks[&key]);
                 let t = s.tasks.get_mut(&key).expect("task");
                 match result {
@@ -475,10 +442,12 @@ impl Node {
                 }
             }
         }
+        // The module indexes include the partition 0s just installed, and a tenant whose first
+        // loads ended is served its index.
+        self.publish_modules(&mut s);
 
         // Events are emitted outside the state lock.
         drop(s);
-        // The view this publication started from holds the replaced module indexes.
         drop(serving);
         for event in events {
             event.emit(&self.identity);
@@ -500,30 +469,19 @@ struct LoadTarget {
 
 impl LoadTarget {
     fn new(serving: &Serving, task: &Task) -> Self {
-        match &task.key {
-            Key::Shard(id) => {
-                let content = task.references[0].content();
-                Self {
-                    kind: "shard",
-                    tenant: content.tenant_id,
-                    artifact: Some(*id),
-                    repository: Some(content.repository_id.get()),
-                    assignment_revision: serving
-                        .search
-                        .registry()
-                        .snapshot(content.tenant_id)
-                        .desired()
-                        .get(id)
-                        .map(|d| d.assignment_revision.get()),
-                }
-            }
-            Key::Modules(tenant) => Self {
-                kind: "modules",
-                tenant: *tenant,
-                artifact: None,
-                repository: None,
-                assignment_revision: None,
-            },
+        let content = task.references[0].content();
+        Self {
+            kind: "shard",
+            tenant: content.tenant_id,
+            artifact: Some(task.key),
+            repository: Some(content.repository_id.get()),
+            assignment_revision: serving
+                .search
+                .registry()
+                .snapshot(content.tenant_id)
+                .desired()
+                .get(&task.key)
+                .map(|d| d.assignment_revision.get()),
         }
     }
 }
@@ -541,14 +499,6 @@ enum LoadEvent {
     Recovered {
         target: LoadTarget,
         attempt: u32,
-    },
-    /// A module index put in service, of `builds` builds, without the partition 0s whose
-    /// records do not decode or exceed their declared share.
-    ModulesInstalled {
-        target: LoadTarget,
-        builds: usize,
-        attempt: u32,
-        excluded: Vec<Excluded>,
     },
 }
 
@@ -584,36 +534,12 @@ impl LoadEvent {
                 assignment_revision = t.assignment_revision,
                 attempt, "load recovered after a failed attempt")
             }
-            Self::ModulesInstalled {
-                target: t,
-                builds,
-                attempt,
-                excluded,
-            } => {
-                for e in &excluded {
-                    tracing::warn!(
-                        name: "corfedo_module_records_excluded",
-                        node = node.id.as_str(),
-                        incarnation = %node.incarnation,
-                        tenant = %t.tenant,
-                        artifact = %e.reference.id(),
-                        repository = e.reference.content().repository_id.get(),
-                        code = e.failure.code(),
-                        error = %e.error,
-                        "partition 0 left out of the module index: its module records do not decode or exceed its declared share"
-                    );
-                }
-                tracing::info!(name: "corfedo_module_index_installed", node = node.id.as_str(),
-                    incarnation = %node.incarnation, tenant = %t.tenant, builds,
-                    excluded = excluded.len(), attempt, "module index installed");
-            }
         }
     }
 }
 
 /// The transfer reservation of a load and the bytes its downloads add to the cache: the bytes
-/// of the artifacts it downloads. A shard in the cache and a module index rebuild download
-/// nothing.
+/// of the artifacts it downloads. A shard in the cache downloads nothing.
 fn transfer(task: &Task, cached: &BTreeSet<ArtifactId>) -> (u64, u64) {
     let missing: u64 = task
         .references
@@ -621,10 +547,7 @@ fn transfer(task: &Task, cached: &BTreeSet<ArtifactId>) -> (u64, u64) {
         .filter(|a| !cached.contains(&a.id()))
         .map(|a| a.size_bytes())
         .sum();
-    match task.key {
-        Key::Shard(_) => (missing, missing),
-        Key::Modules(_) => (0, 0),
-    }
+    (missing, missing)
 }
 
 /// A load that admission did not admit, captured for its log entry: it needed `required` bytes
@@ -639,27 +562,13 @@ struct Shortfall {
 
 impl Shortfall {
     fn new(task: &Task, required: u64, declared: u64) -> Self {
-        let (tenant, artifact, repository) = match &task.key {
-            Key::Shard(id) => {
-                let content = task.references[0].content();
-                (
-                    content.tenant_id,
-                    Some(*id),
-                    Some(content.repository_id.get()),
-                )
-            }
-            Key::Modules(tenant) => (*tenant, None, None),
-        };
+        let content = task.references[0].content();
         Self {
-            tenant,
-            artifact,
-            repository,
+            tenant: content.tenant_id,
+            artifact: Some(task.key),
+            repository: Some(content.repository_id.get()),
             required,
             declared,
         }
     }
 }
-
-#[cfg(test)]
-#[path = "../../tests/unit/search_module_rebuild.rs"]
-mod module_rebuild_tests;

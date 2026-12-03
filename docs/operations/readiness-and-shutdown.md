@@ -54,11 +54,10 @@ placement of the first assignment snapshot the node accepted since its start is 
 loading when:
 
 - its load failed, or a later snapshot withdrew it;
-- it reports `LOADING` while every load it waits for has ended: its own, those of the other shards of its build
-  and its tenant's first module index, as when another shard of its build failed.
+- it reports `LOADING` while every load it waits for has ended: its own and those of the other shards of its
+  build, as when another shard of its build failed.
 
-A partition 0 placement that reports `FAILED` for its tenant's first module index is still loading while that
-rebuild is retried. Before the first snapshot the node is not loaded; with a snapshot without placements it is
+Before the first snapshot the node is not loaded; with a snapshot without placements it is
 loaded at the next accepted report. A loaded node stays loaded until its process ends, also without a Control
 registration and through the loads of later snapshots. An indexer is never loaded.
 

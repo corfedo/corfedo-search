@@ -194,13 +194,7 @@ impl p::engine_query_server::EngineQuery for Services {
             let modules = node.module_index(input.scope.tenant_id());
             Ok(node
                 .search()
-                .search_with_workers(
-                    modules.as_deref().map(super::ModuleIndex::snapshot),
-                    input,
-                    cancel,
-                    step,
-                    Some(&node.workers),
-                )
+                .search_with_workers(modules.as_ref(), input, cancel, step, Some(&node.workers))
                 .map(|page| corfedo_protocol::serving::search_response(&page, result_type)))
         })
         .await

@@ -1,6 +1,7 @@
 mod support;
 use corfedo_indexer::*;
 use corfedo_model::*;
+use corfedo_shard::{ModuleCategory, ModuleField};
 use support::*;
 #[test]
 fn rst_remains_searchable_without_source_or_symbol_diagnostics() {
@@ -26,13 +27,13 @@ fn rst_remains_searchable_without_source_or_symbol_diagnostics() {
     );
     assert_eq!(diagnostic_count(&out, "unsupported-language"), 0);
     let modules = modules(&out);
-    assert_eq!(modules.len(), 1);
-    assert_eq!(modules[0].identity.path, "src");
+    assert_eq!(modules, [("src".to_owned(), ModuleCategory::Source)]);
+    // The module's surface holds its path and its source file names only.
     assert_eq!(
-        (modules[0].file_count, modules[0].source_file_count),
-        (2, 1)
+        module_postings(&out, ModuleField::Surface, "main"),
+        [("src".to_owned(), 1)]
     );
-    assert_eq!(modules[0].filenames, ["main.rs"]);
+    assert!(module_postings(&out, ModuleField::Surface, "rst").is_empty());
 }
 
 #[test]
@@ -291,13 +292,11 @@ fn all_modules_test_examples_and_space_filenames_are_retained() {
     .unwrap();
     let m = modules(&out);
     assert_eq!(m.len(), 153);
-    assert!(m.iter().any(|m| m.category == "tests"));
-    assert!(m.iter().any(|m| m.category == "examples"));
-    assert!(
-        m.iter()
-            .filter(|m| m.identity.path.starts_with("src/"))
-            .all(|m| m.filenames == ["file with spaces.rs"])
-    );
+    assert!(m.contains(&("tests".to_owned(), ModuleCategory::Tests)));
+    assert!(m.contains(&("examples".to_owned(), ModuleCategory::Other)));
+    let spaces = module_postings(&out, ModuleField::Surface, "space");
+    assert_eq!(spaces.len(), 151);
+    assert!(spaces.iter().all(|(path, _)| path.starts_with("src/")));
 }
 
 #[test]
@@ -428,8 +427,7 @@ fn evidence_budgets_report_omissions_without_dropping_modules() {
     };
     let out = build(src.path(), &o, &Cancellation::default(), |_| {}).unwrap();
     assert_eq!(modules(&out).len(), 125);
-    assert!(modules(&out).iter().all(|m| m.diagnostics.len() >= 3));
-    assert!(diagnostic_count(&out, "evidence-budget") > 0);
+    assert!(diagnostic_count(&out, "evidence-budget") >= 3 * 125);
 }
 
 #[test]
@@ -486,11 +484,9 @@ fn syntax_recovery_is_explicit_and_retains_valid_symbols() {
     )
     .unwrap();
     assert!(diagnostic_count(&out, "syntax-recovery") > 0);
-    assert!(
-        modules(&out)[0]
-            .identifiers
-            .iter()
-            .any(|(name, _)| name == "valid")
+    assert_eq!(
+        module_postings(&out, ModuleField::Identifiers, "valid"),
+        [(".".to_owned(), 1)]
     );
 }
 

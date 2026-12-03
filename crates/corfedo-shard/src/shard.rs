@@ -1,8 +1,8 @@
 //! Constant-size readers and fixed-record views over verified file mappings.
 use crate::{
     ArtifactHeader, FORMAT_VERSION, MAX_ARTIFACT_BYTES, MAX_FILE_CONTENT_BYTES, MAX_FILE_LINES,
-    MAX_FILE_SYMBOLS, MAX_FILES, MAX_METADATA_BYTES, MAX_SYMBOLS, PostingIndex, PostingLayout,
-    SHARD_BLOCK_KEYS, TokenLayout, TokenPostings, layout::*, mapping::Mapping,
+    MAX_FILE_SYMBOLS, MAX_FILES, MAX_SYMBOLS, PostingIndex, PostingLayout, SHARD_BLOCK_KEYS,
+    TokenLayout, TokenPostings, layout::*, mapping::Mapping,
 };
 use anyhow::{Context, Result, ensure};
 use corfedo_extract::SymbolType;
@@ -65,8 +65,9 @@ const LOAD_LANGUAGE_KEY_BYTES: u64 = std::mem::size_of::<u32>() as u64 * MAX_LAN
 /// owners of the reader and segment while they are built.
 const LOAD_FIXED_BYTES: u64 = 64 * 1024;
 /// Transient memory of a shard load besides what it retains: the content budgets of admission
-/// (8 bytes per file, at most `MAX_FILES`), the language key list of the one-shard segment and
-/// a fixed part. Opening a cached shard needs only the key list and the fixed part.
+/// (8 bytes per file, at most `MAX_FILES`), which the module index's norm check reuses once they
+/// are released, the language key list of the one-shard segment and a fixed part. Opening a
+/// cached shard needs only the key list and the fixed part.
 pub const SHARD_LOAD_BYTES: u64 =
     LOAD_BYTES_PER_FILE * MAX_FILES as u64 + LOAD_LANGUAGE_KEY_BYTES + LOAD_FIXED_BYTES;
 // `EngineLimits.ShardLoadBytes` in the protocol package ships this value.
@@ -93,6 +94,8 @@ pub(crate) struct Layout {
     /// See [`ShardReader::superindex_bytes`].
     superindex_bytes: u64,
     tokens: TokenLayout,
+    /// Partition 0's module index.
+    modules: Option<crate::ModuleLayout>,
 }
 
 /// The content posting units of a shard's files. A searched file of `len` bytes has
@@ -197,8 +200,8 @@ pub struct ShardReader {
 impl ShardReader {
     /// Verifies an artifact entering a cache or output directory: container, padding,
     /// SHA-256 with Source UTF-8 in the same pass, identity, records, content-range
-    /// character boundaries, every posting invariant and the module records' length. The
-    /// records' content is checked by their decoder (`corfedo-discovery`).
+    /// character boundaries, every posting invariant and every invariant of partition 0's
+    /// module index.
     pub fn admit(path: &Path, reference: &ArtifactReference) -> Result<Self> {
         let mapping = map(path, reference)?;
         let bytes = mapping.bytes();
@@ -216,7 +219,8 @@ impl ShardReader {
     }
 
     /// Opens an admitted artifact: container arithmetic, identity, records and strings,
-    /// and posting section headers. Source, padding and posting lists are not read.
+    /// and posting and module index section headers. Source, padding, posting lists and the
+    /// module index's records and terms are not read.
     pub fn open(path: &Path, reference: &ArtifactReference) -> Result<Self> {
         let mapping = map(path, reference)?;
         let bytes = mapping.bytes();
@@ -309,11 +313,18 @@ impl ShardReader {
             .view(self.section(SECTION_TOKEN_POSTINGS))
     }
 
-    /// The module records of the build: in partition 0 the JSON object
-    /// `{ "repository_name": …, "modules": [ … ] }` of at most `MAX_METADATA_BYTES`, empty in
-    /// every other partition.
-    pub fn module_records(&self) -> &[u8] {
-        self.section(SECTION_MODULE_RECORDS)
+    /// The build's module index, held by its partition 0.
+    pub fn module_index(&self) -> Option<crate::ModuleIndex<'_>> {
+        self.layout
+            .modules
+            .map(|layout| layout.view(self.section(SECTION_MODULE_INDEX)))
+    }
+
+    /// What the build's module index takes in any merged module segment, at most
+    /// ([`crate::ModuleLayout::share_bytes`]); zero outside partition 0. A search node keeps it
+    /// charged for the module index while the shard is loaded.
+    pub fn module_share_bytes(&self) -> u64 {
+        self.layout.modules.map_or(0, |m| m.share_bytes())
     }
 
     pub fn mapped_bytes(&self) -> u64 {
@@ -917,16 +928,21 @@ pub(crate) fn validate_layout(
             .validate(token_content, token_bytes)?;
     }
 
-    // Only partition 0 carries module records.
-    let records = section(SECTION_MODULE_RECORDS).len();
-    ensure!(
-        if header.partition.is_some_and(|p| p.ordinal() == 0) {
-            records <= MAX_METADATA_BYTES
-        } else {
-            records == 0
-        },
-        "module records length"
-    );
+    // Only partition 0 carries a module index.
+    let module_section = section(SECTION_MODULE_INDEX);
+    let modules = if header.partition.is_some_and(|p| p.ordinal() == 0) {
+        let modules = crate::ModuleLayout::parse(module_section)?;
+        if check == Check::Admission {
+            modules.view(module_section).validate()?;
+        }
+        Some(modules)
+    } else {
+        ensure!(
+            module_section.is_empty(),
+            "module index outside partition 0"
+        );
+        None
+    };
 
     let postings: [PostingLayout; 4] = postings.try_into().expect("four posting families");
     let superindex_bytes = superindex_bytes(
@@ -944,6 +960,7 @@ pub(crate) fn validate_layout(
         postings,
         superindex_bytes,
         tokens,
+        modules,
     })
 }
 

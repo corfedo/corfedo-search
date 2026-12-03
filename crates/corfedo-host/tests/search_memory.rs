@@ -30,14 +30,16 @@ async fn peak_order_precedes_artifact_id_order() {
             kind: ArtifactKind::Shard,
             partition: Some(Partition::new(i as u32, 2).unwrap()),
         };
-        let records = if i == 0 {
-            br#"{"repository_name":"acme/memory","modules":[]}"#.to_vec()
+        let section = if i == 0 {
+            corfedo_module_extract::encode_module_index("acme/memory", &[]).unwrap()
         } else {
             vec![]
         };
-        // Partition 0 declares twice the module share of its records, as the indexer does.
+        // Partition 0 declares the module share of its module index, as the indexer does.
         let modules = if i == 0 {
-            2 * corfedo_discovery::index::module_records_resident_bytes(&records).unwrap()
+            corfedo_shard::ModuleLayout::parse(&section)
+                .unwrap()
+                .share_bytes()
         } else {
             0
         };
@@ -50,7 +52,7 @@ async fn peak_order_precedes_artifact_id_order() {
                 symbols: vec![],
                 class: Default::default(),
             }],
-            records,
+            section,
         )
         .unwrap();
         let reference = ArtifactReference::new(
@@ -142,11 +144,8 @@ async fn over_capacity_is_terminal_before_download_and_new_authority_can_recover
         512 * 1024,
     );
     let small = build(root.path(), 401, &[("a.txt", "small")], 4096);
-    // Loads may use the small shard's charge beside a module index and a rebuild of it, and less
-    // than the large shard's charge.
-    let managed = shard_peak(&small)
-        + rebuild_envelope(&[&small])
-        + corfedo_discovery::index::MODULE_INDEX_BASE_BYTES;
+    // Loads may use the small shard's charge, and less than the large shard's charge.
+    let managed = shard_peak(&small);
     for (a, _) in &mut large.artifacts {
         if a.kind() == ArtifactKind::Shard {
             *a = declaring(a, managed);
@@ -170,12 +169,9 @@ async fn over_capacity_is_terminal_before_download_and_new_authority_can_recover
         .unwrap();
     diagnostic(&node, "load-memory-capacity").await;
     assert!(entered.try_recv().is_err());
-    // The refused load holds nothing; the tenant's first index, of no builds, its base slack.
+    // The refused load holds nothing; the tenant's first index holds no builds.
     indexed(&node, &[]).await;
-    assert_eq!(
-        node.memory_usage().used,
-        corfedo_discovery::index::MODULE_INDEX_BASE_BYTES
-    );
+    assert_eq!(node.memory_usage().used, 0);
     assert_eq!(
         node.readiness().artifacts[0].state,
         p::PlacementState::Failed as i32
@@ -201,9 +197,9 @@ async fn cancelled_inflight_owner_blocks_replacement_without_restarting_download
     let local = Arc::new(LocalFs::new("local", &root.path().join("objects")).unwrap());
     let mut first = build(root.path(), 402, &[("a.txt", "first")], 4096);
     let second = build(root.path(), 403, &[("a.txt", "second")], 4096);
-    // The first shard declares a module index rebuild and the second shard's charge beside its
-    // own. Loads may use the first shard's charge, but not both.
-    let declared = rebuild_envelope(&[&second]) + shard_peak(&second);
+    // The first shard declares the second shard's charge beside its own. Loads may use the first
+    // shard's charge, but not both.
+    let declared = shard_peak(&second);
     for (a, _) in &mut first.artifacts {
         if a.kind() == ArtifactKind::Shard {
             *a = declaring(a, declared);
@@ -244,12 +240,12 @@ async fn cancelled_inflight_owner_blocks_replacement_without_restarting_download
     store.gate.add_permits(1);
     ready(&node).await;
     assert!(entered.try_recv().is_err());
-    // The module index of the second build holds its module share and the base slack.
+    // The module index of the second build holds its module share.
     indexed(&node, &[build_pin(&second)]).await;
     let old = node.search().registry().snapshot(TENANT.parse().unwrap());
     assert_eq!(
         node.memory_usage().classes[MemoryClass::Modules as usize],
-        2 * module_share(&second).1 + corfedo_discovery::index::MODULE_INDEX_BASE_BYTES
+        module_share(&second)
     );
     assign(&node, snapshot(&node.identity, 3, None))
         .await

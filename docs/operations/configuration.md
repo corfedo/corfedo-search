@@ -93,7 +93,7 @@ CORFEDO_STORAGE_SHARED_ROOT=/var/lib/corfedo/storage
 | `CORFEDO_QUERY_THREADS` | 8 | Threads of one search, 1–256. |
 | `CORFEDO_TENANT_WORKERS` | a quarter of `compute_slots`, at least 1 | Extra search workers of one tenant, 0–256. |
 | `CORFEDO_EVICTION_GRACE_MS` | 1000 | Time an artifact that is no longer assigned stays cached, 0–300000. |
-| `CORFEDO_COMPACTION_MS` | 1000 | Interval of the superindex compaction check, 10–60000. |
+| `CORFEDO_COMPACTION_MS` | 1000 | Interval of the superindex and module index compaction check, 10–60000. |
 
 ```dotenv
 CORFEDO_ADVERTISED_ENDPOINT=https://search-0.search.corfedo.svc:8443

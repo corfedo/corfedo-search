@@ -829,7 +829,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.0",
- "tantivy",
  "tempfile",
  "thiserror",
  "uuid",
@@ -949,9 +948,11 @@ dependencies = [
 name = "corfedo-module-extract"
 version = "0.0.2"
 dependencies = [
+ "anyhow",
  "corfedo-extract",
  "corfedo-model",
  "corfedo-scoring",
+ "corfedo-shard",
  "corfedo-tokenizer",
  "serde",
  "serde_json",

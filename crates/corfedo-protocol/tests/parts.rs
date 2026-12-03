@@ -165,19 +165,7 @@ fn the_package_limits_equal_the_engine_constants() {
         ("MaxEntryBytes", MAX_ENTRY_BYTES),
         ("PartBytes", PART_BYTES),
         ("MaxParts", MAX_PARTS),
-        (
-            "ModuleIndexBaseBytes",
-            corfedo_discovery::index::MODULE_INDEX_BASE_BYTES as usize,
-        ),
         ("ShardLoadBytes", corfedo_shard::SHARD_LOAD_BYTES as usize),
-        (
-            "ModuleIndexBuildBytes",
-            corfedo_discovery::index::MODULE_INDEX_BUILD_BYTES as usize,
-        ),
-        (
-            "ModuleIndexDecodedPerShareByte",
-            corfedo_discovery::index::DECODED_PER_SHARE_BYTE as usize,
-        ),
         (
             "MaxRepositoryNameBytes",
             corfedo_discovery::index::MAX_REPOSITORY_NAME_BYTES,

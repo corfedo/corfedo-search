@@ -88,7 +88,7 @@ async fn a_search_ranks_the_files_of_the_modules_the_tenants_module_index_ranks(
             .collect::<Vec<_>>(),
         other => panic!("{other:?}"),
     };
-    assert_eq!(orders(&engine(Some(index.snapshot()))), orders(&response));
+    assert_eq!(orders(&engine(Some(&index))), orders(&response));
     let unranked = paths(engine(None));
     assert!(
         unranked.iter().position(|p| p == "src/alpha/x.rs")

@@ -7,10 +7,9 @@
 //!
 //! A search node is also loaded once Control accepted a readiness report in which no placement of the
 //! first assignment snapshot the node accepted since its start was still loading. A placement that
-//! reports loading while every load it waits for has ended counts as not loading, and one that reports
-//! the failure of its tenant's first module index while that index is retried counts as loading. Loaded
-//! holds for the rest of the process's life, whatever happens to its registration; `corfedo-engine ready
-//! --loaded` requires a process that is both ready and loaded.
+//! reports loading while every load it waits for has ended counts as not loading. Loaded holds for the
+//! rest of the process's life, whatever happens to its registration; `corfedo-engine ready --loaded`
+//! requires a process that is both ready and loaded.
 use crate::durable;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};

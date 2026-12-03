@@ -68,19 +68,46 @@ pub fn write(root: &std::path::Path, path: &str, content: &str) {
     std::fs::write(file, content).unwrap();
 }
 
-/// The modules of the module records in the build's partition 0.
-pub fn modules(out: &BuildOutput) -> Vec<corfedo_module_extract::ModuleMetadata> {
+/// The build's partition 0, admitted; it holds the build's module index.
+pub fn partition_zero(out: &BuildOutput) -> corfedo_shard::ShardReader {
     let (r, path) = out
         .artifacts
         .iter()
         .find(|(r, _)| r.partition().is_some_and(|p| p.ordinal() == 0))
         .unwrap();
-    let reader = corfedo_shard::ShardReader::admit(path, r).unwrap();
-    corfedo_discovery::index::ModuleRecords::from_shard(&reader)
-        .unwrap()
-        .unwrap()
-        .modules()
-        .to_vec()
+    corfedo_shard::ShardReader::admit(path, r).unwrap()
+}
+
+/// The paths and categories of the modules in the build's module index.
+pub fn modules(out: &BuildOutput) -> Vec<(String, corfedo_shard::ModuleCategory)> {
+    let reader = partition_zero(out);
+    let index = reader.module_index().unwrap();
+    (0..index.module_count())
+        .map(|i| {
+            let m = index.module(i);
+            (m.path.to_owned(), m.category)
+        })
+        .collect()
+}
+
+/// The paths of the modules whose `field` holds the analyzed `term`, with its frequencies.
+pub fn module_postings(
+    out: &BuildOutput,
+    field: corfedo_shard::ModuleField,
+    term: &str,
+) -> Vec<(String, u32)> {
+    let reader = partition_zero(out);
+    let index = reader.module_index().unwrap();
+    let Some(list) = index
+        .terms()
+        .lookup(term.as_bytes())
+        .and_then(|e| e.lists[field.index()])
+    else {
+        return vec![];
+    };
+    list.postings()
+        .map(|(m, f)| (index.module(m).path.to_owned(), f))
+        .collect()
 }
 
 pub fn credentials(out: &BuildOutput) -> credentials::CredentialsPayload {

@@ -4,6 +4,7 @@
 use super::super::test_support::*;
 use super::super::*;
 use super::*;
+use corfedo_discovery::index::DiscoverySnapshot;
 use corfedo_search::superindex::CompactionError;
 
 fn files(prefix: &str) -> Vec<(String, String)> {
@@ -176,12 +177,20 @@ struct Reclaim {
 }
 
 async fn reclaim(root: &std::path::Path) -> Reclaim {
-    // One small shard, and six large ones that are removed later.
+    // One small shard, and six large ones that are removed later; their declared names make
+    // their build's module evidence outweigh what the small build declares for its own.
     let a = build(root, 63, &[("a.rs", "pub fn alpha() {}")], 300);
     let words: Vec<String> = (0..6)
         .map(|i| {
             let text: Vec<_> = (0..60).map(|w| format!("beta{i}x{w}")).collect();
-            format!("pub fn beta{i}() {{ {} }}", text.join(" + "))
+            let names: Vec<_> = (0..60)
+                .map(|w| format!("pub fn gamma{i}y{w}() {{}}"))
+                .collect();
+            format!(
+                "pub fn beta{i}() {{ {} }}\n{}",
+                text.join(" + "),
+                names.join("\n")
+            )
         })
         .collect();
     let files: Vec<_> = (0..6).map(|i| (format!("b{i}.rs"), &words[i])).collect();
@@ -189,23 +198,40 @@ async fn reclaim(root: &std::path::Path) -> Reclaim {
         .iter()
         .map(|(p, c)| (p.as_str(), c.as_str()))
         .collect();
-    let b = build(root, 64, &files, 1024);
+    let b = build(root, 64, &files, 4096);
     let c = build(root, 65, &[("c.rs", "pub fn gamma() {}")], 4096);
     let node = open(root, node_config(root), &[&a, &b, &c]).await;
     let stop = CancellationToken::new();
     let run = tokio::spawn(node.clone().run_scheduler(stop.clone()));
     node.reconcile(both(&node, 1, &a, &b)).await.unwrap();
     ready(&node).await;
-    // The first loads end, and their one-shard segments merge into one segment.
-    until(&node, || index(&node).segment_count() == 1).await;
+    // The first loads end, and their one-shard segments and one-build module segments each
+    // merge into one segment.
+    until(&node, || {
+        index(&node).segment_count() == 1 && modules(&node).segment_count() == 1
+    })
+    .await;
     let mut only_a = snapshot(&node.identity, 2, Some(&a));
     for p in &mut only_a.search {
         p.assignment_revision = 1;
     }
     node.reconcile(only_a.clone()).await.unwrap();
-    // The module index rebuild after the withdrawal ends before the memory the load needs is
-    // measured.
+    // The withdrawal is in the module index, and a compaction pass that still held the
+    // withdrawn build's reader has released it before the memory the load needs is measured.
     indexed(&node, &[build_pin(&a)]).await;
+    let reader = (node.search().registry().snapshot(TENANT.parse().unwrap()))
+        .loaded_shard(shard_of(&a).id())
+        .unwrap()
+        .reader
+        .memory_charge_bytes()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while node.memory.usage().classes[MemoryClass::Reader as usize] > reader {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the withdrawn build's readers are released");
     // The removed shards' postings outweigh what the remaining shard declares.
     let index_a = index(&node);
     assert!(partly_dead(&index_a));
@@ -242,6 +268,20 @@ async fn reclaim(root: &std::path::Path) -> Reclaim {
         with_c,
         c: shard_of(&c).id(),
     }
+}
+
+fn modules(node: &Node) -> DiscoverySnapshot {
+    node.state.lock().unwrap().modules[&TENANT.parse().unwrap()]
+        .index
+        .clone()
+}
+
+/// Whether a module segment holds a build that is no longer loaded.
+fn modules_partly_dead(index: &DiscoverySnapshot) -> bool {
+    index
+        .segments()
+        .iter()
+        .any(|s| index.live_builds(s) < index.segment_builds(s))
 }
 
 fn partly_dead(index: &Superindex) -> bool {
@@ -482,4 +522,46 @@ async fn a_tenant_compacts_as_soon_as_its_first_loads_end_between_two_checks() {
     assert!(started.elapsed() < QUIET_COMPACTION);
     stop.cancel();
     run.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reclaim_rewrites_module_segments_only_when_the_superindex_frees_nothing() {
+    let root = tempfile::tempdir().unwrap();
+    let Reclaim {
+        node,
+        stop,
+        run,
+        held,
+        ..
+    } = reclaim(root.path()).await;
+    // Without the compactor, each reclaim below is the only work.
+    stop.cancel();
+    run.await.unwrap().unwrap();
+    let tenant: TenantId = TENANT.parse().unwrap();
+    let modules_before = modules(&node);
+    assert!(partly_dead(&index(&node)) && modules_partly_dead(&modules_before));
+    assert!((modules_before.segments().iter()).any(|s| modules_before.overhang(s) > 0));
+    drop(modules_before);
+    let reclaim = |node: &Arc<Node>| {
+        let node = node.clone();
+        tokio::task::spawn_blocking(move || {
+            let (mut refused, mut module_refused) = (Refused::default(), Refused::default());
+            node.reclaim_segments(
+                &CancellationToken::new(),
+                tenant,
+                &mut refused,
+                &mut module_refused,
+            );
+        })
+    };
+    // The superindex frees memory; the module segments wait for the next reclaim.
+    reclaim(&node).await.unwrap();
+    assert!(!partly_dead(&index(&node)));
+    assert!(modules_partly_dead(&modules(&node)));
+    // Once the superindex has nothing to free, the module segments are rewritten.
+    reclaim(&node).await.unwrap();
+    let after = modules(&node);
+    assert!(!modules_partly_dead(&after));
+    assert_eq!(after.builds().len(), 1);
+    drop(held);
 }

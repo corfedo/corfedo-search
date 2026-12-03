@@ -119,20 +119,12 @@ async fn a_load_that_retained_memory_leaves_no_room_for_waits_until_that_memory_
     let local =
         Arc::new(corfedo_storage::LocalFs::new("local", &root.path().join("objects")).unwrap());
     let small = build(root.path(), 431, &[("src/a.rs", "pub fn alpha() {}")], 4096);
-    let mut large = build(
+    let large = build(
         root.path(),
         432,
         &[("a.txt", &"x".repeat(64 * 1024))],
         128 * 1024,
     );
-    // The large shard declares the small shard's module index rebuild, which loads may then use
-    // beside the small shard.
-    let rebuild = rebuild_envelope(&[&small]);
-    for (a, _) in &mut large.artifacts {
-        if a.kind() == ArtifactKind::Shard {
-            *a = declaring(a, rebuild);
-        }
-    }
     upload(local.as_ref(), &small).await;
     upload(local.as_ref(), &large).await;
     // The small shard keeps its placement of revision 1 beside the large one.
@@ -142,8 +134,7 @@ async fn a_load_that_retained_memory_leaves_no_room_for_waits_until_that_memory_
             .extend(snapshot(&node.identity, 1, Some(&small)).search);
         both
     };
-    // A probe node measures what the loaded small shard and its module index retain, at most
-    // what the shard declares and the index's base slack.
+    // A probe node measures what the loaded small shard retains, at most what it declares.
     let retained = {
         let probe = root.path().join("probe");
         std::fs::create_dir_all(&probe).unwrap();
@@ -164,12 +155,7 @@ async fn a_load_that_retained_memory_leaves_no_room_for_waits_until_that_memory_
         run.await.unwrap().unwrap();
         node.memory_usage().used
     };
-    assert!(
-        retained > 0
-            && retained
-                <= shard(&small).resident_bytes()
-                    + corfedo_discovery::index::MODULE_INDEX_BASE_BYTES
-    );
+    assert!(retained > 0 && retained <= shard(&small).resident_bytes());
     // Loads may use what the small shard retains and the large shard's charge, less one byte.
     let peak = shard(&large).resident_bytes() + corfedo_shard::SHARD_LOAD_BYTES;
     let mut config = node_config(root.path());
@@ -234,10 +220,7 @@ async fn a_load_that_retained_memory_leaves_no_room_for_waits_until_that_memory_
         placement(&node, large_id).state == p::PlacementState::Ready as i32
     })
     .await;
-    assert_eq!(
-        node.state.lock().unwrap().tasks[&Key::Shard(large_id)].attempts,
-        1
-    );
+    assert_eq!(node.state.lock().unwrap().tasks[&large_id].attempts, 1);
     stop.cancel();
     run.await.unwrap().unwrap();
 }

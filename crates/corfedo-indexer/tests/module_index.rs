@@ -1,6 +1,5 @@
-//! A build's partition 0 holds its module records, extracted by every build.
+//! A build's partition 0 holds its module index, written by every build.
 mod support;
-use corfedo_discovery::index::{ModuleRecords, module_records_resident_bytes};
 use corfedo_indexer::*;
 use corfedo_model::*;
 use corfedo_shard::ShardReader;
@@ -21,7 +20,7 @@ fn files(reader: &ShardReader) -> Vec<String> {
 }
 
 #[test]
-fn partition_zero_holds_the_records_and_declares_twice_their_share() {
+fn partition_zero_holds_the_index_and_declares_its_share_once() {
     let src = tempfile::tempdir().unwrap();
     let dest = tempfile::tempdir().unwrap();
     for i in 0..6 {
@@ -37,24 +36,25 @@ fn partition_zero_holds_the_records_and_declares_twice_their_share() {
     let out = build(src.path(), &o, &Cancellation::default(), |_| {}).unwrap();
     let readers = shards(&out);
     assert!(readers.len() > 1);
-    let records = ModuleRecords::from_shard(&readers[0]).unwrap().unwrap();
-    assert_eq!(records.repository_name(), "acme/service");
-    assert_eq!(records.modules().len(), 6);
+    let index = readers[0].module_index().unwrap();
+    assert_eq!(index.repository_name(), "acme/service");
+    assert_eq!(index.module_count(), 6);
     for (ordinal, reader) in readers.iter().enumerate() {
         let bytes = std::fs::read(&out.artifacts[ordinal].1).unwrap();
         let mut declared = corfedo_shard::shard_resident_bytes(&bytes).unwrap();
         if ordinal == 0 {
-            declared += 2 * module_records_resident_bytes(reader.module_records()).unwrap();
+            assert!(reader.module_share_bytes() > 0);
+            declared += reader.module_share_bytes();
         } else {
-            assert!(reader.module_records().is_empty());
-            assert!(ModuleRecords::from_shard(reader).unwrap().is_none());
+            assert!(reader.module_index().is_none());
+            assert_eq!(reader.module_share_bytes(), 0);
         }
         assert_eq!(reader.reference().resident_bytes(), declared);
     }
 }
 
 #[test]
-fn a_build_without_files_holds_records_without_modules() {
+fn a_build_without_files_holds_an_index_without_modules() {
     let src = tempfile::tempdir().unwrap();
     let dest = tempfile::tempdir().unwrap();
     let out = build(
@@ -67,10 +67,10 @@ fn a_build_without_files_holds_records_without_modules() {
     let readers = shards(&out);
     assert_eq!(readers.len(), 1);
     assert_eq!(readers[0].file_count(), 0);
-    assert_eq!(
-        readers[0].module_records(),
-        br#"{"repository_name":"acme/service","modules":[]}"#
-    );
+    let index = readers[0].module_index().unwrap();
+    assert_eq!(index.repository_name(), "acme/service");
+    assert_eq!(index.module_count(), 0);
+    assert_eq!(index.terms().term_count(), 0);
 }
 
 #[test]
@@ -79,7 +79,7 @@ fn a_file_that_fits_only_without_the_reserve_starts_partition_one() {
     let dest = tempfile::tempdir().unwrap();
     // 10.5 MiB of printable ASCII without letters, digits or `_`: about one distinct quadgram
     // per byte and no token keys, so the encoded bound of about 23 bytes per byte lies between
-    // the artifact limit less the module records' reserve and the artifact limit.
+    // the artifact limit less the module index's reserve and the artifact limit.
     let alphabet: Vec<u8> = (32..127u8)
         .filter(|b| !b.is_ascii_alphanumeric() && *b != b'_')
         .collect();
@@ -120,9 +120,9 @@ fn a_file_that_fits_only_without_the_reserve_starts_partition_one() {
             vec!["dense.txt".to_owned(), "src/lib.rs".to_owned()]
         ]
     );
-    let records = ModuleRecords::from_shard(&readers[0]).unwrap().unwrap();
-    assert_eq!(records.modules().len(), 1);
-    assert_eq!(records.modules()[0].identity.path, "src");
+    let index = readers[0].module_index().unwrap();
+    assert_eq!(index.module_count(), 1);
+    assert_eq!(index.module(0).path, "src");
     for (reference, path) in &out.artifacts {
         assert!(reference.size_bytes() <= corfedo_shard::MAX_ARTIFACT_BYTES);
         if reference.kind() == ArtifactKind::Shard {
@@ -132,7 +132,7 @@ fn a_file_that_fits_only_without_the_reserve_starts_partition_one() {
 }
 
 #[test]
-fn a_repository_name_the_records_reject_fails_before_any_artifact() {
+fn a_repository_name_the_index_rejects_fails_before_any_artifact() {
     let src = tempfile::tempdir().unwrap();
     write(src.path(), "src/lib.rs", "pub fn run() {}\n");
     for name in [String::new(), "n".repeat(257), "acme\nservice".into()] {

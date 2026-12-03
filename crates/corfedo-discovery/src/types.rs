@@ -20,14 +20,8 @@ pub enum ModuleRanking {
 pub enum DiscoveryError {
     #[error("invalid {0}")]
     Invalid(&'static str),
-    #[error("module index exceeds its configured byte budget")]
-    IndexLimit,
     #[error(transparent)]
     Model(#[from] ModelError),
-    #[error("invalid module records")]
+    #[error("invalid module index")]
     Artifact,
-    #[error("module index build cancelled")]
-    Cancelled,
-    #[error("module index: {0}")]
-    Index(#[from] tantivy::TantivyError),
 }

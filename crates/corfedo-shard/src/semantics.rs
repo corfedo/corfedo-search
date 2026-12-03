@@ -11,7 +11,7 @@ use anyhow::{Result, ensure};
 
 /// Checks source semantics in addition to every admission invariant except the checksum:
 /// line offsets, path traits, declaration geometry and parents, the four posting families, the
-/// token postings and the shape of partition 0's module records. Traits and postings are
+/// token postings and partition 0's module index. Traits and postings are
 /// recomputed from Source, paths and symbol names and must equal the stored flags and sections
 /// byte for byte (the encoding of a set of lists is canonical).
 /// Serving readers rely on admission and do not invoke this checker.
@@ -143,28 +143,5 @@ pub fn verify_artifact_semantics(bytes: &[u8]) -> Result<()> {
             == section(SECTION_TOKEN_POSTINGS),
         "postings/source mismatch in section {SECTION_TOKEN_POSTINGS}"
     );
-    if header.partition.is_some_and(|p| p.ordinal() == 0) {
-        let records = section(SECTION_MODULE_RECORDS);
-        // The derived deserializer also takes a positional array.
-        ensure!(
-            records.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{'),
-            "module records object"
-        );
-        let records: ModuleRecordsShape = serde_json::from_slice(records)?;
-        ensure!(
-            (1..=256).contains(&records.repository_name.len()),
-            "module records repository name"
-        );
-    }
     Ok(())
-}
-
-/// The shape of partition 0's module records: a JSON object with the repository name and an
-/// array of modules. The modules are not derivable from the shard's files; their decoder in
-/// `corfedo-discovery` checks them.
-#[derive(serde::Deserialize)]
-struct ModuleRecordsShape {
-    repository_name: String,
-    #[serde(rename = "modules")]
-    _modules: Vec<serde::de::IgnoredAny>,
 }

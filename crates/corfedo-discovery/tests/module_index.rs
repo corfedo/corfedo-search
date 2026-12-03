@@ -1,6 +1,5 @@
-//! A snapshot built from the module records of builds ranks the modules of the read scope, the
-//! same records give the same ranking, and the ranking never returns a stopped ranking as
-//! complete.
+//! A module index of builds ranks the modules of the read scope, the same builds give the same
+//! ranking, merged or not, and the ranking never returns a stopped ranking as complete.
 mod common;
 use common::*;
 use corfedo_discovery::{index::*, *};
@@ -58,21 +57,18 @@ const TEXTS: [&str; 7] = [
     "payments routing",
     "absentterm missing",
 ];
-fn records_snapshot(max_index_bytes: Option<usize>) -> Result<DiscoverySnapshot, DiscoveryError> {
-    let mut builder =
-        SnapshotBuilder::for_records(tenant(), max_index_bytes, &Cancellation::default())?;
-    for (id, name, build, modules) in fixture() {
-        builder.add_records(
-            BuildPin::from(&content(id, build)),
-            records(id, name, &modules),
-        )?;
-    }
-    builder.finish()
+fn records_snapshot() -> DiscoverySnapshot {
+    snapshot(
+        fixture()
+            .into_iter()
+            .map(|(id, name, build, modules)| repository(id, name, build, modules))
+            .collect(),
+    )
 }
 
 #[test]
 fn records_rank_the_modules_of_the_read_scope() {
-    let records = records_snapshot(None).unwrap();
+    let records = records_snapshot();
     assert_eq!(records.tenant_id(), tenant());
     assert_eq!(
         records.builds(),
@@ -106,7 +102,7 @@ fn records_rank_the_modules_of_the_read_scope() {
 
 #[test]
 fn a_meter_stop_is_never_a_shorter_ranking() {
-    let records = records_snapshot(None).unwrap();
+    let records = records_snapshot();
     let (complete, work) = rank(&records, &[1, 2, 3, 5], "jwt auth handler", false);
     assert!(ranked(complete.clone()).len() > 2);
     for units in 1..work {
@@ -126,7 +122,7 @@ fn a_meter_stop_is_never_a_shorter_ranking() {
 
 #[test]
 fn an_empty_module_text_ranks_nothing() {
-    let records = records_snapshot(None).unwrap();
+    let records = records_snapshot();
     assert_eq!(
         rank(&records, &[1, 2, 3, 5], "", false),
         (ModuleRanking::Ranked(vec![]), 0)
@@ -143,8 +139,8 @@ fn an_empty_module_text_ranks_nothing() {
 
 #[test]
 fn the_same_records_give_byte_identical_rankings() {
-    let first = records_snapshot(None).unwrap();
-    let second = records_snapshot(None).unwrap();
+    let first = records_snapshot();
+    let second = records_snapshot();
     for text in TEXTS {
         for prefer_tests in [false, true] {
             let a = ranked(rank(&first, &[1, 2, 3, 5], text, prefer_tests).0);
@@ -158,44 +154,21 @@ fn the_same_records_give_byte_identical_rankings() {
 }
 
 #[test]
-fn records_of_another_repository_than_the_build_are_rejected() {
-    let (id, name, build, modules) = fixture().remove(0);
-    for modules in [modules.clone(), vec![]] {
-        let mut from_records =
-            SnapshotBuilder::for_records(tenant(), None, &Cancellation::default()).unwrap();
-        let records = records(id, name, &modules);
-        assert_eq!(records.repository_id(), repo(id));
-        assert!(matches!(
-            from_records.add_records(BuildPin::from(&content(2, build)), records),
-            Err(DiscoveryError::Artifact)
-        ));
+fn a_merged_index_ranks_as_its_builds() {
+    let index = records_snapshot();
+    let merged = compacted(&index);
+    assert_eq!((index.segment_count(), merged.segment_count()), (4, 1));
+    for text in TEXTS {
+        for prefer_tests in [false, true] {
+            for ids in [&[1, 2, 3, 5][..], &[2, 5], &[3]] {
+                assert_eq!(
+                    rank(&index, ids, text, prefer_tests).0,
+                    rank(&merged, ids, text, prefer_tests).0,
+                    "{text}"
+                );
+            }
+        }
     }
-}
-
-#[test]
-fn a_records_snapshot_retains_less_than_its_budget() {
-    let shares: Vec<u64> = fixture()
-        .into_iter()
-        .map(|(_, name, _, modules)| {
-            let bytes = serde_json::to_vec(
-                &serde_json::json!({ "repository_name": name, "modules": modules }),
-            )
-            .unwrap();
-            module_records_resident_bytes(&bytes).unwrap()
-        })
-        .collect();
-    let budget = module_index_budget(shares.iter().copied());
-    assert_eq!(budget, shares.iter().sum::<u64>() + MODULE_INDEX_BASE_BYTES);
-    let snapshot = records_snapshot(Some(budget as usize)).unwrap();
-    assert!(snapshot.memory_charge_bytes() <= budget);
-    assert!(matches!(
-        records_snapshot(Some(1)),
-        Err(DiscoveryError::IndexLimit)
-    ));
-    assert_eq!(
-        module_index_envelope([(100, 10_000), (5_000, 2_000)]),
-        MODULE_INDEX_BUILD_BYTES + MODULE_INDEX_BASE_BYTES + 100 + 3 * 10_000
-    );
 }
 
 /// Ranks `text` and the text it is cut to with a fresh meter each: the same ranking and work.
@@ -209,7 +182,7 @@ fn assert_cut(snapshot: &DiscoverySnapshot, text: &str, cut: &str) -> Vec<Module
 
 #[test]
 fn a_text_over_the_limits_ranks_as_the_text_cut_to_them() {
-    let records = records_snapshot(None).unwrap();
+    let records = records_snapshot();
     // 130 terms: the first 128 are kept and "handler" is not.
     let filler = " zzq".repeat(129);
     let text = format!("jwt{filler} handler");
@@ -236,26 +209,15 @@ fn a_text_over_the_limits_ranks_as_the_text_cut_to_them() {
 
 #[test]
 fn a_stop_before_a_late_candidate_of_the_first_hundred_is_stopped() {
-    let mut builder =
-        SnapshotBuilder::for_records(tenant(), None, &Cancellation::default()).unwrap();
     let early: Vec<_> = (0..150)
         .map(|i| module(1, &format!("src/m{i:03}"), "alpha", 0))
         .collect();
-    builder
-        .add_records(
-            BuildPin::from(&content(1, 1)),
-            records(1, "acme/early", &early),
-        )
-        .unwrap();
     let mut late = module(2, "late", "alpha", 1000);
     late.identifiers.push(("beta".into(), 5));
-    builder
-        .add_records(
-            BuildPin::from(&content(2, 2)),
-            records(2, "acme/late", &[late]),
-        )
-        .unwrap();
-    let snapshot = builder.finish().unwrap();
+    let snapshot = snapshot(vec![
+        repository(1, "acme/early", 1, early),
+        repository(2, "acme/late", 2, vec![late]),
+    ]);
     let (complete, work) = rank(&snapshot, &[1, 2], "alpha beta", false);
     let complete = ranked(complete);
     assert_eq!(complete.len(), MODULE_DEPTH);

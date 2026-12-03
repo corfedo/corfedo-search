@@ -6,7 +6,7 @@
         "type": "Direct",
         "requested": "[0.0.2, 0.0.2]",
         "resolved": "0.0.2",
-        "contentHash": "hV0qGIQpXNyiROMnTusanVnIyx2oZSW/l/vX6rGw7j0spHDCa5CdoV2G9GmD2xt9FycCeI3Bl1a6KHNYCwOQig==",
+        "contentHash": "X+5LIQvNv22xG56jwDJTuIn9sNO8aV/o8MdAb1QKhMFWTfzq9LFdIuIPzYWaMFErW0Ij9GhLos5/sBRVMHdORg==",
         "dependencies": {
           "Google.Protobuf": "3.36.2",
           "Grpc.Core.Api": "2.83.0"

@@ -17,7 +17,7 @@ fn exclusion_overrides_apply_to_shards_modules_and_dependencies() {
     let out = build(src.path(), &o, &Cancellation::default(), |_| {}).unwrap();
     assert!(paths(&out).contains(&"vendor/lib/src/core.rs".into()));
     assert!(!paths(&out).iter().any(|p| p.contains("other")));
-    assert_eq!(modules(&out)[0].identity.path, "vendor/lib/src");
+    assert_eq!(modules(&out)[0].0, "vendor/lib/src");
     assert_eq!(deps(&out).requirements.len(), 1);
     assert!(deps(&out).published.iter().any(|p| p.name == "included"));
 }

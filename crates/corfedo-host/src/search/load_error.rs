@@ -41,17 +41,6 @@ impl LoadFailure {
         if error.downcast_ref::<std::io::Error>().is_some() {
             return Self::Storage;
         }
-        if let Some(e) = error.downcast_ref::<corfedo_discovery::DiscoveryError>() {
-            use corfedo_discovery::DiscoveryError as E;
-            // Only module records that fail validation are at fault; every other error is the
-            // node's and retryable.
-            return match e {
-                E::Artifact | E::Model(_) => Self::Artifact,
-                // The module index outgrew the budget its builds declare.
-                E::IndexLimit => Self::MemoryEstimate,
-                E::Invalid(_) | E::Index(_) | E::Cancelled => Self::Internal,
-            };
-        }
         error
             .downcast_ref::<Self>()
             .copied()

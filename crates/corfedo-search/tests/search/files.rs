@@ -1,6 +1,6 @@
 //! Search against the reference, on the hand-built fixtures and on seeded random
 //! corpora with random trees and module rankings, for file and file-name results. The module
-//! index is built from module records of the fixtures' builds, and the reference takes the
+//! index holds modules of the fixtures' builds, and the reference takes the
 //! ranking that index gives for the query's module text over the read scope, which may hold
 //! repositories that are not pinned. Of two loaded builds of a repository the pinned one is
 //! searched.
@@ -21,15 +21,18 @@
 //! part of it. They pin no progress for a stop inside
 //! the preparation of the term matchers and for a stop after the first pass when the first row
 //! cannot be charged. A position of another result type is rejected.
-use crate::common::{Seed, budget, builds, fan_out_pool, install, scope, tenant};
+use crate::common::{
+    Seed, budget, builds, fan_out_pool, fixture_with_modules, install, scope, tenant,
+};
 use crate::engine::random_corpus;
 use crate::plan::QueryPlan;
 use crate::planner::random_tree;
 use crate::support::*;
 use corfedo_discovery::ModuleRanking;
-use corfedo_discovery::index::{DiscoverySnapshot, ModuleRecords, SnapshotBuilder};
+use corfedo_discovery::{Segment, index::DiscoverySnapshot};
 use corfedo_model::{
-    BuildPin, ExecutionBudget, PartialReason, ReadScope, RepositoryId, WorkCancellation, WorkMeter,
+    AssignmentRevision, BuildPin, ExecutionBudget, PartialReason, ReadScope, RepositoryId,
+    WorkCancellation, WorkMeter,
 };
 use corfedo_module_extract::{Concept, ModuleIdentity, ModuleMetadata};
 use corfedo_search::{
@@ -132,15 +135,15 @@ pub(crate) fn module(
     }
 }
 
-/// A module index from module records of the builds `engine` serves, one build per repository,
-/// with the modules `modules` gives a repository and the directories of its files.
+/// A module index of the builds `engine` serves, one build per repository, with the modules
+/// `modules` gives a repository and the directories of its files.
 pub(crate) fn records_index(
     engine: &SearchEngine,
     fixtures: &[Fixture],
     mut modules: impl FnMut(RepositoryId, &BTreeSet<String>) -> Vec<ModuleMetadata>,
 ) -> DiscoverySnapshot {
-    let mut builder =
-        SnapshotBuilder::for_records(tenant(), None, &Cancellation::default()).unwrap();
+    let revision = AssignmentRevision::new(1).unwrap();
+    let mut segments = vec![];
     let mut pins = builds(engine);
     pins.sort_by_key(|b| b.repository_id);
     for pin in pins {
@@ -150,15 +153,34 @@ pub(crate) fn records_index(
             .flat_map(|f| files(&f.reader))
             .map(|f| f.directory().to_owned())
             .collect();
-        let bytes = serde_json::to_vec(&serde_json::json!({
-            "repository_name": "acme/repo",
-            "modules": modules(pin.repository_id, &directories),
-        }))
+        let section = corfedo_module_extract::encode_module_index(
+            "acme/repo",
+            &modules(pin.repository_id, &directories),
+        )
         .unwrap();
-        let records = ModuleRecords::decode(&bytes, pin.repository_id).unwrap();
-        builder.add_records(pin, records).unwrap();
+        // The build's partition 0 with that module index.
+        let first = fixtures
+            .iter()
+            .find(|f| {
+                BuildPin::from(f.reference.content()) == pin
+                    && f.reference.partition().is_some_and(|p| p.ordinal() == 0)
+            })
+            .unwrap();
+        let partition = first.reference.partition().unwrap();
+        let reader = fixture_with_modules(
+            first.reference.content().clone(),
+            0,
+            partition.count(),
+            vec![],
+            uuid::Uuid::new_v4().to_string().parse().unwrap(),
+            section,
+        )
+        .reader;
+        segments.push((revision, Segment::build(reader, |_| Ok(None)).unwrap()));
     }
-    builder.finish().unwrap()
+    DiscoverySnapshot::new(tenant())
+        .update(&[], &[], segments)
+        .unwrap()
 }
 
 /// A module index of the builds `engine` serves: per repository, about two thirds of the

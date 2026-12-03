@@ -1,377 +1,294 @@
-//! The per-tenant module index: built from the module records of the loaded partition 0s, one
-//! build per repository, rebuilt after a partition 0 is installed or withdrawn, and served beside
-//! the shard registry.
-use super::load_error::LoadFailure;
-use super::{Key, LoadState, Node, Serving, State, Task};
-use anyhow::{Context, Result};
-use corfedo_discovery::index::{
-    DiscoverySnapshot, MODULE_INDEX_BASE_BYTES, ModuleRecords, SnapshotBuilder,
-    module_index_budget, module_index_envelope,
-};
+//! Each tenant's module index: the one-build segments of its loaded partition 0s, which join it
+//! when they are installed and leave it when they are withdrawn, and the merged segments its
+//! compactions build ([`super::compaction`]). Requests read a tenant's index once the tenant's
+//! first loads have ended ([`super::first_loads`]); every later change is published at once.
+use super::{Node, State};
+use corfedo_discovery::{Segment, index::DiscoverySnapshot};
 use corfedo_model::*;
-use corfedo_search::registry::{SearchSnapshot, ShardRegistry};
+use corfedo_search::registry::ShardRegistry;
 use corfedo_shard::ShardReader;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Arc, Weak},
+    sync::Arc,
 };
 
-/// What a loaded partition 0 keeps charged for the module index beside its reader and one-shard
-/// segment, as its artifact declares: twice its build's module share, for the index in service
-/// and its replacement during a rebuild.
-pub(super) struct ModuleShare {
-    /// The build's module share, half of what is kept.
-    share: u64,
-    /// Bytes of the build's module records payload.
-    payload: u64,
-    _charge: MemoryCharge,
-}
-
-/// Splits from a partition 0's load charge what its artifact declares beyond its reader and
-/// superindex share; the load fails with `load-memory-estimate` when it declares less than
-/// those. The load does not decode the records: a rebuild checks their share against half of
-/// what is kept. Another partition keeps nothing.
-pub(super) fn module_share(
+/// Splits from a partition 0's load charge its build's module share
+/// ([`ShardReader::module_share_bytes`]); none for another partition. The load fails with
+/// `load-memory-estimate` when the shard declares less than its reader, its superindex share and
+/// its module share.
+pub(super) fn split_share(
     reader: &ShardReader,
     memory: &mut MemoryCharge,
-) -> Result<Option<Arc<ModuleShare>>, MemoryError> {
-    if reader.header().partition.is_none_or(|p| p.ordinal() != 0) {
+) -> Result<Option<MemoryCharge>, MemoryError> {
+    if reader.module_index().is_none() {
         return Ok(None);
     }
-    let shard = reader.memory_charge_bytes()? + reader.superindex_bytes();
-    let kept = reader
-        .reference()
-        .resident_bytes()
-        .checked_sub(shard)
+    let share = reader.module_share_bytes();
+    let required = (reader.memory_charge_bytes()? + reader.superindex_bytes())
+        .checked_add(share)
         .ok_or(MemoryError::Underestimated)?;
-    Ok(Some(Arc::new(ModuleShare {
-        share: kept / 2,
-        payload: reader.module_records().len() as u64,
-        _charge: memory.split(kept, MemoryClass::Modules)?,
-    })))
+    if required > reader.reference().resident_bytes() {
+        return Err(MemoryError::Underestimated);
+    }
+    memory.split(share, MemoryClass::Modules).map(Some)
 }
 
-/// A tenant's module index. It holds the module shares of the partition 0s its rebuild chose and
-/// the base slack of an index, so they stay charged while the node or a request holds it.
-pub struct ModuleIndex {
-    snapshot: DiscoverySnapshot,
-    _shares: Vec<Arc<ModuleShare>>,
-    _base: MemoryCharge,
+/// A loaded partition 0's module share: its one-build segment, which reads the build's module
+/// index from the shard, and the rest of the share, which its tenant's slack keeps.
+pub(super) struct ModuleShare {
+    artifact: ArtifactId,
+    /// The build's module share: the segment's bytes and the slack.
+    declared: u64,
+    segment: Segment,
+    slack: MemoryCharge,
 }
 
-impl ModuleIndex {
-    /// The index, built from module records; its builds are the chosen partition 0s whose
-    /// records decode.
-    pub fn snapshot(&self) -> &DiscoverySnapshot {
-        &self.snapshot
+impl ModuleShare {
+    /// The share `charge` of the partition 0 `reader`, split into its one-build segment and the
+    /// slack.
+    pub fn new(reader: Arc<ShardReader>, mut charge: MemoryCharge) -> Result<Self, MemoryError> {
+        let (artifact, declared) = (reader.reference().id(), charge.bytes());
+        let segment = Segment::build(reader, |bytes| {
+            charge.split(bytes, MemoryClass::Modules).map(Some)
+        })?;
+        Ok(Self {
+            artifact,
+            declared,
+            segment,
+            slack: charge,
+        })
     }
 }
 
-/// The node's state of a tenant's module index. Its rebuilds are the tenant's `Key::Modules`
-/// task.
+/// A tenant's module index and its slack: what its loaded builds declare beyond the bytes of
+/// their segments ([`DiscoverySnapshot::slack_bytes`]), which funds the segments its compactions
+/// build. Installs add to the slack; withdrawals and compactions shrink it. While the tenant's
+/// first loads run, installed partition 0s wait in `pending` and join the index together when
+/// they end, so the index is updated once for them rather than once per install.
 pub(super) struct Modules {
-    /// Loaded partition 0s with their assignment revision and module share.
-    pub shares: BTreeMap<ArtifactId, (AssignmentRevision, Arc<ModuleShare>)>,
-    /// Loaded partition 0s a rebuild left out, which no index takes: their module records do
-    /// not decode, or exceed the share they declare.
-    pub excluded: BTreeMap<ArtifactId, super::LoadFailure>,
-    /// Whether a partition 0 was installed or withdrawn after the running rebuild took its
-    /// inputs.
-    pub stale: bool,
-    /// Why the last rebuild was refused or failed while no index is in service.
-    pub first_failure: Option<super::LoadFailure>,
-    /// Whether the last rebuild was refused for memory capacity; cleared when a rebuild succeeds.
-    pub refused: bool,
-    /// The index the one in service replaced, until its last holder drops it. No rebuild starts
-    /// before, so at most two indexes hold a build's module share.
-    pub replaced: Weak<ModuleIndex>,
+    pub index: DiscoverySnapshot,
+    pub slack: Option<MemoryCharge>,
+    pending: Vec<Pending>,
 }
 
-/// A rebuild's input: per repository the chosen partition 0, in repository-id order.
-pub(super) struct ModuleInputs {
-    builds: Vec<ModuleInput>,
-    /// The rebuild's charge ([`module_index_envelope`]).
-    pub envelope: u64,
+/// An installed partition 0 that has not joined its tenant's index.
+struct Pending {
+    artifact: ArtifactId,
+    revision: AssignmentRevision,
+    /// What its segment's bytes leave of its module share, which the slack keeps.
+    slack: u64,
+    segment: Segment,
 }
 
-struct ModuleInput {
-    pin: BuildPin,
-    artifact: ArtifactReference,
-    reader: Arc<ShardReader>,
-    share: Arc<ModuleShare>,
-}
-
-/// Per repository with a loaded partition 0, the one with the greatest assignment revision, and
-/// among equal revisions the greatest build. Partition 0s whose records did not decode take no
-/// part.
-fn inputs(snapshot: &SearchSnapshot, modules: &Modules) -> ModuleInputs {
-    let mut chosen: BTreeMap<
-        RepositoryId,
-        ((AssignmentRevision, BuildAttemptIdentity), ModuleInput),
-    > = BTreeMap::new();
-    for (id, placement) in snapshot.desired() {
-        let (Some(loaded), Some((_, share))) = (snapshot.loaded_shard(*id), modules.shares.get(id))
-        else {
-            continue;
-        };
-        if modules.excluded.contains_key(id) {
-            continue;
+impl Modules {
+    fn new(tenant: TenantId) -> Self {
+        Self {
+            index: DiscoverySnapshot::new(tenant),
+            slack: None,
+            pending: vec![],
         }
-        let pin = BuildPin::from(placement.artifact.content());
-        let rank = (placement.assignment_revision, pin.build);
-        if chosen
-            .get(&pin.repository_id)
-            .is_some_and(|(best, _)| *best >= rank)
+    }
+
+    /// Adds the pending partition 0s to the index.
+    fn apply_pending(&mut self) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let inserted = (self.pending.drain(..))
+            .map(|p| (p.revision, p.segment))
+            .collect();
+        self.index = self
+            .index
+            .update(&[], &[], inserted)
+            .expect("one-build segments of the tenant's partition 0s");
+        self.settle();
+    }
+
+    /// Shrinks the slack to the index's and the pending partition 0s'.
+    pub fn settle(&mut self) {
+        let target = self.index.slack_bytes() + self.pending.iter().map(|p| p.slack).sum::<u64>();
+        if target == 0 {
+            self.slack = None;
+        } else if let Some(slack) = &mut self.slack
+            && target < slack.bytes()
         {
-            continue;
+            slack.shrink(target).expect("a smaller charge");
         }
-        let input = ModuleInput {
-            pin,
-            artifact: placement.artifact.clone(),
-            reader: loaded.reader.clone(),
-            share: share.clone(),
-        };
-        chosen.insert(pin.repository_id, (rank, input));
-    }
-    let builds: Vec<_> = chosen.into_values().map(|(_, input)| input).collect();
-    let envelope = module_index_envelope(builds.iter().map(|b| (b.share.payload, b.share.share)));
-    ModuleInputs { builds, envelope }
-}
-
-/// Queues a rebuild of the tenant's index after a partition 0 was installed or withdrawn: a new
-/// one after an index or a terminal failure, another after the running one.
-fn invalidate(tasks: &mut BTreeMap<Key, Task>, modules: &mut Modules, tenant: TenantId) {
-    let Some(task) = tasks.get_mut(&Key::Modules(tenant)) else {
-        return;
-    };
-    match task.state {
-        LoadState::Installed | LoadState::Failed => {
-            task.state = LoadState::Queued;
-            task.attempts = 0;
-            task.failure = None;
-            task.retry_at = tokio::time::Instant::now();
-        }
-        LoadState::Running => modules.stale = true,
-        _ => {}
     }
 }
 
-/// Records an installed partition 0 and its module share.
+/// The module shares of a tenant's partition 0s that publication installs together.
+#[derive(Default)]
+pub(super) struct Installing {
+    /// Per partition 0 its artifact and module share.
+    builds: Vec<(ArtifactId, u64)>,
+    segments: Vec<Segment>,
+    slack: Vec<MemoryCharge>,
+}
+
+impl Installing {
+    pub fn push(&mut self, share: ModuleShare) {
+        self.builds.push((share.artifact, share.declared));
+        self.segments.push(share.segment);
+        self.slack.push(share.slack);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.segments.is_empty()
+    }
+
+    /// Whether the tenant's index admits the shares: they are charged as its segments and slack
+    /// are, to one budget.
+    pub fn admitted(&self, s: &State, tenant: TenantId) -> bool {
+        s.modules.get(&tenant).is_some_and(|m| {
+            let segments: Vec<&Segment> = self.segments.iter().collect();
+            m.index.admits(&segments, &self.slack, m.slack.as_ref())
+        })
+    }
+}
+
+/// Adds installed partition 0s, in `installing`'s order with their assignment revisions
+/// (`None` for one that publication did not install), to the tenant's index, or to its pending
+/// ones while its first loads run; the shares of the others are released.
 pub(super) fn installed(
     s: &mut State,
     tenant: TenantId,
-    id: ArtifactId,
-    revision: AssignmentRevision,
-    share: Arc<ModuleShare>,
+    installing: Installing,
+    revisions: Vec<Option<AssignmentRevision>>,
 ) {
-    let State { tasks, modules, .. } = s;
-    let Some(m) = modules.get_mut(&tenant) else {
+    let deferred = s.first_loads.running(tenant);
+    let Some(m) = s.modules.get_mut(&tenant) else {
         return;
     };
-    m.shares.insert(id, (revision, share));
-    m.excluded.remove(&id);
-    invalidate(tasks, m, tenant);
-}
-
-/// After a set is applied: keeps the state of the tenants that have a module index task,
-/// starting it for new ones, and invalidates an index whose loaded partition 0s were withdrawn or
-/// placed at another assignment revision.
-pub(super) fn reconcile(s: &mut State, registry: &ShardRegistry) {
-    let State { tasks, modules, .. } = s;
-    modules.retain(|tenant, _| tasks.contains_key(&Key::Modules(*tenant)));
-    let tenants: Vec<TenantId> = tasks
-        .keys()
-        .filter_map(|key| match key {
-            Key::Modules(tenant) => Some(*tenant),
-            _ => None,
-        })
-        .collect();
-    for tenant in tenants {
-        let m = modules.entry(tenant).or_insert_with(|| Modules {
-            shares: BTreeMap::new(),
-            excluded: BTreeMap::new(),
-            stale: false,
-            first_failure: None,
-            refused: false,
-            replaced: Weak::new(),
-        });
-        let snapshot = registry.snapshot(tenant);
-        let mut changed = false;
-        m.shares.retain(|id, (revision, _)| {
-            let Some(placement) = snapshot
-                .desired()
-                .get(id)
-                .filter(|_| snapshot.loaded_shard(*id).is_some())
-            else {
-                changed = true;
-                return false;
-            };
-            if placement.assignment_revision != *revision {
-                *revision = placement.assignment_revision;
-                changed = true;
-            }
-            true
-        });
-        m.excluded
-            .retain(|id, _| snapshot.loaded_shard(*id).is_some());
-        if changed {
-            invalidate(tasks, m, tenant);
-        }
-    }
-}
-
-/// Gives each queued rebuild that may start its inputs, from the loaded shards now: once the
-/// tenant's first loads have ended ([`super::first_loads`]) and the index the one in service
-/// replaced is dropped. The others have none and wait.
-pub(super) fn prepare_rebuilds(s: &mut State, serving: &Serving) {
-    let State {
-        tasks,
-        modules,
-        first_loads,
-        ..
-    } = s;
-    for (tenant, m) in modules.iter_mut() {
-        let Some(task) = tasks.get_mut(&Key::Modules(*tenant)) else {
+    let Installing {
+        builds,
+        segments,
+        slack,
+    } = installing;
+    for ((((artifact, declared), segment), slack), revision) in
+        builds.into_iter().zip(segments).zip(slack).zip(revisions)
+    {
+        let Some(revision) = revision else {
             continue;
         };
-        task.modules = (matches!(task.state, LoadState::Queued | LoadState::Retrying)
-            && !first_loads.running(*tenant)
-            && m.replaced.strong_count() == 0)
-            .then(|| Arc::new(inputs(&serving.search.registry().snapshot(*tenant), m)));
-        // The inputs are the loaded shards current when a rebuild starts in this pass.
-        if task.modules.is_some() {
-            m.stale = false;
+        // A reloaded partition 0's earlier pending segment goes.
+        m.pending.retain(|p| p.artifact != artifact);
+        m.pending.push(Pending {
+            artifact,
+            revision,
+            slack: declared - segment.memory_charge_bytes(),
+            segment,
+        });
+        match &mut m.slack {
+            Some(tenant_slack) => tenant_slack.absorb(slack).expect("one managed budget"),
+            None => m.slack = Some(slack),
         }
     }
+    if !deferred {
+        m.apply_pending();
+    }
+    // A reloaded partition 0's earlier segment and its slack go.
+    m.settle();
 }
 
-/// A rebuild's index and the partition 0s it left out because their records do not decode or
-/// exceed their declared share.
-pub(super) struct Rebuilt {
-    pub index: ModuleIndex,
-    pub excluded: Vec<Excluded>,
+/// After a set is applied: keeps the indexes of the tenants with search placements, starting
+/// empty ones for new tenants, and removes from each the partition 0s that are no longer loaded
+/// and takes the assignment revisions of the others.
+pub(super) fn reconcile(s: &mut State, registry: &ShardRegistry) {
+    let tenants: BTreeSet<TenantId> = s
+        .tasks
+        .values()
+        .flat_map(|t| t.references.iter().map(|a| a.content().tenant_id))
+        .collect();
+    s.modules.retain(|tenant, _| tenants.contains(tenant));
+    for tenant in tenants {
+        let m = s
+            .modules
+            .entry(tenant)
+            .or_insert_with(|| Modules::new(tenant));
+        let snapshot = registry.snapshot(tenant);
+        let current = |id: ArtifactId| {
+            snapshot
+                .desired()
+                .get(&id)
+                .filter(|_| snapshot.loaded_shard(id).is_some())
+                .map(|p| p.assignment_revision)
+        };
+        let pending = m.pending.len();
+        m.pending.retain_mut(|p| match current(p.artifact) {
+            Some(revision) => {
+                p.revision = revision;
+                true
+            }
+            None => false,
+        });
+        if m.pending.len() < pending {
+            m.settle();
+        }
+        let mut removed = vec![];
+        let mut revised = vec![];
+        for (id, revision) in m.index.loaded() {
+            match snapshot
+                .desired()
+                .get(&id)
+                .filter(|_| snapshot.loaded_shard(id).is_some())
+            {
+                None => removed.push(id),
+                Some(p) if p.assignment_revision != revision => {
+                    revised.push((id, p.assignment_revision))
+                }
+                Some(_) => {}
+            }
+        }
+        if removed.is_empty() && revised.is_empty() {
+            continue;
+        }
+        m.index = m
+            .index
+            .update(&removed, &revised, vec![])
+            .expect("an update without new segments");
+        m.settle();
+    }
 }
 
 impl Node {
-    /// Builds the tenant's module index from the task's inputs, one repository at a time in
-    /// repository-id order. The rebuild holds its envelope for the whole build; the builder keeps
-    /// the index within the module shares of its builds and the base slack, which is split from
-    /// the rebuild's charge to stay with the index. An input whose decoded records do not decode or
-    /// exceed the share its partition 0 declares is left out, so the builder only gets records
-    /// within the shares its budget counted.
-    pub(super) fn rebuild_modules(
-        &self,
-        task: &Task,
-        tenant: TenantId,
-        mut memory: MemoryCharge,
-    ) -> Result<Box<Rebuilt>> {
-        let inputs = task.modules.clone().context("module index inputs")?;
-        let budget = module_index_budget(inputs.builds.iter().map(|b| b.share.share));
-        let mut builder = SnapshotBuilder::for_records(
-            tenant,
-            Some(usize::try_from(budget).unwrap_or(usize::MAX)),
-            &task.cancel,
-        )?;
-        let mut excluded = vec![];
-        for input in &inputs.builds {
-            anyhow::ensure!(!task.cancel.is_cancelled(), "module index cancelled");
-            match ModuleRecords::from_shard(&input.reader) {
-                // Records beyond the declared share would take the budget of other builds.
-                Ok(Some(records)) if records.resident_bytes() > input.share.share => {
-                    excluded.push(Excluded::new(
-                        &input.artifact,
-                        anyhow::Error::new(MemoryError::Underestimated)
-                            .context("module records exceed their declared share"),
-                    ))
-                }
-                Ok(Some(records)) => builder.add_records(input.pin, records)?,
-                Ok(None) => anyhow::bail!("module records outside partition 0"),
-                Err(error) => excluded.push(Excluded::new(&input.artifact, error.into())),
-            }
+    /// Ends the first loads that ended and publishes the module index of every tenant whose
+    /// first loads have ended, when they differ from the ones in service; the caller holds the
+    /// node state lock. A tenant whose first loads end is compacted at once.
+    pub(super) fn publish_modules(&self, s: &mut State) {
+        let State {
+            tasks,
+            first_loads,
+            modules,
+            ..
+        } = s;
+        if first_loads.prune(tasks) {
+            self.compaction.notify_one();
         }
-        let snapshot = builder.finish()?;
-        tracing::debug!(name: "corfedo_module_index_prepared", tenant = %tenant,
-            builds = snapshot.builds().len(), retained = snapshot.memory_charge_bytes(),
-            "module index prepared");
-        let base = memory.split(MODULE_INDEX_BASE_BYTES, MemoryClass::Modules)?;
-        drop(memory);
-        Ok(Box::new(Rebuilt {
-            index: ModuleIndex {
-                snapshot,
-                // The shares the budget counted, also of inputs left out.
-                _shares: inputs.builds.iter().map(|b| b.share.clone()).collect(),
-                _base: base,
-            },
-            excluded,
-        }))
-    }
-
-    /// Puts a rebuilt index in service. Partition 0s it left out are not taken again; when one of
-    /// them was its repository's choice and the repository has another loaded partition 0, another
-    /// rebuild follows. Returns the excluded partition 0s.
-    pub(super) fn install_modules(
-        &self,
-        s: &mut State,
-        task: &Task,
-        tenant: TenantId,
-        rebuilt: Rebuilt,
-    ) -> Vec<Excluded> {
-        let Rebuilt { index, excluded } = rebuilt;
-        let index = Arc::new(index);
-        let previous = self.serving().modules.get(&tenant).cloned();
-        self.publish_serving(s, |v| {
-            v.modules.insert(tenant, index);
-        });
-        let snapshot = self.serving().search.registry().snapshot(tenant);
-        let State { tasks, modules, .. } = s;
-        let m = modules.get_mut(&tenant).expect("module index state");
-        m.replaced = previous.as_ref().map_or_else(Weak::new, Arc::downgrade);
-        drop(previous);
-        for e in &excluded {
-            m.excluded.insert(e.reference.id(), e.failure);
+        for (_, m) in modules
+            .iter_mut()
+            .filter(|(tenant, _)| !first_loads.running(**tenant))
+        {
+            m.apply_pending();
         }
-        let repositories: BTreeSet<RepositoryId> = excluded
-            .iter()
-            .map(|e| e.reference.content().repository_id)
+        let next: BTreeMap<TenantId, DiscoverySnapshot> = (modules.iter())
+            .filter(|(tenant, _)| !first_loads.running(**tenant))
+            .map(|(tenant, m)| (*tenant, m.index.clone()))
             .collect();
-        let another = snapshot.desired().iter().any(|(id, p)| {
-            repositories.contains(&p.artifact.content().repository_id)
-                && m.shares.contains_key(id)
-                && !m.excluded.contains_key(id)
-                && snapshot.loaded_shard(*id).is_some()
-        });
-        m.first_failure = None;
-        m.refused = false;
-        let t = tasks.get_mut(&task.key).expect("task");
-        t.failure = None;
-        t.modules = None;
-        if m.stale || another {
-            t.state = LoadState::Queued;
-            t.attempts = 0;
-            t.retry_at = tokio::time::Instant::now();
-        } else {
-            t.state = LoadState::Installed;
-        }
-        m.stale = false;
-        excluded
-    }
-}
-
-/// A partition 0 left out of the module index: its module records do not decode or exceed its
-/// declared share.
-pub(super) struct Excluded {
-    pub(super) reference: ArtifactReference,
-    pub(super) failure: LoadFailure,
-    /// The error chain, for the node log only; readiness reports the sanitized failure.
-    pub(super) error: String,
-}
-
-impl Excluded {
-    fn new(reference: &ArtifactReference, error: anyhow::Error) -> Self {
-        Self {
-            reference: reference.clone(),
-            failure: LoadFailure::classify(&error),
-            error: format!("{error:#}"),
+        let current = &self.serving().modules;
+        let unchanged = next.len() == current.len()
+            && next.iter().zip(current).all(|((t, a), (u, b))| {
+                t == u
+                    && a.build_set() == b.build_set()
+                    && a.segments().len() == b.segments().len()
+                    && a.segments()
+                        .iter()
+                        .zip(b.segments())
+                        .all(|(x, y)| x.id() == y.id())
+            });
+        if !unchanged {
+            self.publish_serving(s, |v| v.modules = next);
+            self.changed();
         }
     }
 }

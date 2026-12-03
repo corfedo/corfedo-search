@@ -171,7 +171,7 @@ impl FileResources {
 pub struct PartitionResources {
     /// The token entries a partition of more than one file may hold.
     token_limit: u64,
-    /// Encoded bytes held for the module records: `MAX_METADATA_BYTES` in a build's partition 0.
+    /// Encoded bytes held for the module index: `MAX_METADATA_BYTES` in a build's partition 0.
     reserved: u64,
     files: usize,
     content: usize,
@@ -201,7 +201,7 @@ impl PartitionResources {
     }
 
     /// A build's partition 0, as [`Self::new`] with its encoded bound starting at
-    /// `MAX_METADATA_BYTES` for the module records, so the shard stays within the artifact limit
+    /// `MAX_METADATA_BYTES` for the module index, so the shard stays within the artifact limit
     /// whatever module extraction yields.
     pub fn first(partition_bytes: usize) -> Self {
         Self {

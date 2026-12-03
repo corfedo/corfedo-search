@@ -1,6 +1,8 @@
 //! Per-directory module metadata accumulated from shared build evidence without filesystem access.
 pub mod concepts;
 mod imports;
+mod index;
+pub use index::{ModuleIndexWriter, encode_module_index};
 pub mod quality;
 use corfedo_extract::ExtractedSymbol;
 use corfedo_model::{Diagnostic, RepositoryId, RepositoryPath};
@@ -8,8 +10,7 @@ use corfedo_tokenizer::{analyze, build_code_analyzer};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Bounds of module records. Extraction stays within them and the module records decoder rejects
-/// records that exceed them.
+/// Bounds of module evidence; extraction stays within them.
 pub mod limits {
     pub const FILENAMES: usize = 100_000;
     pub const IDENTIFIERS: usize = 262_144;

@@ -317,3 +317,27 @@ fn a_cancelled_ranking_is_stopped() {
             .contains(&PartialReason::Cancelled)
     );
 }
+
+#[test]
+fn a_merged_segment_meters_the_modules_of_other_repositories_it_walks_past() {
+    let others: Vec<_> = (0..100)
+        .map(|i| module(2, &format!("src/m{i:03}"), "parser", 500))
+        .collect();
+    let separate = snapshot(vec![
+        repository(1, "acme/one", 1, vec![module(1, "src", "parser", 500)]),
+        repository(2, "acme/two", 2, others),
+    ]);
+    let merged = compacted(&separate);
+    assert_eq!(merged.segment_count(), 1);
+    // Scoped to repository 1, the merged segment's list also holds repository 2's modules.
+    let (ranking, units) = rank(&merged, &[1], "parser", false);
+    assert_eq!(ranking, rank(&separate, &[1], "parser", false).0);
+    assert!(units > 100, "{units}");
+    let mut short = meter(50);
+    assert_eq!(
+        merged
+            .rank_modules(&scope(&[1]), "parser", false, &mut short)
+            .unwrap(),
+        ModuleRanking::Stopped
+    );
+}

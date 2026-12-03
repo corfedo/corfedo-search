@@ -10,7 +10,9 @@ authors.workspace = true
 publish = false
 
 [dependencies]
+anyhow.workspace = true
 thiserror.workspace = true
+corfedo-shard.workspace = true
 corfedo-model.workspace = true
 corfedo-extract.workspace = true
 corfedo-scoring.workspace = true

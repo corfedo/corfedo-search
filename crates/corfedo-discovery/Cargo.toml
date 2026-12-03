@@ -1,6 +1,6 @@
 [package]
 name = "corfedo-discovery"
-description = "Per-tenant module indexes from module records and their module ranking"
+description = "Per-tenant module indexes over builds' module indexes and their module ranking"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,14 +12,13 @@ publish = false
 [dependencies]
 corfedo-model.workspace = true
 corfedo-shard.workspace = true
-corfedo-module-extract.workspace = true
 corfedo-tokenizer.workspace = true
 serde.workspace = true
-serde_json.workspace = true
 thiserror.workspace = true
-tantivy.workspace = true
 
 [dev-dependencies]
+corfedo-module-extract.workspace = true
+serde_json.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 uuid.workspace = true

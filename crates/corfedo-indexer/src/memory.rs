@@ -107,7 +107,7 @@ impl BuildMemoryEstimate {
             metadata.min((options.partition_bytes as u64).max(largest_text_input)),
             metadata.min(partition_entries.max(largest_text_input)),
         );
-        // The dependencies artifact counts every file read; the module records, which every build extracts, only the
+        // The dependencies artifact counts every file read; the module index, which every build writes, only the
         // files that can contribute module evidence.
         let datasets = if options.dependencies {
             metadata

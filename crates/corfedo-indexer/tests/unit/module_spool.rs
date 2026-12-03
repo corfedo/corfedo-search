@@ -63,15 +63,13 @@ fn module_evidence_is_bounded_per_directory_not_repository() {
     assert!(sorted.merge_passes >= 2);
     let output = extract(sorted, &options(root.path()), &cancel).unwrap();
     assert_eq!(output.count, 17_000);
-    let mut records: serde_json::Value = serde_json::from_slice(&output.records).unwrap();
-    let modules: Vec<corfedo_module_extract::ModuleMetadata> =
-        serde_json::from_value(records["modules"].take()).unwrap();
-    for (i, m) in modules.iter().enumerate() {
-        assert_eq!(m.identity.path, format!("d{i:05}"));
-        assert_eq!(
-            (m.file_count, m.source_file_count, m.total_lines),
-            (1, 1, 1)
-        );
+    let index = corfedo_shard::ModuleLayout::parse(&output.index)
+        .unwrap()
+        .view(&output.index);
+    index.validate().unwrap();
+    assert_eq!(index.module_count(), 17_000);
+    for i in 0..17_000 {
+        assert_eq!(index.module(i).path, format!("d{i:05}"));
     }
 }
 
@@ -111,24 +109,14 @@ fn parent_and_child_evidence_matches_in_memory_extraction() {
     }
     let cancel = Cancellation::default();
     let output = extract(sorter.finish(&cancel).unwrap(), &options, &cancel).unwrap();
-    let modules = serde_json::to_vec(&expected.finish()).unwrap();
-    let mut records = br#"{"repository_name":"acme/modules","modules":"#.to_vec();
-    records.extend(&modules);
-    records.push(b'}');
-    assert_eq!(output.records, records);
+    let index =
+        corfedo_module_extract::encode_module_index("acme/modules", &expected.finish()).unwrap();
+    assert_eq!(output.index, index);
     assert_eq!(output.count, 4);
 }
 
 #[test]
-fn module_serialization_budget_and_cancellation_are_enforced() {
-    let mut output = ModuleOutput {
-        records: vec![0; MAX_METADATA_BYTES - 1],
-        count: 0,
-        diagnostics: vec![],
-    };
-    assert!(output.write_all(b"xx").is_err());
-    assert_eq!(output.records.len(), MAX_METADATA_BYTES - 1);
-    output.write_all(b"}").unwrap();
+fn module_extraction_stops_when_cancelled() {
     let root = tempfile::tempdir().unwrap();
     let cancel = Cancellation::default();
     let sorted = Sorter::<ModuleFile>::new()

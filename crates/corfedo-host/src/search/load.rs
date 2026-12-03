@@ -1,8 +1,8 @@
 //! One load attempt, run off the scheduler: each artifact is taken from the verified cache or
-//! downloaded and committed to it, then a shard is prepared or a module index rebuilt. Cache
-//! entries that no task references are evicted after their grace period.
+//! downloaded and committed to it, then a shard is prepared. Cache entries that no task
+//! references are evicted after their grace period.
 use super::load_error::LoadFailure;
-use super::{Key, Node, Task, cache, modules};
+use super::{Node, Task, cache, modules};
 use anyhow::{Context, Result, ensure};
 use corfedo_model::*;
 use corfedo_search::registry::PreparedShard;
@@ -21,8 +21,7 @@ pub(super) struct Prepared {
 
 pub(super) enum Data {
     /// A prepared shard and, for a partition 0, its module share.
-    Shard(Box<PreparedShard>, Option<Arc<modules::ModuleShare>>),
-    Modules(Box<modules::Rebuilt>),
+    Shard(Box<PreparedShard>, Option<modules::ModuleShare>),
 }
 
 const EVICTION_BATCH_SIZE: usize = 32;
@@ -132,30 +131,29 @@ impl Node {
             let mut memory =
                 Arc::try_unwrap(memory).map_err(|_| anyhow::anyhow!("load memory still shared"))?;
             ensure!(!task.cancel.is_cancelled(), "load cancelled");
-            let data = match task.key.clone() {
-                Key::Shard(_) => {
-                    let (record, verified) = records.pop_first().expect("shard record").1;
-                    let reader = match verified {
-                        Some(reader) => reader,
-                        None => this
-                            .cache
-                            .open_verified(&record)
-                            .context(LoadFailure::Artifact)?,
-                    };
-                    let reader = Arc::try_unwrap(reader)
-                        .map_err(|_| anyhow::anyhow!("unpublished reader shared"))?;
-                    tracing::debug!(name: "corfedo_shard_verified", artifact = %reader.reference().id(),
-                        "shard verified before segment preparation");
-                    // A partition 0 keeps its module share charged; the reader and segment take
-                    // their charges from the rest.
-                    let share = modules::module_share(&reader, &mut memory)?;
-                    let prepared = PreparedShard::with_memory_charge(reader, memory)?;
-                    ensure!(!task.cancel.is_cancelled(), "load cancelled");
-                    Data::Shard(Box::new(prepared), share)
-                }
-                Key::Modules(tenant) => Data::Modules(this.rebuild_modules(&task, tenant, memory)?),
+            let (record, verified) = records.pop_first().expect("shard record").1;
+            let reader = match verified {
+                Some(reader) => reader,
+                None => this
+                    .cache
+                    .open_verified(&record)
+                    .context(LoadFailure::Artifact)?,
             };
-            Ok(Prepared { data })
+            let reader = Arc::try_unwrap(reader)
+                .map_err(|_| anyhow::anyhow!("unpublished reader shared"))?;
+            tracing::debug!(name: "corfedo_shard_verified", artifact = %reader.reference().id(),
+                "shard verified before segment preparation");
+            // A partition 0 keeps its module share charged; the reader and its superindex share
+            // take their charges from the rest.
+            let share = modules::split_share(&reader, &mut memory)?;
+            let prepared = PreparedShard::with_memory_charge(reader, memory)?;
+            let share = share
+                .map(|charge| modules::ModuleShare::new(prepared.reader().clone(), charge))
+                .transpose()?;
+            ensure!(!task.cancel.is_cancelled(), "load cancelled");
+            Ok(Prepared {
+                data: Data::Shard(Box::new(prepared), share),
+            })
         })
         .await?
     }

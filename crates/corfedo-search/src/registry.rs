@@ -75,6 +75,11 @@ impl PreparedShard {
             slack: Some(slack),
         })
     }
+
+    /// The shard's reader, which installs it.
+    pub fn reader(&self) -> &Arc<ShardReader> {
+        &self.reader
+    }
 }
 
 #[derive(Clone)]

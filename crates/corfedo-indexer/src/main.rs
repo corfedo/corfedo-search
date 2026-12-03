@@ -20,8 +20,7 @@ fn main() -> anyhow::Result<()> {
             StorageLocation::new("local".into(), StorageKey::new("artifact".into())?)?,
             resident_bytes(header.kind, &bytes)?,
         )?;
-        let reader = corfedo_shard::ShardReader::admit(path, &reference)?;
-        corfedo_discovery::index::ModuleRecords::from_shard(&reader)?;
+        corfedo_shard::ShardReader::admit(path, &reference)?;
         corfedo_shard::verify_artifact_semantics(&bytes)?;
         println!("artifact admitted and semantics verified");
         return Ok(());

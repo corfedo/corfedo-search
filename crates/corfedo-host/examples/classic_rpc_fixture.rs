@@ -79,11 +79,7 @@ fn build(args: &[String]) -> Result<()> {
             },
             inputs,
             if ordinal == 0 {
-                format!(
-                    r#"{{"repository_name":{},"modules":[]}}"#,
-                    serde_json::to_string(&assignment.repository_name)?
-                )
-                .into_bytes()
+                corfedo_module_extract::encode_module_index(&assignment.repository_name, &[])?
             } else {
                 vec![]
             },
@@ -99,7 +95,7 @@ fn build(args: &[String]) -> Result<()> {
             Sha256::digest(&bytes).into(),
             bytes.len() as u64,
             StorageLocation::new(assignment.output_backend.clone(), key)?,
-            corfedo_shard::shard_resident_bytes(&bytes)?,
+            corfedo_indexer::resident_bytes(ArtifactKind::Shard, &bytes)?,
         )?;
         snapshot.search.push(p::SearchPlacement {
             artifact: Some((&reference).into()),

@@ -1,8 +1,8 @@
 //! Platform-authorized artifact loading, durable fencing and internal engine services.
 //!
 //! [`Node`] owns the search node's state. The node state lock guards the accepted assignment, the
-//! load tasks, the module index states, the tenants' first loads and the cache bookkeeping, and
-//! each change to them runs as one step under it: snapshot application (`assignment`), load
+//! load tasks, the tenants' module indexes, the tenants' first loads and the cache bookkeeping,
+//! and each change to them runs as one step under it: snapshot application (`assignment`), load
 //! admission and the publication of finished loads (`scheduler`), the cache bookkeeping of
 //! artifact commits and evictions (`load`), compaction commits (`compaction`), and readiness
 //! sampling, which drops the record of the first loads once the node is loaded (`readiness`).
@@ -28,11 +28,11 @@ pub mod control;
 pub mod process;
 pub mod server;
 use anyhow::Result;
+use corfedo_discovery::index::DiscoverySnapshot;
 use corfedo_model::*;
 use corfedo_protocol::engine as p;
 use corfedo_runtime::{SearchConfig, durable, storage::Stores};
 use corfedo_search::{PermitSource, SearchEngine, WorkerLimits, WorkerPool};
-pub use modules::ModuleIndex;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
@@ -51,16 +51,10 @@ pub enum LoadState {
     Draining,
 }
 
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
-enum Key {
-    Shard(ArtifactId),
-    /// A rebuild of the tenant's module index.
-    Modules(TenantId),
-}
-
+/// A shard load, keyed by its artifact.
 #[derive(Clone)]
 struct Task {
-    key: Key,
+    key: ArtifactId,
     revision: u64,
     references: Vec<ArtifactReference>,
     cancel: WorkCancellation,
@@ -71,8 +65,6 @@ struct Task {
     attempts: u32,
     state: LoadState,
     failure: Option<LoadFailure>,
-    /// A module index rebuild's inputs, given in the scheduler pass it may start in.
-    modules: Option<Arc<modules::ModuleInputs>>,
     retry_at: tokio::time::Instant,
 }
 
@@ -96,8 +88,8 @@ struct Serving {
     confirmed: bool,
     shutdown: bool,
     search: Arc<SearchEngine>,
-    /// Each tenant's module index in service.
-    modules: BTreeMap<TenantId, Arc<ModuleIndex>>,
+    /// The module index of each tenant whose first loads have ended.
+    modules: BTreeMap<TenantId, DiscoverySnapshot>,
 }
 
 struct State {
@@ -107,8 +99,8 @@ struct State {
     assigned: p::AssignmentSnapshot,
     /// The newest refused snapshot revision and why; cleared when a snapshot is accepted.
     refusal: Option<(u64, AssignmentRefusal)>,
-    tasks: BTreeMap<Key, Task>,
-    /// The module index state of each tenant with search placements.
+    tasks: BTreeMap<ArtifactId, Task>,
+    /// The module index of each tenant with search placements.
     modules: BTreeMap<TenantId, modules::Modules>,
     /// Each tenant's first loads.
     first_loads: first_loads::FirstLoads,
@@ -156,7 +148,7 @@ pub struct Node {
     serving: RwLock<Arc<Serving>>,
     notify: tokio::sync::Notify,
     /// Set when a load waits for memory; the compactor then rewrites segments that hold removed
-    /// shards.
+    /// shards or builds.
     reclaim: AtomicBool,
     compaction: tokio::sync::Notify,
     changes: tokio::sync::watch::Sender<u64>,
@@ -296,22 +288,19 @@ impl Node {
         self.serving().search.clone()
     }
 
-    /// The tenant's module index in service, for a step to take when it starts; none before the
-    /// tenant's first index.
-    pub fn module_index(&self, tenant: TenantId) -> Option<Arc<ModuleIndex>> {
+    /// The tenant's module index in service, for a step to take when it starts; none until the
+    /// tenant's first loads have ended.
+    pub fn module_index(&self, tenant: TenantId) -> Option<DiscoverySnapshot> {
         self.serving().modules.get(&tenant).cloned()
     }
 
-    /// The queued shard loads, the running loads and rebuilds, and the cache bytes.
+    /// The queued shard loads, the running loads, and the cache bytes.
     pub fn activity(&self) -> (usize, usize, u64) {
         let s = self.state.lock().expect("node state");
         (
             s.tasks
                 .values()
-                .filter(|t| {
-                    !matches!(t.key, Key::Modules(_))
-                        && (t.state == LoadState::Queued || t.state == LoadState::Retrying)
-                })
+                .filter(|t| t.state == LoadState::Queued || t.state == LoadState::Retrying)
                 .count(),
             self.running.load(Ordering::Acquire),
             s.cache_bytes(),

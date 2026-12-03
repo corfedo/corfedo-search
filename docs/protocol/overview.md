@@ -92,9 +92,6 @@ capability the node registers. The C# package ships the constants as `EngineLimi
 | `MaxParts` | 16 | Parts of one assignment set; any set within `MaxNodeAssignments` fits. |
 | `MaxRepositoryNameBytes` | 256 | UTF-8 bytes of a build assignment's repository name. |
 | `ShardLoadBytes` | 869,632 | Transient memory of a shard load. |
-| `ModuleIndexBaseBytes` | 1 MiB | Base slack each module index in service keeps. |
-| `ModuleIndexBuildBytes` | 104 MiB | Transient memory of a module index rebuild. |
-| `ModuleIndexDecodedPerShareByte` | 3 | Decoded bytes of module records per byte of module share. |
 
 [Memory](../operations/memory.md) explains how the memory constants are charged.
 

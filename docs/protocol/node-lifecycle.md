@@ -87,15 +87,11 @@ assignment revision, never its full reference. `READY` means that this artifact,
 published and serves requests that pin its build; a build is published only with all its partitions. How loads
 run and publish is described in [loads and
 publication](../operations/readiness-and-shutdown.md#loads-and-publication). After a process start a tenant's
-placements stay `LOADING` until the loads of its first snapshot have ended (installed, failed or withdrawn) and
-its module index built from them is in service, so a restart reports a tenant ready once, not build by build.
-Later placements are ready when loaded. Partition 0 placements also carry the tenant's module index state:
-
-- while the first rebuild is refused (`load-memory-capacity`) or fails, they report `FAILED` with its code;
-- while a later rebuild is refused for capacity, loaded ones whose build the index in service lacks report
-  `FAILED` with `load-memory-capacity`;
-- module records that do not decode report `invalid-artifact`, and records above their declared module share
-  `load-memory-estimate`.
+placements stay `LOADING` until the loads of its first snapshot have ended (installed, failed or withdrawn); its
+module index of the partition 0s they installed is in service then, so a restart reports a tenant ready once, not
+build by build. Later placements are ready when loaded, and their partition 0s are in the module index from
+then on. A partition 0 whose module index admission rejects reports `invalid-artifact`, and one that declares
+less than its reader, superindex share and module share `load-memory-estimate`.
 
 A placement whose own load failed reports that failure. Reports carry diagnostic codes and retry disposition,
 never backend errors.

@@ -4,8 +4,8 @@
 //! families are encoded.
 use crate::{
     ArtifactHeader, MAX_ARTIFACT_BYTES, MAX_FILE_CONTENT_BYTES, MAX_FILE_LINES, MAX_FILE_SYMBOLS,
-    MAX_FILES, MAX_METADATA_BYTES, MAX_SYMBOLS, SHARD_BLOCK_KEYS, TokenField, encode_postings,
-    encode_sections, encode_tokens,
+    MAX_FILES, MAX_SYMBOLS, SHARD_BLOCK_KEYS, TokenField, encode_postings, encode_sections,
+    encode_tokens,
     grams::{quadgram_keys, tail_key, trigram_keys, unit_count, unit_range},
     layout::*,
     shard::{declares_name, kind_from_code},
@@ -341,23 +341,20 @@ pub(crate) fn encode_token_postings(
     })
 }
 
-/// Encodes a shard of `inputs`. `module_records` is section 12: the build's module records in
-/// partition 0, at most `MAX_METADATA_BYTES`, and empty in every other partition.
+/// Encodes a shard of `inputs`. `module_index` is section 12: the build's module index
+/// ([`crate::ModuleIndexBuilder`]) in partition 0, and empty in every other partition.
 pub fn encode_shard(
     header: &ArtifactHeader,
     mut inputs: Vec<FileInput>,
-    module_records: Vec<u8>,
+    module_index: Vec<u8>,
 ) -> Result<Vec<u8>> {
     ensure!(header.kind == ArtifactKind::Shard, "shard kind");
     header.validate()?;
-    ensure!(
-        if header.partition.is_some_and(|p| p.ordinal() == 0) {
-            module_records.len() <= MAX_METADATA_BYTES
-        } else {
-            module_records.is_empty()
-        },
-        "module records length"
-    );
+    if header.partition.is_some_and(|p| p.ordinal() == 0) {
+        crate::ModuleLayout::parse(&module_index)?;
+    } else {
+        ensure!(module_index.is_empty(), "module index outside partition 0");
+    }
 
     // Files are written in path order, and no path may also be the directory of another.
     inputs.sort_by(|a, b| a.path.cmp(&b.path));
@@ -563,7 +560,7 @@ pub fn encode_shard(
             path,
             source,
             tokens,
-            module_records,
+            module_index,
         ],
     )?;
 

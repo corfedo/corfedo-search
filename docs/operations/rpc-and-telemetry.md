@@ -28,9 +28,9 @@ compaction started on until that compaction ends; `queue_us` includes that wait.
 
 Calls never take the node's state lock. Each reads a serving view (whether assignments are confirmed, whether the
 node is stopping, the search engine and the module indexes in service) through its own lock, held only to clone
-an `Arc`. Reconciliation, module index installs and shutdown replace the view; reconciliation does so after its
-authority record is durable. Shard publication changes the registry the view already holds. A call keeps the view
-it started with.
+an `Arc`. Reconciliation, load publication, module index compactions and shutdown replace the view;
+reconciliation does so after its authority record is durable. Shard publication also changes the registry the
+view already holds. A call keeps the view it started with.
 
 ## Deadlines
 
@@ -80,8 +80,7 @@ At the default `info` level a search node logs:
 - every failed load: node, kind, tenant, artifact, assignment revision, attempt, failure code and error chain, as
   `WARN` when retried and `ERROR` when terminal;
 - memory capacity rejections, with the required charge, the declared bytes and the managed memory;
-- installed module indexes, with the partition 0s left out of them;
-- recovery after a failed attempt (kind `modules` for a module index rebuild);
+- recovery after a failed attempt;
 - refused assignment snapshots with their cause.
 
 The `runtime capacity` line is logged every 5 seconds on its own timer and skipped while a publication holds the

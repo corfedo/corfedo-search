@@ -82,7 +82,7 @@ pub struct BuildOptions {
     pub key_prefix: StorageKey,
     pub exclusions: ExclusionPolicy,
     pub partition_bytes: usize,
-    /// The repository's display name (`BuildAssignment.repository_name`), held by the module records
+    /// The repository's display name (`BuildAssignment.repository_name`), held by the module index
     /// of partition 0.
     pub repository_name: String,
     pub evidence_budget: EvidenceBudget,
@@ -307,18 +307,17 @@ fn reference(o: &BuildOptions, header: &ArtifactHeader, bytes: &[u8]) -> Result<
 }
 
 /// What a search node retains for a loaded artifact of `kind`; zero for kinds it does not load. A build's partition 0
-/// declares, beside its reader's bytes, twice the module share of its module records: the index in service and its
-/// replacement during a rebuild.
+/// declares, beside its reader's bytes, the module share of its module index: a bound on what its modules take in
+/// any module index segment.
 pub fn resident_bytes(kind: ArtifactKind, bytes: &[u8]) -> Result<u64> {
     Ok(match kind {
         ArtifactKind::Shard => {
             let (header, sections) = decode_sections(bytes)?;
             let modules = if header.partition.is_some_and(|p| p.ordinal() == 0) {
-                corfedo_discovery::index::module_records_resident_bytes(
-                    &bytes[sections[layout::SECTION_MODULE_RECORDS as usize - 1].clone()],
+                corfedo_shard::ModuleLayout::parse(
+                    &bytes[sections[layout::SECTION_MODULE_INDEX as usize - 1].clone()],
                 )?
-                .checked_mul(2)
-                .context("module records resident bytes")?
+                .share_bytes()
             } else {
                 0
             };
@@ -372,7 +371,7 @@ fn build_inner(
     budget: Option<&MemoryBudget>,
 ) -> Result<BuildOutput> {
     cancel.check()?;
-    // Partition 0's module records hold the name; their decoder applies the same rule.
+    // Partition 0's module index holds the name; search nodes apply the same rule to it.
     corfedo_discovery::index::check_repository_name(&o.repository_name)
         .context("repository name")?;
     let source_root = root.canonicalize()?;
@@ -841,7 +840,7 @@ fn build_inventory(
             let fits = part.estimated + estimate <= o.partition_bytes
                 && resources.try_add(&file_resources);
             // A file that does not fit starts the next partition, or is the first file of an empty one. A partition is
-            // empty here only while it is partition 0, with the module records' reserve: a file that fits only a
+            // empty here only while it is partition 0, with the module index's reserve: a file that fits only a
             // partition without that reserve starts partition 1 and leaves partition 0 without files.
             if !fits && (!part.files.is_empty() || !resources.try_add(&file_resources)) {
                 partitions.push(Spool {
@@ -928,8 +927,8 @@ fn build_inventory(
     report(&progress);
     let count = u32::try_from(partitions.len())?;
     let mut artifacts = Vec::new();
-    // Partition 0 holds the module records.
-    let mut module_records = Some(modules.records);
+    // Partition 0 holds the module index.
+    let mut module_index = Some(modules.index);
     for (ordinal, p) in partitions.into_iter().enumerate() {
         cancel.check()?;
         let mut inputs = Vec::new();
@@ -951,11 +950,10 @@ fn build_inventory(
             kind: ArtifactKind::Shard,
             partition: Some(Partition::new(ordinal as u32, count)?),
         };
-        let bytes = encode_shard(&header, inputs, module_records.take().unwrap_or_default())?;
+        let bytes = encode_shard(&header, inputs, module_index.take().unwrap_or_default())?;
         cancel.check()?;
         let saved = save(o, &header, &bytes)?;
-        let reader = ShardReader::admit(&saved.1, &saved.0)?;
-        corfedo_discovery::index::ModuleRecords::from_shard(&reader)?;
+        ShardReader::admit(&saved.1, &saved.0)?;
         artifacts.push(saved);
         progress.artifacts_encoded += 1;
         report(&progress);
