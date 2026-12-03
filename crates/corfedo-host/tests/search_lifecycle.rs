@@ -206,8 +206,13 @@ async fn two_builds_of_one_repository_are_ready_together_and_unload_independentl
             .iter()
             .all(|a| a.state == p::PlacementState::Ready as i32)
     );
-    assert_eq!(node.memory_usage().classes[1], one.0);
-    assert!(node.mapped_bytes() < two.1);
+    // A compaction in flight holds the snapshot it reads, with the first build's reader, until
+    // it ends; the reader is released then.
+    let released = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while node.memory_usage().classes[1] != one.0 || node.mapped_bytes() >= two.1 {
+        assert!(tokio::time::Instant::now() < released, "release watchdog");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
     let evicted = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
     while node.activity().2 >= two.2 {
         assert!(tokio::time::Instant::now() < evicted, "eviction watchdog");
