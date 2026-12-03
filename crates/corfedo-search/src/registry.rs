@@ -4,7 +4,8 @@ use crate::superindex::{CompactionError, Segment, Superindex};
 use corfedo_model::*;
 use corfedo_shard::ShardReader;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    cmp::Reverse,
+    collections::{BTreeMap, BTreeSet, BinaryHeap},
     sync::{Arc, Mutex, RwLock},
 };
 
@@ -697,28 +698,40 @@ fn publish(
 }
 
 /// Validates a complete immutable build once, including cross-partition paths, and returns its
-/// (files, symbols, content bytes).
+/// (files, symbols, content bytes). Opening a shard checks that its paths ascend and that no file
+/// lies under another of its files, so a build of one partition is valid. The paths of several
+/// partitions are merged in order: an equal neighbour is a path two partitions hold, and a path
+/// under a preceding path is a file under another file. Paths that a path starts with are
+/// consecutive in path order, so a stack of them finds the conflict.
 fn validate(shards: &[LoadedShard]) -> Result<(u64, u64, u64), RegistryError> {
-    let mut paths = BTreeSet::new();
-    let (mut files, mut symbols, mut bytes) = (0, 0, 0);
-    for shard in shards {
-        for i in 0..shard.reader.file_count() {
-            let file = shard.reader.file(i);
-            if !paths.insert(file.path()) {
-                return Err(RegistryError::InvalidPlacement);
-            }
-            files += 1;
-            symbols += file.symbols().len() as u64;
-            bytes += u64::from(file.content_len());
-        }
+    let totals = shards.iter().fold((0, 0, 0), |(f, s, b), shard| {
+        let (files, symbols, bytes) = shard.reader.numeric_totals();
+        (f + files, s + symbols, b + bytes)
+    });
+    if shards.len() < 2 {
+        return Ok(totals);
     }
-    for path in &paths {
-        if path
-            .match_indices('/')
-            .any(|(i, _)| paths.contains(&path[..i]))
+    let path = |shard: usize, file: u32| shards[shard].reader.file(file).path();
+    let mut heap: BinaryHeap<Reverse<(&str, usize, u32)>> = shards
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.reader.file_count() > 0)
+        .map(|(i, _)| Reverse((path(i, 0), i, 0)))
+        .collect();
+    let mut prefixes: Vec<&str> = Vec::new();
+    while let Some(Reverse((current, shard, file))) = heap.pop() {
+        while prefixes.last().is_some_and(|p| !current.starts_with(p)) {
+            prefixes.pop();
+        }
+        if let Some(prefix) = prefixes.last()
+            && (prefix.len() == current.len() || current.as_bytes()[prefix.len()] == b'/')
         {
             return Err(RegistryError::InvalidPlacement);
         }
+        prefixes.push(current);
+        if file + 1 < shards[shard].reader.file_count() {
+            heap.push(Reverse((path(shard, file + 1), shard, file + 1)));
+        }
     }
-    Ok((files, symbols, bytes))
+    Ok(totals)
 }

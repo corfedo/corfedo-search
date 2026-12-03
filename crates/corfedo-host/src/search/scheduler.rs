@@ -57,6 +57,9 @@ impl Node {
         // Cache bytes the running loads' downloads add; committed downloads count again in the
         // cache until their load finishes.
         let mut downloading = 0u64;
+        // Running loads that download.
+        let mut running_downloads = 0usize;
+        let cores = std::thread::available_parallelism().map_or(1, usize::from);
         let mut tick =
             tokio::time::interval(Duration::from_millis(self.config.common.retry_ms.into()));
         let background_stop = stop.child_token();
@@ -68,7 +71,7 @@ impl Node {
                     break;
                 }
                 let this = self.clone();
-                let occupied = running.len();
+                let (occupied, occupied_downloads) = (running.len(), running_downloads);
                 let (selected, rejected) = tokio::task::spawn_blocking(move || {
                     let mut selected = Vec::new();
                     let mut rejected = Vec::new();
@@ -100,9 +103,21 @@ impl Node {
                     // need, and its base slack replaces one already declared. A first rebuild waits
                     // like a load.
                     let mut waiting = false;
+                    // A load that downloads takes one of the node's load slots; a load from the
+                    // cache and a rebuild run beside them, up to one per core.
+                    let (mut downloads, mut local) =
+                        (occupied_downloads, occupied - occupied_downloads);
                     for task in candidates {
-                        if selected.len() + occupied >= this.config.loads {
+                        if downloads >= this.config.loads && local >= cores {
                             break;
+                        }
+                        let (transfer, download) = transfer(task, &cached);
+                        if if download > 0 {
+                            downloads >= this.config.loads
+                        } else {
+                            local >= cores
+                        } {
+                            continue;
                         }
                         if waiting
                             && !matches!(
@@ -112,7 +127,6 @@ impl Node {
                         {
                             continue;
                         }
-                        let (transfer, download) = transfer(task, &cached);
                         if matches!(task.state, LoadState::Queued | LoadState::Retrying)
                             && task.retry_at <= tokio::time::Instant::now()
                             && reservation + transfer <= this.config.transfer_bytes
@@ -159,6 +173,11 @@ impl Node {
                             task.download = download;
                             reservation += transfer;
                             disk_reservation += download;
+                            if download > 0 {
+                                downloads += 1;
+                            } else {
+                                local += 1;
+                            }
                             selected.push((task.clone(), memory));
                         } else {
                             // Keep headroom for the next largest operation while transfers/disk
@@ -196,6 +215,7 @@ impl Node {
                 for (task, memory) in selected {
                     reserved += task.transfer;
                     downloading += task.download;
+                    running_downloads += usize::from(task.download > 0);
                     self.running.fetch_add(1, Ordering::AcqRel);
                     self.reserved.fetch_add(task.transfer, Ordering::AcqRel);
                     let this = self.clone();
@@ -220,6 +240,7 @@ impl Node {
                         for (task, _) in &finished {
                             reserved -= task.transfer;
                             downloading -= task.download;
+                            running_downloads -= usize::from(task.download > 0);
                             self.running.fetch_sub(1, Ordering::AcqRel);
                             self.reserved.fetch_sub(task.transfer, Ordering::AcqRel);
                         }
@@ -583,12 +604,18 @@ impl LoadEvent {
     }
 }
 
-/// The transfer reservation of a load and the bytes its downloads add to the cache. A shard
-/// reserves its bytes; a module index rebuild downloads nothing.
+/// The transfer reservation of a load and the bytes its downloads add to the cache: the bytes
+/// of the artifacts it downloads. A shard in the cache and a module index rebuild download
+/// nothing.
 fn transfer(task: &Task, cached: &BTreeSet<ArtifactId>) -> (u64, u64) {
-    let missing = task.references.iter().filter(|a| !cached.contains(&a.id()));
+    let missing: u64 = task
+        .references
+        .iter()
+        .filter(|a| !cached.contains(&a.id()))
+        .map(|a| a.size_bytes())
+        .sum();
     match task.key {
-        Key::Shard(_) => (task.bytes, missing.map(|a| a.size_bytes()).sum()),
+        Key::Shard(_) => (missing, missing),
         Key::Modules(_) => (0, 0),
     }
 }

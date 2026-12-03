@@ -190,7 +190,6 @@ impl Node {
         let task = |key: Key, references: Vec<ArtifactReference>| Task {
             key,
             revision: incoming.snapshot_revision,
-            bytes: references.iter().map(|a| a.size_bytes()).sum(),
             references,
             cancel: WorkCancellation::default(),
             transfer: 0,

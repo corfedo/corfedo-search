@@ -84,8 +84,8 @@ metadata removal before deleting data, then syncs the data removal. Deletion and
 serving-state lock. A re-added artifact never reuses a detached generation. Cleanup errors are logged and retried
 on the next scheduler tick. Load preparations hold their cache files until opening finishes.
 
-**Disk accounting.** Each running load reserves the cache bytes its downloads add, and a shard load also reserves
-its bytes against `CORFEDO_TRANSFER_BYTES`. The disk budget counts committed generations, detached generations
+**Disk accounting.** Each running load reserves the cache bytes its downloads add, and the same bytes against
+`CORFEDO_TRANSFER_BYTES`. The disk budget counts committed generations, detached generations
 until their deletion is durable and in-flight reservations. When the budget is full, grace eviction can delay a
 replacement.
 

@@ -120,6 +120,19 @@ impl Segment {
         Ok(self)
     }
 
+    /// The bytes this segment's keys take in a segment they are merged into, at most: an encoded
+    /// segment's own bytes, or what a one-shard segment's shard declares beyond its reader, which
+    /// is the merge's bound for it.
+    pub fn merge_bytes(&self) -> u64 {
+        match &self.keys {
+            Keys::Shard { reader, .. } => reader
+                .reference()
+                .resident_bytes()
+                .saturating_sub(reader.memory_charge_bytes().unwrap_or(0)),
+            Keys::Encoded { .. } => self.memory_charge_bytes(),
+        }
+    }
+
     /// Whether the segment reads one shard's keys from the shard.
     pub fn is_single(&self) -> bool {
         matches!(self.keys, Keys::Shard { .. })
@@ -514,6 +527,12 @@ impl Superindex {
 
     pub fn segment_bytes(&self) -> u64 {
         self.segments.iter().map(|s| s.memory_charge_bytes()).sum()
+    }
+
+    /// The bytes the segments' keys take merged into one segment, at most; see
+    /// [`Segment::merge_bytes`].
+    pub fn merge_bytes(&self) -> u64 {
+        self.segments.iter().map(|s| s.merge_bytes()).sum()
     }
 
     pub(crate) fn mask(&self, set: ShardSet, meter: &mut WorkMeter) -> Option<ShardSet> {

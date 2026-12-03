@@ -692,7 +692,7 @@ pub(crate) fn validate_layout(
         let at = files_at + i as usize * FILE_RECORD;
         let f = &files[at..at + FILE_RECORD];
         let path = checked_string(strings, u32_at(f, 0), u32_at(f, 4))?;
-        RepositoryPath::new(path.to_owned())?;
+        RepositoryPath::check(path)?;
         ensure!(previous_path.is_none_or(|p| p < path), "file path order");
         // Every prefix precedes its child in bytewise path order.
         for (end, _) in path.match_indices('/') {

@@ -107,7 +107,7 @@ impl Node {
             } else if (index.segment_count() > 1 || removed > 0)
                 && (now.duration_since(since) >= QUIET_COMPACTION
                     || 2 * removed > index.ordinal_universe() as usize)
-                && index.segment_bytes() <= cap
+                && index.merge_bytes() <= cap
                 && state.refused_full.get(&tenant) != Some(&signature)
             {
                 Compaction::Full
@@ -254,8 +254,8 @@ const QUIET_COMPACTION: Duration = Duration::from_secs(5);
 /// Segments merge in tiers of this factor: a tier holds segments of up to `MERGE_FACTOR^k`
 /// live shards.
 const MERGE_FACTOR: usize = 8;
-/// The smallest segments, up to `cap` bytes, of the lowest tier that holds `MERGE_FACTOR` of
-/// them, unless that set was refused.
+/// The smallest segments, whose keys take up to `cap` bytes merged, of the lowest tier that holds
+/// `MERGE_FACTOR` of them, unless that set was refused.
 fn tiered_merge(index: &Superindex, cap: u64, refused: &Refused) -> Option<Vec<Arc<Segment>>> {
     let mut tiers: BTreeMap<u32, Vec<Arc<Segment>>> = BTreeMap::new();
     for segment in index.segments() {
@@ -269,12 +269,12 @@ fn tiered_merge(index: &Superindex, cap: u64, refused: &Refused) -> Option<Vec<A
         .into_values()
         .filter(|segments| segments.len() >= MERGE_FACTOR)
         .find_map(|mut segments| {
-            segments.sort_by_key(|s| s.memory_charge_bytes());
+            segments.sort_by_key(|s| s.merge_bytes());
             let mut bytes = 0u64;
             let inputs: Vec<_> = segments
                 .into_iter()
                 .take_while(|s| {
-                    bytes = bytes.saturating_add(s.memory_charge_bytes());
+                    bytes = bytes.saturating_add(s.merge_bytes());
                     bytes <= cap
                 })
                 .collect();

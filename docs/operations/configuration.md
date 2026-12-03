@@ -82,8 +82,8 @@ CORFEDO_STORAGE_SHARED_ROOT=/var/lib/corfedo/storage
 | `CORFEDO_LISTEN` | `0.0.0.0:8443` | Socket address of the search listener. |
 | `CORFEDO_ADVERTISED_ENDPOINT` | required | HTTPS endpoint Gateways dial; it reaches the listener. |
 | `CORFEDO_GATEWAY_IDS` | required | 1 to 64 SPIFFE IDs accepted as callers of the search listener. |
-| `CORFEDO_LOADS` | required | Loads that run at once, 1–64. |
-| `CORFEDO_TRANSFER_BYTES` | required | Bytes that running loads may transfer together, from 1 byte to 4 GiB, at most `max_memory_bytes` and `max_disk_bytes`. |
+| `CORFEDO_LOADS` | required | Loads that download at once, 1–64. Loads from the node's cache run beside them, up to one per core. |
+| `CORFEDO_TRANSFER_BYTES` | required | Bytes that running downloads may transfer together, from 1 byte to 4 GiB, at most `max_memory_bytes` and `max_disk_bytes`. |
 | `CORFEDO_MAX_MEMORY_BYTES` | required | Memory envelope of the node; see [memory](memory.md). |
 | `CORFEDO_MEMORY_HEADROOM_BYTES` | a third of `max_memory_bytes` | Memory kept for the runtime, queries and the allocator; it must leave loads some memory. |
 | `CORFEDO_MAX_DISK_BYTES` | required | Bytes of the [artifact cache](storage.md#search-node-artifact-cache) under `data_dir`. |

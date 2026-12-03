@@ -170,10 +170,16 @@ impl SourceRevision {
 pub struct RepositoryPath(String);
 impl RepositoryPath {
     pub fn new(value: String) -> Result<Self, ModelError> {
-        if !path_components_valid(&value) {
+        Self::check(&value)?;
+        Ok(Self(value))
+    }
+
+    /// Checks `value` by the rule of [`Self::new`] without taking it.
+    pub fn check(value: &str) -> Result<(), ModelError> {
+        if !path_components_valid(value) {
             return Err(ModelError("RepositoryPath"));
         }
-        Ok(Self(value))
+        Ok(())
     }
 
     pub fn as_str(&self) -> &str {

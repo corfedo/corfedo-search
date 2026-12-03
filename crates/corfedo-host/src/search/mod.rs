@@ -63,7 +63,6 @@ struct Task {
     revision: u64,
     references: Vec<ArtifactReference>,
     cancel: WorkCancellation,
-    bytes: u64,
     /// Transfer bytes the running attempt reserves.
     transfer: u64,
     /// Cache bytes the running attempt's downloads add, reserved against `max_disk_bytes`.

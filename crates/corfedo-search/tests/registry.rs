@@ -617,3 +617,59 @@ fn a_tenant_holds_up_to_the_node_assignment_cap() {
         16_384
     );
 }
+
+/// Installs one build whose partitions hold `parts`' paths and returns whether it was placed.
+fn build_placed(parts: &[&[&str]]) -> bool {
+    let e = SearchEngine::new();
+    let count = parts.len() as u32;
+    let fixtures: Vec<_> = parts
+        .iter()
+        .enumerate()
+        .map(|(i, paths)| {
+            let files = paths.iter().map(|p| file(p, "x")).collect();
+            fixture(identity(1, 1), i as u32, count, files)
+        })
+        .collect();
+    let tokens = e
+        .registry()
+        .set_desired(
+            tenant(),
+            PlacementSnapshotRevision::new(1).unwrap(),
+            fixtures
+                .iter()
+                .map(|f| Placement {
+                    artifact: f.reference.clone(),
+                    assignment_revision: AssignmentRevision::new(1).unwrap(),
+                })
+                .collect(),
+        )
+        .unwrap();
+    let mut last = Ok(());
+    for f in &fixtures {
+        let token = tokens.iter().find(|t| t.artifact == f.reference).unwrap();
+        last = e.registry().install(token, f.reader.clone());
+    }
+    match last {
+        Ok(()) => true,
+        Err(RegistryError::InvalidPlacement) => false,
+        Err(other) => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn partition_paths_are_checked_across_partitions_in_path_order() {
+    // Accepted: names that only share a string prefix, in any partition order.
+    assert!(build_placed(&[&["a-b", "ab/c"], &["a/c", "b"]]));
+    assert!(build_placed(&[
+        &["src/a.rs"],
+        &["src/a.rs.bak", "src/a/rs"]
+    ]));
+    assert!(build_placed(&[&["z"], &["a", "m/n"], &["b/c", "y"]]));
+    // A path two partitions hold.
+    assert!(!build_placed(&[&["a", "c"], &["b", "c"]]));
+    // A file under another file, either partition first, with paths between them.
+    assert!(!build_placed(&[&["a"], &["a-b", "a/c"]]));
+    assert!(!build_placed(&[&["a-b", "a/c"], &["a"]]));
+    assert!(!build_placed(&[&["d/e/f"], &["d/e/f/g/h"], &["d/e/f-x"]]));
+    assert!(!build_placed(&[&["p/q", "x"], &["p/q/r/s"]]));
+}
