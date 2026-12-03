@@ -1,8 +1,8 @@
 mod common;
 use common::*;
 use corfedo_model::*;
-use corfedo_search::registry::{InstallToken, Placement, PreparedShard, ShardRegistry};
-use corfedo_search::superindex::CompactionError;
+use corfedo_search::registry::{Compaction, InstallToken, Placement, PreparedShard, ShardRegistry};
+use corfedo_search::superindex::{CompactionError, Overlap};
 use std::sync::Arc;
 
 #[test]
@@ -58,7 +58,7 @@ fn reader_and_retired_segments_are_charged_to_their_actual_owners() {
 }
 
 #[test]
-fn exact_segment_charges_include_old_and_new_compaction_owners() {
+fn a_compaction_on_a_full_node_runs_in_the_overlap_pool_and_keeps_the_declared_share_charged() {
     let budget = MemoryBudget::new(16 * 1024 * 1024);
     let registry = ShardRegistry::new();
     let fixtures: Vec<_> = (1..=3)
@@ -109,40 +109,59 @@ fn exact_segment_charges_include_old_and_new_compaction_owners() {
         registry.install_prepared(token, prepared).unwrap();
     }
     let old = registry.snapshot(tenant());
-    let old_bytes = old.superindex().segment_bytes();
-    assert_eq!(
-        budget.usage().classes[MemoryClass::Superindex as usize],
-        old_bytes
-    );
-    let old_reader_bytes = budget.usage().classes[MemoryClass::Reader as usize];
-    registry.compact(tenant()).unwrap();
-    let next = registry.snapshot(tenant());
-    let next_bytes = next.superindex().segment_bytes();
-    assert_eq!(
-        budget.usage().classes[MemoryClass::Superindex as usize],
-        old_bytes + next_bytes
-    );
-    assert!(budget.usage().peak >= old_reader_bytes + old_bytes + next_bytes);
+    let index = old.superindex();
+    let declared: u64 = old
+        .active()
+        .flat_map(|(_, shards)| shards)
+        .map(|s| s.reader.superindex_bytes())
+        .sum();
+    // Each shard's declared superindex share is charged: its one-shard segment and its slack.
+    let superindex = || budget.usage().classes[MemoryClass::Superindex as usize];
+    assert!(index.slack_bytes() > 0);
+    assert_eq!(superindex(), index.segment_bytes() + index.slack_bytes());
+    assert_eq!(superindex(), declared);
+    // Managed memory is full; the compaction uses only the overlap pool.
     let blocker = budget
         .reserve(
             budget.usage().capacity - budget.usage().used,
             MemoryClass::Building,
         )
         .unwrap();
-    assert_eq!(
-        registry.compact(tenant()),
+    let pool = MemoryBudget::new(1024 * 1024);
+    let overlap = Overlap {
+        budget: Some(pool.clone()),
+        limit: pool.usage().capacity,
+    };
+    let compaction = || Compaction::Merge(index.segments().to_vec());
+    // Overlap that other owners hold defers it.
+    let held = pool
+        .reserve(pool.usage().capacity, MemoryClass::Building)
+        .unwrap();
+    assert!(matches!(
+        ShardRegistry::prepare_compaction(&old, compaction(), &overlap, 1),
         Err(CompactionError::Memory(MemoryError::Busy))
-    );
-    assert!(Arc::ptr_eq(&registry.snapshot(tenant()), &next));
-    drop(blocker);
-    drop(old);
+    ));
+    assert_eq!(pool.usage().used, pool.usage().capacity);
+    drop(held);
+    let prepared = ShardRegistry::prepare_compaction(&old, compaction(), &overlap, 1)
+        .unwrap()
+        .unwrap();
+    assert!(registry.commit_compaction(tenant(), prepared).unwrap());
+    let next = registry.snapshot(tenant());
+    assert_eq!(next.superindex().segment_count(), 1);
+    // The new segment and the slack of its shards take the inputs' managed charges; the
+    // replaced segments, which the old snapshot still holds, moved to the overlap pool.
+    assert_eq!(budget.usage().used, budget.usage().capacity);
     assert_eq!(
-        budget.usage().classes[MemoryClass::Superindex as usize],
-        next_bytes
+        superindex(),
+        next.superindex().segment_bytes() + next.superindex().slack_bytes()
     );
-    drop((next, registry));
+    assert_eq!(superindex(), declared);
+    assert_eq!(pool.usage().used, index.segment_bytes());
+    drop(old);
+    assert_eq!(pool.usage().used, 0);
+    drop((blocker, next, registry));
     assert_eq!(budget.usage().used, 0);
-    assert_eq!(budget.mapped_bytes(), 0);
 }
 
 #[test]
@@ -225,12 +244,17 @@ fn ordinal_tables_are_outside_the_budget_so_publications_and_removals_need_no_fr
             placements(&fixtures[..1]),
         )
         .unwrap();
-    assert_eq!(registry.snapshot(tenant()).superindex().len(), 1);
-    assert_eq!(budget.usage().used, budget.usage().capacity);
+    let current = registry.snapshot(tenant());
+    assert_eq!(current.superindex().len(), 1);
+    // The removed shard's slack is released at once; its segment stays charged while the
+    // loaded snapshot holds it.
+    let freed = loaded.superindex().slack_bytes() - current.superindex().slack_bytes();
+    assert!(freed > 0);
+    assert_eq!(budget.usage().used, budget.usage().capacity - freed);
     drop((blocker, loaded));
     assert_eq!(
         budget.usage().classes[MemoryClass::Superindex as usize],
-        registry.snapshot(tenant()).superindex().segment_bytes()
+        current.superindex().segment_bytes() + current.superindex().slack_bytes()
     );
 }
 
@@ -272,7 +296,7 @@ fn a_shard_declares_its_reader_and_superindex_share() {
         let mut index = Superindex::default();
         index.insert(f.reference.id(), single).unwrap();
         let encoded = index
-            .merge(index.segments(), u64::MAX, u64::MAX, 1)
+            .merge(index.segments(), u64::MAX, &Overlap::unlimited(), 1)
             .unwrap()
             .unwrap();
         let encoded = encoded.segment();

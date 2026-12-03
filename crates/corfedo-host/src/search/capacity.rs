@@ -28,6 +28,7 @@ impl Node {
 
     fn log_runtime_capacity(&self, s: &State) {
         let memory = self.memory.usage();
+        let overlap = self.overlap.usage();
         let (active, queued) = self.compute.activity();
         let current = s
             .tasks
@@ -47,6 +48,8 @@ impl Node {
             corfedo_mapped_bytes = self.mapped_bytes(),
             corfedo_memory_peak = memory.peak,
             corfedo_memory_classes = ?memory.classes,
+            corfedo_overlap_charged = overlap.used,
+            corfedo_overlap_peak = overlap.peak,
             corfedo_cache_bytes = s.cache_bytes(),
             "runtime capacity"
         );

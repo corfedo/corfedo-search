@@ -4,7 +4,7 @@
 use super::Node;
 use corfedo_model::*;
 use corfedo_search::registry::{Compaction, ShardRegistry};
-use corfedo_search::superindex::{Ordinals, Payload, Segment, Superindex};
+use corfedo_search::superindex::{Ordinals, Overlap, Payload, Segment, Superindex};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Weak, atomic::Ordering},
@@ -52,7 +52,7 @@ impl Node {
     /// are merged, so a shard is rewritten a few times instead of with every compaction. A full
     /// compaction merges every segment into one without the removed shards; it waits until the
     /// tenant's shard set has not changed for `QUIET_COMPACTION`, and runs only for a tenant
-    /// whose merge fits the compaction reserve. When a load waits for memory, every segment that
+    /// whose merge fits the overlap pool. When a load waits for memory, every segment that
     /// holds removed shards is rewritten first. Refused work is not selected again until its
     /// inputs change.
     fn compact(&self, state: &mut Compactor) {
@@ -74,8 +74,8 @@ impl Node {
         state.refused_full.retain(|t, _| tenants.contains(t));
         for tenant in tenants {
             let refused = state.refused.entry(tenant).or_default();
-            // Work is selected from the current registry, which reconciliation replaces, so
-            // that it sees the compactions committed before it.
+            // Work is selected from the current snapshot, so that it sees the compactions
+            // committed before it.
             if reclaim {
                 let index = self.registry().snapshot(tenant).superindex().clone();
                 for segment in index.segments() {
@@ -102,7 +102,7 @@ impl Node {
                     now
                 }
             };
-            let cap = self.config.compaction_reserve();
+            let cap = self.config.overlap_pool();
             let removed = index
                 .segments()
                 .iter()
@@ -152,33 +152,33 @@ impl Node {
         let segments_in = inputs.len();
         let shards_in = inputs.iter().map(|s| index.live_shards(s)).sum::<usize>();
         let started = std::time::Instant::now();
-        let prepared = match ShardRegistry::prepare_compaction(
-            &base,
-            compaction,
-            self.config.compaction_reserve(),
-            threads(),
-        ) {
-            Ok(Some(prepared)) => prepared,
-            Ok(None) => return true,
-            Err(error) if error.refused() => {
-                tracing::info!(name: "corfedo_superindex_compaction_refused", %tenant,
+        let overlap = Overlap {
+            budget: Some(self.overlap.clone()),
+            limit: self.config.overlap_pool(),
+        };
+        let prepared =
+            match ShardRegistry::prepare_compaction(&base, compaction, &overlap, threads()) {
+                Ok(Some(prepared)) => prepared,
+                Ok(None) => return true,
+                Err(error) if error.refused() => {
+                    tracing::info!(name: "corfedo_superindex_compaction_refused", %tenant,
                     kind = kind.name(), segments_in, shards_in,
                     universe_in = index.ordinal_universe(),
                     segment_bytes_in = inputs.iter().map(|s| s.memory_charge_bytes()).sum::<u64>(),
                     error = %error, "superindex compaction refused; its inputs stay");
-                if kind != Kind::Full {
-                    refused.insert(&inputs);
+                    if kind != Kind::Full {
+                        refused.insert(&inputs);
+                    }
+                    return false;
                 }
-                return false;
-            }
-            Err(error) => {
-                tracing::debug!(%error, "superindex compaction admission deferred");
-                return true;
-            }
-        };
+                Err(error) => {
+                    tracing::debug!(%error, "superindex compaction admission deferred");
+                    return true;
+                }
+            };
         let fallback = prepared.fallback();
         let prepare_ms = started.elapsed().as_secs_f64() * 1000.0;
-        // The node state lock orders the commit with reconciliation, which replaces the registry.
+        // The node state lock orders the commit with reconciliation and installs.
         let (committed, rebased) = {
             let _s = self.state.lock().expect("node state");
             let current = self.registry();

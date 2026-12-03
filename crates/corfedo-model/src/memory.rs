@@ -190,17 +190,27 @@ impl MemoryCharge {
         })
     }
 
+    /// Moves `other`'s bytes into this charge, in this charge's class; the budget's use does not
+    /// change. Both charges must belong to the same budget.
+    pub fn absorb(&mut self, mut other: MemoryCharge) -> Result<(), MemoryError> {
+        if !Arc::ptr_eq(&self.budget.0, &other.budget.0) {
+            return Err(MemoryError::Unaccounted);
+        }
+        let mut state = self.budget.0.0.lock().expect("memory budget");
+        let usage = &mut state.usage;
+        usage.classes[other.class as usize] -= other.bytes;
+        usage.classes[self.class as usize] += other.bytes;
+        self.bytes += other.bytes;
+        other.bytes = 0;
+        Ok(())
+    }
+
     pub fn track_mapped(&self, bytes: u64) -> MappedCharge {
         self.budget.0.0.lock().expect("memory budget").mapped += bytes;
         MappedCharge {
             budget: self.budget.clone(),
             bytes,
         }
-    }
-
-    /// Reserve a new allocation against the same process budget.
-    pub fn reserve_sibling(&self, bytes: u64, class: MemoryClass) -> Result<Self, MemoryError> {
-        self.budget.reserve(bytes, class)
     }
 
     /// Adds `bytes` to this charge with the admission of [`MemoryBudget::reserve`]: `Capacity`
@@ -238,6 +248,9 @@ impl MemoryCharge {
 
 impl Drop for MemoryCharge {
     fn drop(&mut self) {
+        if self.bytes == 0 {
+            return;
+        }
         let mut state = self.budget.0.0.lock().expect("memory budget");
         let usage = &mut state.usage;
         usage.used -= self.bytes;

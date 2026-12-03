@@ -121,3 +121,24 @@ fn a_grown_charge_is_admitted_like_a_reservation_and_released_whole() {
     drop(retained);
     assert_eq!(budget.usage().used, 0);
 }
+
+#[test]
+fn an_absorbed_charge_keeps_the_budget_use_and_takes_the_class_of_its_owner() {
+    let budget = MemoryBudget::new(100);
+    let mut slack = budget.reserve(10, Superindex).unwrap();
+    let pending = budget.reserve(30, Loading).unwrap();
+    slack.absorb(pending).unwrap();
+    let usage = budget.usage();
+    assert_eq!((usage.used, slack.bytes()), (40, 40));
+    assert_eq!(usage.classes[Superindex as usize], 40);
+    assert_eq!(usage.classes[Loading as usize], 0);
+    // A charge of another budget is refused and stays charged there.
+    let other = MemoryBudget::new(100);
+    assert_eq!(
+        slack.absorb(other.reserve(5, Loading).unwrap()),
+        Err(MemoryError::Unaccounted)
+    );
+    assert_eq!(other.usage().used, 0);
+    drop(slack);
+    assert_eq!(budget.usage().used, 0);
+}

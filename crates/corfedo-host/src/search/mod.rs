@@ -149,7 +149,10 @@ pub struct Node {
     changes: tokio::sync::watch::Sender<u64>,
     running: AtomicUsize,
     reserved: AtomicU64,
+    /// Managed memory: loads and the data they install.
     memory: MemoryBudget,
+    /// The overlap pool: compactions' scratch and new segments, and replaced segments.
+    overlap: MemoryBudget,
     _lock: durable::DirectoryLock,
     control_lane: Arc<tokio::sync::Semaphore>,
 }
@@ -197,8 +200,8 @@ impl Node {
         )?;
         Ok(Arc::new(Self {
             readiness,
-            // Loads use the managed part of the budget; compaction may also use the reserve.
-            memory: MemoryBudget::new(config.max_memory_bytes - config.memory_headroom()),
+            memory: MemoryBudget::new(config.managed_memory_bytes()),
+            overlap: MemoryBudget::new(config.overlap_pool()),
             identity: config
                 .common
                 .node_identity(corfedo_runtime::identity::EngineRole::Search)?,
@@ -313,6 +316,12 @@ impl Node {
     /// Configured runtime/query headroom is separate from these managed charges.
     pub fn memory_usage(&self) -> MemoryUsage {
         self.memory.usage()
+    }
+
+    /// Overlap pool charges: compactions in progress and segments they replaced that old
+    /// snapshots still hold.
+    pub fn overlap_usage(&self) -> MemoryUsage {
+        self.overlap.usage()
     }
 
     pub fn mapped_bytes(&self) -> u64 {

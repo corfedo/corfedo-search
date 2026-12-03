@@ -444,7 +444,12 @@ pub fn compacted(index: &superindex::Superindex, threads: usize) -> superindex::
         return index.clone();
     }
     let merged = index
-        .merge(index.segments(), u64::MAX, u64::MAX, threads)
+        .merge(
+            index.segments(),
+            u64::MAX,
+            &superindex::Overlap::unlimited(),
+            threads,
+        )
         .unwrap();
     index
         .replace(index.segments(), merged.into_iter().collect())

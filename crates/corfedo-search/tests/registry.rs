@@ -238,7 +238,7 @@ fn prepared_shards_obey_authority_changes_before_publication() {
 }
 
 #[test]
-fn prepared_segments_are_shared_across_activation_and_authority_forks() {
+fn prepared_segments_are_shared_across_activation_and_staged_desired_sets() {
     let registry = ShardRegistry::new();
     let f = [
         fixture(identity(1, 1), 0, 2, vec![file("src/a.rs", "café")]),
@@ -276,14 +276,15 @@ fn prepared_segments_are_shared_across_activation_and_authority_forks() {
         }
     }
     let old = registry.snapshot(tenant());
-    let fork = registry.fork();
-    fork.set_desired(
-        tenant(),
-        PlacementSnapshotRevision::new(2).unwrap(),
-        placements,
-    )
-    .unwrap();
-    let next = fork.snapshot(tenant());
+    let mut staged = registry.stage_desired();
+    staged
+        .set_desired(
+            tenant(),
+            PlacementSnapshotRevision::new(2).unwrap(),
+            placements,
+        )
+        .unwrap();
+    let next = staged.snapshot(tenant());
     assert_eq!(old.superindex().segment_count(), f.len());
     assert_eq!(next.superindex().segment_count(), f.len());
     for (a, b) in old

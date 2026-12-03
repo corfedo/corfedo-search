@@ -94,14 +94,14 @@ fn invalid_identity_timing_storage_and_capacity_values_fail_explicitly() {
     assert_eq!(node.memory_headroom(), 3000);
     node.memory_headroom_bytes = Some(9000);
     assert!(node.validate().is_err());
-    // The compaction reserve, 1/32 of the memory, leaves loads nothing.
-    node.memory_headroom_bytes = Some(9000 - 9000 / 32);
+    // The overlap pool, 1/10 of the memory, leaves loads nothing.
+    node.memory_headroom_bytes = Some(9000 - 9000 / 10);
     assert!(node.validate().is_err());
     node.memory_headroom_bytes = Some(4500);
     node.validate().unwrap();
     assert_eq!(node.memory_headroom(), 4500);
-    assert_eq!(node.compaction_reserve(), 281);
-    assert_eq!(node.managed_memory_bytes(), 9000 - 4500 - 281);
+    assert_eq!(node.overlap_pool(), 900);
+    assert_eq!(node.managed_memory_bytes(), 9000 - 4500 - 900);
     let mut invalid = common.clone();
     invalid.heartbeat_ms = 0;
     assert!(invalid.validate().is_err());

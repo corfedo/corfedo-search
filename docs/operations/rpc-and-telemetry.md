@@ -79,8 +79,10 @@ At the default `info` level a search node logs:
 - refused assignment snapshots with their cause.
 
 The `runtime capacity` line is logged every 5 seconds on its own timer and skipped while a publication holds the
-node's state. It reports admission, load reservations, cache and draining state and memory. Memory is managed
-charges by category (loading, reader, superindex, modules, building) plus headroom, not sampled RSS.
+node's state. It reports admission, load reservations, cache and draining state and memory. Memory lists managed
+charges by category (loading, reader, superindex, modules, building), headroom, and the
+[overlap pool](memory.md#search-node-envelope)'s charge and its peak since the process started. These are charges,
+not sampled RSS.
 `corfedo_mapped_bytes` reports file mappings of readers and old requests, outside managed memory; unlinked
 mappings stay resident until those readers finish. Encoded artifact sizes and transfer reservations are reported
 separately.

@@ -45,7 +45,7 @@ impl Node {
             charged = usage.used,
             max_memory_bytes = self.config.max_memory_bytes,
             memory_headroom_bytes = self.config.memory_headroom(),
-            compaction_reserve_bytes = self.config.compaction_reserve(),
+            overlap_pool_bytes = self.config.overlap_pool(),
             reserved_bytes = self.reserved.load(Ordering::Acquire),
             "load exceeds the node's memory capacity"
         );

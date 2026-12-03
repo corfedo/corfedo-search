@@ -1,6 +1,6 @@
 //! Serialized authority checks and publication of complete build snapshots. Builds are keyed by
 //! their pin, so a tenant may hold several builds of one repository.
-use crate::superindex::{CompactionError, Merged, Segment, Superindex};
+use crate::superindex::{CompactionError, Merged, Overlap, Payload, Segment, Superindex};
 use corfedo_model::*;
 use corfedo_shard::ShardReader;
 use std::{
@@ -28,18 +28,26 @@ pub struct InstallToken {
 pub struct PreparedShard {
     reader: Arc<ShardReader>,
     segment: Segment,
+    /// What the shard declares for its keys beyond its one-shard segment; publication adds it
+    /// to the tenant's slack.
+    slack: Option<MemoryCharge>,
 }
 
 impl PreparedShard {
     pub fn new(reader: Arc<ShardReader>) -> Self {
         let segment = Segment::single(reader.clone());
-        Self { reader, segment }
+        Self {
+            reader,
+            segment,
+            slack: None,
+        }
     }
 
     /// The caller reserves the load's charge before opening the reader. The bytes the shard
     /// declares resident must cover its reader and its superindex share
-    /// ([`ShardReader::superindex_bytes`]), which covers its one-shard segment; the remainder
-    /// is released when the charge drops.
+    /// ([`ShardReader::superindex_bytes`]), which covers its one-shard segment. The charge splits
+    /// into the reader, the segment and the rest of the superindex share, the slack; the
+    /// remainder is released when the charge drops.
     pub fn with_memory_charge(
         reader: ShardReader,
         charge: MemoryCharge,
@@ -57,7 +65,15 @@ impl PreparedShard {
                 .split(segment_bytes, MemoryClass::Superindex)
                 .map(Some)
         })?;
-        Ok(Self { reader, segment })
+        let slack = charge.split(
+            reader.superindex_bytes() - segment.memory_charge_bytes(),
+            MemoryClass::Superindex,
+        )?;
+        Ok(Self {
+            reader,
+            segment,
+            slack: Some(slack),
+        })
     }
 }
 
@@ -170,7 +186,42 @@ impl SearchSnapshot {
 #[derive(Default)]
 pub struct ShardRegistry {
     tenants: RwLock<BTreeMap<TenantId, Arc<SearchSnapshot>>>,
-    publication: Mutex<()>,
+    publication: Mutex<Publication>,
+}
+
+/// What publication owns besides the snapshots: each tenant's slack, the declared superindex
+/// share of its live shards beyond the bytes of their segments ([`Superindex::slack_bytes`] of
+/// its current snapshot), in managed memory. A tenant without slack has no entry. Only loads add
+/// to it; removals, renumberings and compactions shrink it.
+#[derive(Default)]
+struct Publication {
+    slack: BTreeMap<TenantId, MemoryCharge>,
+}
+
+impl Publication {
+    /// Adds pending slack to the tenant's.
+    fn absorb(&mut self, tenant: TenantId, charge: MemoryCharge) -> Result<(), MemoryError> {
+        match self.slack.get_mut(&tenant) {
+            Some(slack) => slack.absorb(charge),
+            None => {
+                self.slack.insert(tenant, charge);
+                Ok(())
+            }
+        }
+    }
+
+    /// Shrinks the tenant's slack to its snapshot's.
+    fn settle(&mut self, tenant: TenantId, snapshot: &SearchSnapshot) -> Result<(), MemoryError> {
+        let target = snapshot.superindex.slack_bytes();
+        if let Some(slack) = self.slack.get_mut(&tenant) {
+            if target == 0 {
+                self.slack.remove(&tenant);
+            } else if target < slack.bytes() {
+                slack.shrink(target)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -190,14 +241,6 @@ impl ShardRegistry {
         Self::default()
     }
 
-    /// Prepare a new authority view without mutating readers held by existing requests.
-    pub fn fork(&self) -> Self {
-        Self {
-            tenants: RwLock::new(self.tenants.read().expect("registry lock").clone()),
-            publication: Mutex::default(),
-        }
-    }
-
     pub fn snapshot(&self, tenant: TenantId) -> Arc<SearchSnapshot> {
         self.tenants
             .read()
@@ -207,110 +250,50 @@ impl ShardRegistry {
             .unwrap_or_default()
     }
 
-    /// A full desired set fences removals even when no readers remain.
+    /// Sets the tenant's full desired set, as staging it and committing the stage does.
     pub fn set_desired(
         &self,
         tenant: TenantId,
         revision: PlacementSnapshotRevision,
         placements: Vec<Placement>,
     ) -> Result<Vec<InstallToken>, RegistryError> {
-        if placements.len() > MAX_NODE_ASSIGNMENTS {
-            return Err(RegistryError::InvalidPlacement);
-        }
-        let mut desired = BTreeMap::new();
-        let mut builds: BTreeMap<BuildPin, (ContentIdentity, u32, BTreeSet<u32>)> = BTreeMap::new();
-        for p in placements {
-            let a = &p.artifact;
-            if a.content().tenant_id != tenant
-                || a.kind() != ArtifactKind::Shard
-                || desired.contains_key(&a.id())
-            {
-                return Err(RegistryError::InvalidPlacement);
-            }
-            let part = a.partition().ok_or(RegistryError::InvalidPlacement)?;
-            let build = builds
-                .entry(BuildPin::from(a.content()))
-                .or_insert_with(|| (a.content().clone(), part.count(), BTreeSet::new()));
-            if build.0 != *a.content() || build.1 != part.count() || !build.2.insert(part.ordinal())
-            {
-                return Err(RegistryError::InvalidPlacement);
-            }
-            desired.insert(a.id(), p);
-        }
-        if builds
-            .values()
-            .any(|(_, n, parts)| parts.len() != *n as usize)
-        {
-            return Err(RegistryError::InvalidPlacement);
-        }
-        let _publication = self.publication.lock().expect("publication lock");
-        let current = self.snapshot(tenant);
-        if current.revision().is_some_and(|v| revision <= v) {
-            return Err(RegistryError::StaleRevision);
-        }
-        for (id, p) in &desired {
-            if current.desired().get(id).is_some_and(|old| {
-                p.assignment_revision < old.assignment_revision
-                    || (p.assignment_revision == old.assignment_revision
-                        && p.artifact != old.artifact)
-            }) {
-                return Err(RegistryError::StaleRevision);
-            }
-        }
-        // Loaded shards stay while their placement keeps the same artifact.
-        let kept = |s: &LoadedShard| {
-            desired
-                .get(&s.reference().id())
-                .is_some_and(|p| &p.artifact == s.reference())
-        };
-        let mut next_builds = BTreeMap::new();
-        let mut removed = vec![];
-        for (pin, build) in &current.builds {
-            if build.parts.iter().flatten().all(kept) {
-                next_builds.insert(*pin, build.clone());
-                continue;
-            }
-            let mut parts = build.parts.clone();
-            for slot in &mut parts {
-                if slot.as_ref().is_some_and(|s| !kept(s)) {
-                    removed.push(slot.take().expect("loaded shard").ordinal);
-                }
-            }
-            if parts.iter().any(Option::is_some) {
-                next_builds.insert(
-                    *pin,
-                    Arc::new(Build {
-                        parts,
-                        active: None,
-                    }),
-                );
-            }
-        }
-        let mut superindex = current.superindex.clone();
-        superindex.remove_all(&removed)?;
-        if next_builds.is_empty() {
-            superindex = Superindex::default();
-        }
-        densify(&mut next_builds, &mut superindex);
-        let tokens = desired
-            .values()
-            .map(|p| InstallToken {
-                tenant,
-                snapshot_revision: revision,
-                artifact: p.artifact.clone(),
-                assignment_revision: p.assignment_revision,
-            })
-            .collect();
-        let next = SearchSnapshot::new(
-            Arc::new(Desired {
-                revision: Some(revision),
-                placements: desired,
-            }),
-            next_builds,
-            superindex,
-        );
+        let mut publication = self.publication.lock().expect("publication lock");
+        let (next, tokens) = desired(&self.snapshot(tenant), tenant, revision, placements)?;
+        publication.settle(tenant, &next)?;
         self.replace(tenant, next);
         Ok(tokens)
+    }
+
+    /// Stages desired sets against the current snapshots without changing the registry or any
+    /// charge; [`Self::commit_desired`] applies them, and dropping the stage discards them.
+    pub fn stage_desired(&self) -> StagedDesired {
+        StagedDesired {
+            base: self.tenants.read().expect("registry lock").clone(),
+            next: BTreeMap::new(),
+        }
+    }
+
+    /// Applies staged desired sets when every staged tenant's snapshot is still the one they
+    /// were staged from, else changes nothing and fails with `StaleRevision`. Each tenant's slack
+    /// shrinks with the shards its set removes.
+    pub fn commit_desired(&self, staged: StagedDesired) -> Result<(), RegistryError> {
+        let mut publication = self.publication.lock().expect("publication lock");
+        let mut tenants = self.tenants.write().expect("registry lock");
+        let unchanged =
+            staged.next.keys().all(
+                |tenant| match (tenants.get(tenant), staged.base.get(tenant)) {
+                    (Some(current), Some(base)) => Arc::ptr_eq(current, base),
+                    (current, base) => current.is_none() && base.is_none(),
+                },
+            );
+        if !unchanged {
+            return Err(RegistryError::StaleRevision);
+        }
+        for (tenant, next) in staged.next {
+            publication.settle(tenant, &next)?;
+            tenants.insert(tenant, next);
+        }
+        Ok(())
     }
 
     /// Prepare a superindex segment outside the registry lock, then check publication authority.
@@ -341,7 +324,7 @@ impl ShardRegistry {
         tenant: TenantId,
         shards: Vec<(InstallToken, PreparedShard)>,
     ) -> Vec<Result<(), RegistryError>> {
-        let _publication = self.publication.lock().expect("publication lock");
+        let mut publication = self.publication.lock().expect("publication lock");
         let Some(current) = self
             .tenants
             .read()
@@ -365,7 +348,19 @@ impl ShardRegistry {
         if staged.is_empty() {
             return results;
         }
-        match publish(&current, staged) {
+        let slack: Vec<MemoryCharge> = staged
+            .iter_mut()
+            .filter_map(|(_, _, prepared)| prepared.slack.take())
+            .collect();
+        let published = publish(&current, staged).and_then(|next| {
+            for charge in slack {
+                publication.absorb(tenant, charge)?;
+            }
+            // A reloaded shard's earlier segment and its slack go.
+            publication.settle(tenant, &next)?;
+            Ok(next)
+        });
+        match published {
             Ok(next) => self.replace(tenant, next),
             Err(error) => {
                 for result in results.iter_mut().filter(|r| r.is_ok()) {
@@ -383,27 +378,32 @@ impl ShardRegistry {
             .insert(tenant, Arc::new(next));
     }
 
-    /// Merges every segment of the tenant's superindex into one, with no reserve, on every
-    /// available core.
+    /// Merges every segment of the tenant's superindex into one, uncharged and without limit, on
+    /// every available core.
     pub fn compact(&self, tenant: TenantId) -> Result<(), CompactionError> {
         let base = self.snapshot(tenant);
         let threads = std::thread::available_parallelism().map_or(1, usize::from);
         let inputs = base.superindex.segments().to_vec();
-        let prepared =
-            Self::prepare_compaction(&base, Compaction::Merge(inputs), u64::MAX, threads)?
-                .expect("the snapshot's own segments");
+        let prepared = Self::prepare_compaction(
+            &base,
+            Compaction::Merge(inputs),
+            &Overlap::unlimited(),
+            threads,
+        )?
+        .expect("the snapshot's own segments");
         self.commit_compaction(tenant, prepared).map(|_| ())
     }
 
     /// Computes a compaction of `base` on up to `threads` threads without holding any registry
     /// lock, or none when an input segment is not in `base`. The inputs may come from another
     /// snapshot: the compaction reads `base`'s segments that hold their payloads. Its new
-    /// segments stay within what their live shards declare for their keys, and its reservation
-    /// within `reserve`. A refused rewrite falls back to the live shards' one-shard segments.
+    /// segments stay within what their live shards declare for their keys; they and what the
+    /// replaced inputs take once replaced are charged to `overlap`. A refused rewrite falls back
+    /// to the live shards' one-shard segments.
     pub fn prepare_compaction(
         base: &Arc<SearchSnapshot>,
         compaction: Compaction,
-        reserve: u64,
+        overlap: &Overlap,
         threads: usize,
     ) -> Result<Option<PreparedCompaction>, CompactionError> {
         let index = &base.superindex;
@@ -414,12 +414,12 @@ impl ShardRegistry {
         let Some(inputs) = index.resolve(&inputs) else {
             return Ok(None);
         };
-        let merged = index.merge(&inputs, base.superindex_bytes(&inputs), reserve, threads);
+        let merged = index.merge(&inputs, base.superindex_bytes(&inputs), overlap, threads);
         let (outputs, fallback) = match merged {
             Ok(merged) => (merged.into_iter().collect(), false),
             Err(e) if rewrite && e.refused() => {
                 let readers = base.readers();
-                let singles = index.singles(&inputs[0], |o| readers.get(&o).copied(), reserve)?;
+                let singles = index.singles(&inputs[0], |o| readers.get(&o).copied(), overlap)?;
                 (singles, true)
             }
             Err(e) => return Err(e),
@@ -434,20 +434,102 @@ impl ShardRegistry {
     /// Applies a prepared compaction to the tenant's current snapshot, which may have changed
     /// since the compaction's base: shards installed or removed meanwhile are kept, and shards
     /// renumbered meanwhile are found by their artifacts. Returns whether it was applied; it is
-    /// not when an input segment is no longer in the current superindex.
+    /// not when an input segment is no longer in the current superindex, or when the new
+    /// segments' bytes and slack exceed the inputs'.
+    ///
+    /// When the inputs and the new segments are charged, the new segments move to managed
+    /// memory, funded by the inputs' charges and the tenant's slack, and the inputs move to the
+    /// overlap pool the compaction reserved for them, so old snapshots that still hold them use
+    /// no managed memory; it is not applied when that funding falls short, and no charge moves
+    /// before every check passes. No charge grows. A compaction without new segments leaves its
+    /// inputs on their charges until old snapshots drop them.
     pub fn commit_compaction(
         &self,
         tenant: TenantId,
         prepared: PreparedCompaction,
     ) -> Result<bool, CompactionError> {
-        let _publication = self.publication.lock().expect("publication lock");
+        let mut publication = self.publication.lock().expect("publication lock");
         let current = self.snapshot(tenant);
-        let Some(superindex) = current
-            .superindex
-            .replace(&prepared.inputs, prepared.outputs)
-        else {
+        let PreparedCompaction {
+            inputs,
+            mut outputs,
+            ..
+        } = prepared;
+        let Some(inputs) = current.superindex.resolve(&inputs) else {
             return Ok(false);
         };
+        let payloads: Vec<Arc<Payload>> = outputs
+            .iter()
+            .map(|m| m.segment().payload().clone())
+            .collect();
+        let mut overlap: Vec<MemoryCharge> = outputs
+            .iter_mut()
+            .filter_map(|m| m.overlap.take())
+            .collect();
+        let Some(superindex) = current.superindex.replace(&inputs, outputs) else {
+            return Ok(false);
+        };
+        let placed: Vec<Segment> = superindex
+            .segments()
+            .iter()
+            .filter(|s| payloads.iter().any(|p| Arc::ptr_eq(p, s.payload())))
+            .cloned()
+            .collect();
+        let funded = |index: &Superindex, segments: &[Segment]| -> u64 {
+            segments
+                .iter()
+                .map(|s| s.memory_charge_bytes() + index.slack(s))
+                .sum()
+        };
+        if funded(&superindex, &placed) > funded(&current.superindex, &inputs) {
+            return Ok(false);
+        }
+        let charged = !payloads.is_empty()
+            && payloads.iter().all(|p| p.is_charged())
+            && inputs.iter().all(|s| s.payload().is_charged());
+        if charged {
+            // Every check runs before a charge moves: the overlap the compaction holds takes the
+            // inputs, and their managed charges and the slack fund the new segments.
+            let replaced: u64 = inputs.iter().map(Segment::memory_charge_bytes).sum();
+            let pooled = payloads
+                .iter()
+                .map(|p| p.memory_charge_bytes())
+                .sum::<u64>()
+                + overlap.iter().map(MemoryCharge::bytes).sum::<u64>();
+            let slack = publication
+                .slack
+                .get(&tenant)
+                .map_or(0, MemoryCharge::bytes);
+            let needed: u64 = placed.iter().map(Segment::memory_charge_bytes).sum();
+            if pooled < replaced || needed > replaced + slack {
+                return Ok(false);
+            }
+            overlap.extend(payloads.iter().filter_map(|p| p.take_charge()));
+            let mut overlap = merge_charges(overlap)?.ok_or(MemoryError::Unaccounted)?;
+            let mut managed = publication
+                .slack
+                .remove(&tenant)
+                .into_iter()
+                .collect::<Vec<_>>();
+            for input in &inputs {
+                let moved = overlap.split(input.memory_charge_bytes(), MemoryClass::Superindex)?;
+                managed.extend(input.payload().swap_charge(moved));
+            }
+            drop(overlap);
+            let mut managed = merge_charges(managed)?.ok_or(MemoryError::Unaccounted)?;
+            for segment in &placed {
+                let funded =
+                    managed.split(segment.memory_charge_bytes(), MemoryClass::Superindex)?;
+                segment.payload().swap_charge(funded);
+            }
+            publication.slack.insert(tenant, managed);
+        } else {
+            // Uncharged new segments, or uncharged inputs: no funding moves, and the new
+            // segments keep no charge. Charged inputs stay charged until they are dropped.
+            for payload in &payloads {
+                drop(payload.take_charge());
+            }
+        }
         let next = SearchSnapshot {
             desired: current.desired.clone(),
             builds: current.builds.clone(),
@@ -456,6 +538,7 @@ impl ShardRegistry {
             symbols: current.symbols,
             bytes: current.bytes,
         };
+        publication.settle(tenant, &next)?;
         self.replace(tenant, next);
         Ok(true)
     }
@@ -509,6 +592,151 @@ impl SearchSnapshot {
             bytes,
         }
     }
+}
+
+/// Desired sets staged against a registry's snapshots; see [`ShardRegistry::stage_desired`].
+pub struct StagedDesired {
+    base: BTreeMap<TenantId, Arc<SearchSnapshot>>,
+    next: BTreeMap<TenantId, Arc<SearchSnapshot>>,
+}
+
+impl StagedDesired {
+    /// Stages the tenant's full desired set; see [`ShardRegistry::set_desired`].
+    pub fn set_desired(
+        &mut self,
+        tenant: TenantId,
+        revision: PlacementSnapshotRevision,
+        placements: Vec<Placement>,
+    ) -> Result<Vec<InstallToken>, RegistryError> {
+        let (next, tokens) = desired(&self.snapshot(tenant), tenant, revision, placements)?;
+        self.next.insert(tenant, Arc::new(next));
+        Ok(tokens)
+    }
+
+    /// The tenant's staged snapshot, or the one it was staged from.
+    pub fn snapshot(&self, tenant: TenantId) -> Arc<SearchSnapshot> {
+        self.next
+            .get(&tenant)
+            .or_else(|| self.base.get(&tenant))
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+
+/// The tenant's next snapshot for the full desired set `placements` at `revision`, and the
+/// tokens that install its shards. Loaded shards stay while their placement keeps the same
+/// artifact; the others are removed. A full desired set fences removals even when no readers
+/// remain.
+fn desired(
+    current: &SearchSnapshot,
+    tenant: TenantId,
+    revision: PlacementSnapshotRevision,
+    placements: Vec<Placement>,
+) -> Result<(SearchSnapshot, Vec<InstallToken>), RegistryError> {
+    if placements.len() > MAX_NODE_ASSIGNMENTS {
+        return Err(RegistryError::InvalidPlacement);
+    }
+    let mut desired = BTreeMap::new();
+    let mut builds: BTreeMap<BuildPin, (ContentIdentity, u32, BTreeSet<u32>)> = BTreeMap::new();
+    for p in placements {
+        let a = &p.artifact;
+        if a.content().tenant_id != tenant
+            || a.kind() != ArtifactKind::Shard
+            || desired.contains_key(&a.id())
+        {
+            return Err(RegistryError::InvalidPlacement);
+        }
+        let part = a.partition().ok_or(RegistryError::InvalidPlacement)?;
+        let build = builds
+            .entry(BuildPin::from(a.content()))
+            .or_insert_with(|| (a.content().clone(), part.count(), BTreeSet::new()));
+        if build.0 != *a.content() || build.1 != part.count() || !build.2.insert(part.ordinal()) {
+            return Err(RegistryError::InvalidPlacement);
+        }
+        desired.insert(a.id(), p);
+    }
+    if builds
+        .values()
+        .any(|(_, n, parts)| parts.len() != *n as usize)
+    {
+        return Err(RegistryError::InvalidPlacement);
+    }
+    if current.revision().is_some_and(|v| revision <= v) {
+        return Err(RegistryError::StaleRevision);
+    }
+    for (id, p) in &desired {
+        if current.desired().get(id).is_some_and(|old| {
+            p.assignment_revision < old.assignment_revision
+                || (p.assignment_revision == old.assignment_revision && p.artifact != old.artifact)
+        }) {
+            return Err(RegistryError::StaleRevision);
+        }
+    }
+    // Loaded shards stay while their placement keeps the same artifact.
+    let kept = |s: &LoadedShard| {
+        desired
+            .get(&s.reference().id())
+            .is_some_and(|p| &p.artifact == s.reference())
+    };
+    let mut next_builds = BTreeMap::new();
+    let mut removed = vec![];
+    for (pin, build) in &current.builds {
+        if build.parts.iter().flatten().all(kept) {
+            next_builds.insert(*pin, build.clone());
+            continue;
+        }
+        let mut parts = build.parts.clone();
+        for slot in &mut parts {
+            if slot.as_ref().is_some_and(|s| !kept(s)) {
+                removed.push(slot.take().expect("loaded shard").ordinal);
+            }
+        }
+        if parts.iter().any(Option::is_some) {
+            next_builds.insert(
+                *pin,
+                Arc::new(Build {
+                    parts,
+                    active: None,
+                }),
+            );
+        }
+    }
+    let mut superindex = current.superindex.clone();
+    superindex.remove_all(&removed)?;
+    if next_builds.is_empty() {
+        superindex = Superindex::default();
+    }
+    densify(&mut next_builds, &mut superindex);
+    let tokens = desired
+        .values()
+        .map(|p| InstallToken {
+            tenant,
+            snapshot_revision: revision,
+            artifact: p.artifact.clone(),
+            assignment_revision: p.assignment_revision,
+        })
+        .collect();
+    let next = SearchSnapshot::new(
+        Arc::new(Desired {
+            revision: Some(revision),
+            placements: desired,
+        }),
+        next_builds,
+        superindex,
+    );
+    Ok((next, tokens))
+}
+
+/// One charge holding the bytes of `charges`, which belong to one budget; none for none.
+fn merge_charges(charges: Vec<MemoryCharge>) -> Result<Option<MemoryCharge>, MemoryError> {
+    let mut charges = charges.into_iter();
+    let Some(mut first) = charges.next() else {
+        return Ok(None);
+    };
+    for charge in charges {
+        first.absorb(charge)?;
+    }
+    Ok(Some(first))
 }
 
 /// A superindex compaction: a merge of some segments, or a rewrite of one segment without its
@@ -587,7 +815,14 @@ fn publish(
     let mut removed = vec![];
     let mut segments = Vec::with_capacity(staged.len());
     let mut placed = Vec::with_capacity(staged.len());
-    for (slot, id, PreparedShard { reader, segment }) in staged {
+    for (
+        slot,
+        id,
+        PreparedShard {
+            reader, segment, ..
+        },
+    ) in staged
+    {
         let build = touched.entry(slot.build).or_insert_with(|| {
             current.builds.get(&slot.build).map_or_else(
                 || Build {

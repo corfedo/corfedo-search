@@ -282,8 +282,7 @@ pub fn build_repository(
 
 /// Sets the node's memory headroom so that loads may use `managed` bytes.
 pub fn managing(config: &mut SearchConfig, managed: u64) {
-    config.memory_headroom_bytes =
-        Some(config.max_memory_bytes - config.compaction_reserve() - managed);
+    config.memory_headroom_bytes = Some(config.max_memory_bytes - config.overlap_pool() - managed);
     assert_eq!(config.managed_memory_bytes(), managed);
 }
 

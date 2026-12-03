@@ -7,12 +7,15 @@ use crate::plan::{
     requirement::Requirement,
     sets::{Bitmap, Candidates},
 };
-use corfedo_model::{ArtifactId, MemoryCharge, MemoryClass, MemoryError, WorkMeter};
+use corfedo_model::{ArtifactId, MemoryBudget, MemoryCharge, MemoryClass, MemoryError, WorkMeter};
 use corfedo_shard::{
     KeyRange, PostingIndex, PostingLayout, PostingList, PostingSizes, SEGMENT_BLOCK_KEYS,
     SHORT_ORDINALS, ShardReader,
 };
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+};
 
 mod merge;
 use merge::Merger;
@@ -30,12 +33,14 @@ const FAMILIES: usize = 4;
 /// live shards.
 const DEAD: u32 = u32::MAX;
 
-/// A segment's keys over its local ordinals and their charge. A payload is immutable: snapshots
-/// share it, each with its own global ordinals for its local ones.
+/// A segment's keys over its local ordinals and their charge. The keys are immutable: snapshots
+/// share them, each with its own global ordinals for its local ones. The charge moves between
+/// managed memory, while the payload is in a tenant's current superindex, and the overlap pool,
+/// while it is prepared or replaced.
 #[derive(Debug)]
 pub struct Payload {
     keys: Keys,
-    charge: Option<MemoryCharge>,
+    charge: Mutex<Option<MemoryCharge>>,
 }
 
 /// A segment of one snapshot: a payload and the global ordinal of each of its local ordinals.
@@ -116,8 +121,25 @@ impl Payload {
 
     fn with_charge(mut self, mut charge: MemoryCharge) -> Result<Self, MemoryError> {
         charge.shrink(self.memory_charge_bytes())?;
-        self.charge = Some(charge);
+        // Without locking: a platform whose mutex is boxed (macOS) allocates it at the first lock.
+        *self.charge.get_mut().expect("payload charge") = Some(charge);
         Ok(self)
+    }
+
+    /// Whether the payload is charged to a budget.
+    pub(crate) fn is_charged(&self) -> bool {
+        self.charge.lock().expect("payload charge").is_some()
+    }
+
+    /// Replaces the payload's charge, which must hold its bytes, and returns the previous one.
+    pub(crate) fn swap_charge(&self, charge: MemoryCharge) -> Option<MemoryCharge> {
+        debug_assert_eq!(charge.bytes(), self.memory_charge_bytes());
+        self.charge.lock().expect("payload charge").replace(charge)
+    }
+
+    /// Takes the payload's charge.
+    pub(crate) fn take_charge(&self) -> Option<MemoryCharge> {
+        self.charge.lock().expect("payload charge").take()
     }
 
     fn encoded(universe: u32, families: [Box<[u8]>; FAMILIES]) -> Self {
@@ -129,7 +151,7 @@ impl Payload {
         });
         Self {
             keys: Keys::Encoded { families, layouts },
-            charge: None,
+            charge: Mutex::new(None),
         }
     }
 
@@ -164,7 +186,7 @@ impl Segment {
         let languages = reader.language_keys().into_boxed_slice();
         let mut payload = Payload {
             keys: Keys::Shard { reader, languages },
-            charge: None,
+            charge: Mutex::new(None),
         };
         if let Some(charge) = charge(payload.memory_charge_bytes())? {
             payload = payload.with_charge(charge)?;
@@ -417,13 +439,16 @@ impl ShardSet {
 #[derive(Debug)]
 pub struct Ordinals {
     slots: Box<[Option<ArtifactId>]>,
+    /// What each live shard declares for its keys ([`ShardReader::superindex_bytes`]); zero for
+    /// a removed shard.
+    declared: Box<[u64]>,
     live: Bitmap,
 }
 
 impl Ordinals {
     fn bytes_for(n: usize) -> u64 {
         (std::mem::size_of::<Self>()
-            + n * std::mem::size_of::<Option<ArtifactId>>()
+            + n * (std::mem::size_of::<Option<ArtifactId>>() + std::mem::size_of::<u64>())
             + n.div_ceil(64) * 8) as u64
     }
 }
@@ -434,8 +459,9 @@ pub enum CompactionError {
     /// The merged segment would be larger than what its live shards declare for their keys.
     #[error("merged segment exceeds what its shards declare for their keys")]
     OverBound,
-    /// The new segments and the merge scratch would exceed the compaction reserve.
-    #[error("compaction exceeds the compaction reserve")]
+    /// The merge scratch, the new segments and the inputs they replace would exceed the overlap
+    /// pool's limit.
+    #[error("compaction exceeds the overlap pool")]
     OverReserve,
     #[error(transparent)]
     Memory(#[from] MemoryError),
@@ -450,11 +476,14 @@ impl CompactionError {
 
 /// A segment a merge prepared: its payload and the global ordinals of its shards in the
 /// superindex it was prepared from, whose ordinal table it keeps, so that
-/// [`Superindex::replace`] finds its shards in a later state.
+/// [`Superindex::replace`] finds its shards in a later state. Its payload is charged to the
+/// overlap pool; `overlap` holds what the replaced inputs take there at commit beyond the new
+/// segments.
 #[derive(Debug)]
 pub struct Merged {
     segment: Segment,
     base: Arc<Ordinals>,
+    pub(crate) overlap: Option<MemoryCharge>,
 }
 
 impl Merged {
@@ -478,6 +507,7 @@ impl Default for Superindex {
         Self {
             ordinals: Arc::new(Ordinals {
                 slots: Box::new([]),
+                declared: Box::new([]),
                 live: Bitmap::new(0),
             }),
             segments: Vec::new(),
@@ -485,12 +515,32 @@ impl Default for Superindex {
     }
 }
 
-impl Superindex {
-    fn reserve(&self, bytes: u64, class: MemoryClass) -> Result<Option<MemoryCharge>, MemoryError> {
-        let charge = self.segments.iter().find_map(|s| s.payload.charge.as_ref());
-        charge.map(|c| c.reserve_sibling(bytes, class)).transpose()
+/// Where a compaction charges its scratch and new segments: the overlap pool, of which it holds
+/// at most `limit` bytes. Without a budget nothing is charged.
+#[derive(Clone, Debug)]
+pub struct Overlap {
+    pub budget: Option<MemoryBudget>,
+    pub limit: u64,
+}
+
+impl Overlap {
+    /// No budget and no limit.
+    pub fn unlimited() -> Self {
+        Self {
+            budget: None,
+            limit: u64::MAX,
+        }
     }
 
+    fn reserve(&self, bytes: u64, class: MemoryClass) -> Result<Option<MemoryCharge>, MemoryError> {
+        self.budget
+            .as_ref()
+            .map(|b| b.reserve(bytes, class))
+            .transpose()
+    }
+}
+
+impl Superindex {
     pub fn insert(&mut self, id: ArtifactId, segment: Segment) -> Result<u32, MemoryError> {
         Ok(self.insert_all(vec![(id, segment)])?[0])
     }
@@ -524,11 +574,14 @@ impl Superindex {
         u32::try_from(end).map_err(|_| MemoryError::Capacity)?;
         let mut slots = Vec::with_capacity(end);
         slots.extend_from_slice(&self.ordinals.slots);
+        let mut declared = Vec::with_capacity(end);
+        declared.extend_from_slice(&self.ordinals.declared);
         let mut live = Bitmap::new(end as u32);
         live.words[..self.ordinals.live.words.len()].copy_from_slice(&self.ordinals.live.words);
         if !removed.is_empty() {
             for &ordinal in &removed {
                 slots[ordinal as usize] = None;
+                declared[ordinal as usize] = 0;
                 live.set(ordinal, false);
             }
             // A segment without live shards only holds memory.
@@ -538,6 +591,7 @@ impl Superindex {
         let mut ordinals = Vec::with_capacity(inserted.len());
         for (ordinal, (id, mut segment)) in (start as u32..).zip(inserted) {
             slots.push(Some(id));
+            declared.push(segment.merge_bytes());
             live.set(ordinal, true);
             segment.globals = Globals::Single(ordinal);
             self.segments.push(segment);
@@ -545,6 +599,7 @@ impl Superindex {
         }
         self.ordinals = Arc::new(Ordinals {
             slots: slots.into(),
+            declared: declared.into(),
             live,
         });
         Ok(ordinals)
@@ -572,10 +627,12 @@ impl Superindex {
         }
         let mut remap = vec![None; universe];
         let mut slots = Vec::with_capacity(live);
+        let mut declared = Vec::with_capacity(live);
         for (ordinal, id) in self.ordinals.slots.iter().enumerate() {
             if let Some(id) = id {
                 remap[ordinal] = Some(slots.len() as u32);
                 slots.push(Some(*id));
+                declared.push(self.ordinals.declared[ordinal]);
             }
         }
         let mut bits = Bitmap::new(live as u32);
@@ -591,6 +648,7 @@ impl Superindex {
         }
         self.ordinals = Arc::new(Ordinals {
             slots: slots.into(),
+            declared: declared.into(),
             live: bits,
         });
         Some(remap)
@@ -731,6 +789,29 @@ impl Superindex {
         self.ordinals.live.contains(ordinal)
     }
 
+    /// What the live shards of `segment` declare for their keys.
+    pub fn live_declared(&self, segment: &Segment) -> u64 {
+        segment
+            .globals
+            .as_slice()
+            .iter()
+            .filter(|o| self.is_live(**o))
+            .map(|o| self.ordinals.declared[*o as usize])
+            .sum()
+    }
+
+    /// What the live shards of `segment` declare beyond the bytes its payload is charged: the
+    /// slack that keeps their declared share funded until a merge needs it.
+    pub fn slack(&self, segment: &Segment) -> u64 {
+        self.live_declared(segment)
+            .saturating_sub(segment.memory_charge_bytes())
+    }
+
+    /// The slack of every segment.
+    pub fn slack_bytes(&self) -> u64 {
+        self.segments.iter().map(|s| self.slack(s)).sum()
+    }
+
     /// Live shards of `segment`.
     pub fn live_shards(&self, segment: &Segment) -> usize {
         segment
@@ -743,15 +824,17 @@ impl Superindex {
 
     /// Merges `inputs`, segments of this superindex, into one segment over their live shards
     /// on up to `threads` threads, or none when no shard is live. Its local ordinals follow the
-    /// shards' global ordinals. The merge scratch is reserved before it is allocated; a sizing
-    /// pass computes the exact encoded sizes, the new segment is reserved, and the writing pass
-    /// fills buffers of exactly the measured sizes. The new segment must stay within `bound`
-    /// bytes, and the reservations within `reserve`; the inputs stay charged to their owners.
+    /// shards' global ordinals. The merge scratch is reserved in `overlap` before it is
+    /// allocated; a sizing pass computes the exact encoded sizes; the overlap pool is reserved up
+    /// to the larger of the scratch and new segment and the inputs' bytes, which the inputs take
+    /// there once replaced; the writing pass fills buffers of exactly the measured sizes. The new
+    /// segment must stay within `bound` bytes, and the reservations within the overlap limit; the
+    /// inputs stay charged to their owners.
     pub fn merge(
         &self,
         inputs: &[Segment],
         bound: u64,
-        reserve: u64,
+        overlap: &Overlap,
         threads: usize,
     ) -> Result<Option<Merged>, CompactionError> {
         let live: usize = inputs.iter().map(|s| self.live_shards(s)).sum();
@@ -759,11 +842,11 @@ impl Superindex {
             return Ok(None);
         }
         let locals: usize = inputs.iter().map(|s| s.globals.as_slice().len()).sum();
-        let (plan, scratch) = self.merge_scratch(inputs, threads, reserve);
-        if scratch > reserve {
+        let (plan, scratch) = self.merge_scratch(inputs, threads, overlap.limit);
+        if scratch > overlap.limit {
             return Err(CompactionError::OverReserve);
         }
-        let reservation = self.reserve(scratch, MemoryClass::Loading)?;
+        let reservation = overlap.reserve(scratch, MemoryClass::Loading)?;
         let mut ordinals: Vec<u32> = Vec::with_capacity(live);
         ordinals.extend(
             inputs
@@ -801,8 +884,10 @@ impl Superindex {
         let payload_bytes = PAYLOAD_FIXED_BYTES + family_bytes;
         // The payload and the counts of its `Arc`, one allocation.
         let output = payload_bytes + 2 * size_of::<usize>() as u64;
-        check(payload_bytes, bound, scratch + output, reserve)?;
-        let mut charge = self.reserve(output, MemoryClass::Loading)?;
+        let replaced: u64 = inputs.iter().map(Segment::memory_charge_bytes).sum();
+        let reserved = (scratch + output).max(replaced);
+        check(payload_bytes, bound, reserved, overlap.limit)?;
+        let mut charge = overlap.reserve(reserved - scratch, MemoryClass::Loading)?;
         #[cfg(feature = "allocation-profile")]
         let started = std::time::Instant::now();
         let families: [Box<[u8]>; FAMILIES] =
@@ -820,13 +905,22 @@ impl Superindex {
             payload: Arc::new(payload),
             globals: Globals::Many(Arc::from(&ordinals[..])),
         };
-        // The scratch is released before the remaining reservations.
+        // The scratch is released before the reservation shrinks to what the inputs take beyond
+        // the new segment.
         drop(merger);
         drop((ordinals, remap, offsets));
-        drop((reservation, charge));
+        let overlap = match (charge, reservation) {
+            (Some(mut charge), Some(reservation)) => {
+                charge.absorb(reservation)?;
+                charge.shrink(replaced.saturating_sub(payload_bytes))?;
+                Some(charge)
+            }
+            _ => None,
+        };
         Ok(Some(Merged {
             segment,
             base: self.ordinals.clone(),
+            overlap,
         }))
     }
 
@@ -851,23 +945,25 @@ impl Superindex {
 
     /// What [`Self::merge`] of `inputs`, segments of this superindex, on up to `threads`
     /// threads within `reserve` reserves at most: its scratch and a new segment of the inputs'
-    /// [`Segment::merge_bytes`].
+    /// [`Segment::merge_bytes`], or the inputs' bytes when they are more.
     pub fn merge_reservation_bytes(&self, inputs: &[Segment], threads: usize, reserve: u64) -> u64 {
         let (_, scratch) = self.merge_scratch(inputs, threads, reserve);
         let keys: u64 = inputs.iter().map(Segment::merge_bytes).sum();
-        scratch + PAYLOAD_FIXED_BYTES + keys + 2 * size_of::<usize>() as u64
+        let replaced: u64 = inputs.iter().map(Segment::memory_charge_bytes).sum();
+        (scratch + PAYLOAD_FIXED_BYTES + keys + 2 * size_of::<usize>() as u64).max(replaced)
     }
 
     /// The one-shard segments of `segment`'s live shards, reading their keys from their readers;
     /// `reader` gives the reader of every live ordinal. They replace the segment when a rewrite
-    /// of it is refused. The reservation covers each segment's payload and language keys, at most
-    /// its language table, and the language key list of one shard while it is sorted; it must
-    /// stay within `reserve`.
+    /// of it is refused. The reservation in `overlap` covers each segment's payload and language
+    /// keys, at most its language table, and the language key list of one shard while it is
+    /// sorted, and at least the bytes of `segment`, which it takes there once replaced; it must
+    /// stay within the overlap limit.
     pub fn singles<'a>(
         &self,
         segment: &Segment,
         reader: impl Fn(u32) -> Option<&'a Arc<ShardReader>>,
-        reserve: u64,
+        overlap: &Overlap,
     ) -> Result<Vec<Merged>, CompactionError> {
         let live = || {
             segment
@@ -883,14 +979,16 @@ impl Superindex {
             (n + 1, max.max(bytes), sum + bytes)
         });
         let arc = 2 * std::mem::size_of::<usize>() as u64;
-        let reserved = (count * std::mem::size_of::<Merged>()) as u64
+        let replaced = segment.memory_charge_bytes();
+        let reserved = ((count * std::mem::size_of::<Merged>()) as u64
             + key_list
             + count as u64 * (PAYLOAD_FIXED_BYTES + arc)
-            + keys;
-        if reserved > reserve {
+            + keys)
+            .max(replaced);
+        if reserved > overlap.limit {
             return Err(CompactionError::OverReserve);
         }
-        let mut reservation = self.reserve(reserved, MemoryClass::Loading)?;
+        let mut reservation = overlap.reserve(reserved, MemoryClass::Loading)?;
         let mut singles = Vec::with_capacity(count);
         for (ordinal, reader) in live() {
             let mut single = Segment::single_with(reader.clone(), |bytes| {
@@ -903,20 +1001,36 @@ impl Superindex {
             singles.push(Merged {
                 segment: single,
                 base: self.ordinals.clone(),
+                overlap: None,
             });
+        }
+        // What the replaced segment takes beyond the new ones stays with the first of them.
+        if let Some(mut rest) = reservation {
+            let taken: u64 = singles
+                .iter()
+                .map(|m| m.segment.memory_charge_bytes())
+                .sum();
+            rest.shrink(replaced.saturating_sub(taken))?;
+            if let Some(first) = singles.first_mut() {
+                first.overlap = Some(rest);
+            }
         }
         Ok(singles)
     }
 
     /// This superindex with `inputs` replaced by `outputs`, at the first input's place, or none
-    /// when an input is no longer present. The outputs' shards take their ordinals in this
+    /// when an input is no longer present or appears twice. The outputs' shards take their ordinals in this
     /// superindex, found through the inputs' shards; a shard removed since the outputs were
     /// prepared keeps its postings in them and stays masked, or is `u32::MAX` once renumbered.
     /// An output without live shards is left out.
     pub fn replace(&self, inputs: &[Segment], outputs: Vec<Merged>) -> Option<Self> {
         let mut positions = Vec::with_capacity(inputs.len());
         for input in inputs {
-            positions.push(self.segments.iter().position(|s| s.same_payload(input))?);
+            let position = self.segments.iter().position(|s| s.same_payload(input))?;
+            if positions.contains(&position) {
+                return None;
+            }
+            positions.push(position);
         }
         let first = *positions.iter().min()?;
         let current: BTreeMap<ArtifactId, u32> = positions
@@ -926,7 +1040,10 @@ impl Superindex {
             .map(|o| (self.ordinals.slots[o as usize].expect("live shard"), o))
             .collect();
         let mut placed = Vec::with_capacity(outputs.len());
-        for Merged { mut segment, base } in outputs {
+        for Merged {
+            mut segment, base, ..
+        } in outputs
+        {
             if !Arc::ptr_eq(&base, &self.ordinals) {
                 let ordinal = |o: &u32| {
                     base.slots

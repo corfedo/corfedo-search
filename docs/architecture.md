@@ -54,8 +54,11 @@ durable outbox; Control validates the build and decides whether to serve it.
 verifies its size and hash, maps it read-only and opens a reader. When every partition of a build is loaded, the
 node publishes the build into its tenant's registry snapshot. `corfedo-search` adds each shard to the tenant's
 superindex (inverted segments of content quadgrams and tails, symbol-name trigrams and language keys that point
-to shards) as a one-shard segment that compaction later merges, and `corfedo-discovery` rebuilds the tenant's
-module index from the partition 0 module records. The node reports the placement `READY`. See [node
+to shards) as a one-shard segment that reads its keys from the shard, and `corfedo-discovery` rebuilds the
+tenant's module index from the partition 0 module records. A background compactor merges the segments; each merge
+runs in a separate overlap pool of memory and is funded at commit by the segments it replaces and the superindex
+share their shards declare, so a compaction needs no free managed memory. An assignment's desired sets are
+staged against the serving registry and committed together. The node reports the placement `READY`. See [node
 lifecycle](protocol/node-lifecycle.md).
 
 **5. Query.** A platform Gateway calls the node with a resolved read scope, the exact build pins of the

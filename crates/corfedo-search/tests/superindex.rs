@@ -502,11 +502,15 @@ fn a_merge_applies_onto_shards_installed_and_removed_meanwhile() {
             .unwrap();
     }
     let first = base.segments()[..4].to_vec();
-    let merged = base.merge(&first, u64::MAX, u64::MAX, 1).unwrap();
+    let merged = base
+        .merge(&first, u64::MAX, &Overlap::unlimited(), 1)
+        .unwrap();
     let base = base.replace(&first, merged.into_iter().collect()).unwrap();
     // The merged segment of shards 0–3 and the one-shard segments of shards 4 and 5.
     let inputs = base.segments()[..3].to_vec();
-    let merged = base.merge(&inputs, u64::MAX, u64::MAX, 1).unwrap();
+    let merged = base
+        .merge(&inputs, u64::MAX, &Overlap::unlimited(), 1)
+        .unwrap();
     let mut current = base.clone();
     for f in &fixtures[9..] {
         current
@@ -543,7 +547,12 @@ fn a_merge_whose_input_was_dropped_or_replaced_is_not_applied() {
             .unwrap();
     }
     let (first, second) = (base.segments()[0].clone(), base.segments()[1].clone());
-    let rewritten = base.merge(std::slice::from_ref(&first), u64::MAX, u64::MAX, 1);
+    let rewritten = base.merge(
+        std::slice::from_ref(&first),
+        u64::MAX,
+        &Overlap::unlimited(),
+        1,
+    );
     let current = base
         .replace(
             std::slice::from_ref(&first),
@@ -552,7 +561,9 @@ fn a_merge_whose_input_was_dropped_or_replaced_is_not_applied() {
         .unwrap();
     // A merge prepared from `base` would hold the first shard twice in `current`.
     let inputs = vec![first, second];
-    let merged = base.merge(&inputs, u64::MAX, u64::MAX, 1).unwrap();
+    let merged = base
+        .merge(&inputs, u64::MAX, &Overlap::unlimited(), 1)
+        .unwrap();
     assert!(
         current
             .replace(&inputs, merged.into_iter().collect())
@@ -561,7 +572,9 @@ fn a_merge_whose_input_was_dropped_or_replaced_is_not_applied() {
     // The second shard's removal drops its one-shard segment, an input.
     let mut current = base.clone();
     current.remove(1).unwrap();
-    let merged = base.merge(&inputs, u64::MAX, u64::MAX, 1).unwrap();
+    let merged = base
+        .merge(&inputs, u64::MAX, &Overlap::unlimited(), 1)
+        .unwrap();
     assert!(
         current
             .replace(&inputs, merged.into_iter().collect())
@@ -579,7 +592,9 @@ fn renumbering_keeps_payloads_and_old_snapshots_and_bounds_the_universe() {
             .unwrap();
     }
     let all = index.segments().to_vec();
-    let merged = index.merge(&all[..60], u64::MAX, u64::MAX, 1).unwrap();
+    let merged = index
+        .merge(&all[..60], u64::MAX, &Overlap::unlimited(), 1)
+        .unwrap();
     index = index
         .replace(&all[..60], merged.into_iter().collect())
         .unwrap();
@@ -665,13 +680,17 @@ fn a_merge_prepared_before_removals_and_a_renumbering_commits_exact_candidates()
             .unwrap();
     }
     let all = base.segments().to_vec();
-    let merged = base.merge(&all[..100], u64::MAX, u64::MAX, 1).unwrap();
+    let merged = base
+        .merge(&all[..100], u64::MAX, &Overlap::unlimited(), 1)
+        .unwrap();
     let base = base
         .replace(&all[..100], merged.into_iter().collect())
         .unwrap();
     // A merge of the merged segment and shards 100–109, prepared before the removals.
     let inputs = base.segments()[..11].to_vec();
-    let prepared = base.merge(&inputs, u64::MAX, u64::MAX, 2).unwrap();
+    let prepared = base
+        .merge(&inputs, u64::MAX, &Overlap::unlimited(), 2)
+        .unwrap();
     let mut current = base.clone();
     for ordinal in (0..80).chain(130..140) {
         current.remove(ordinal).unwrap();
@@ -690,6 +709,14 @@ fn a_merge_prepared_before_removals_and_a_renumbering_commits_exact_candidates()
             vec![f.reference.id()]
         };
         assert_eq!(unique_candidates(&replaced, i), expected, "{i}");
+    }
+}
+
+/// An overlap pool of `limit` bytes that charges nothing.
+fn limited(limit: u64) -> Overlap {
+    Overlap {
+        budget: None,
+        limit,
     }
 }
 
@@ -713,19 +740,25 @@ fn a_merge_is_refused_above_its_bound_or_the_reserve() {
     }
     let inputs = index.segments().to_vec();
     let merged = index
-        .merge(&inputs, u64::MAX, u64::MAX, 1)
+        .merge(&inputs, u64::MAX, &Overlap::unlimited(), 1)
         .unwrap()
         .unwrap();
     let bytes = merged.segment().memory_charge_bytes();
     assert_eq!(
-        index.merge(&inputs, bytes - 1, u64::MAX, 1).unwrap_err(),
+        index
+            .merge(&inputs, bytes - 1, &Overlap::unlimited(), 1)
+            .unwrap_err(),
         CompactionError::OverBound
     );
     assert_eq!(
-        index.merge(&inputs, bytes, bytes, 1).unwrap_err(),
+        index.merge(&inputs, bytes, &limited(bytes), 1).unwrap_err(),
         CompactionError::OverReserve
     );
-    assert!(index.merge(&inputs, bytes, u64::MAX, 1).is_ok());
+    assert!(
+        index
+            .merge(&inputs, bytes, &Overlap::unlimited(), 1)
+            .is_ok()
+    );
 }
 
 #[test]
@@ -784,9 +817,14 @@ fn a_refused_rewrite_falls_back_to_one_shard_segments() {
         .filter(|s| (0..3).any(|i| s.shard_ordinals() == [ordinal(i)]))
         .cloned()
         .collect();
-    let merged = ShardRegistry::prepare_compaction(&base, Compaction::Merge(inputs), u64::MAX, 1)
-        .unwrap()
-        .unwrap();
+    let merged = ShardRegistry::prepare_compaction(
+        &base,
+        Compaction::Merge(inputs),
+        &Overlap::unlimited(),
+        1,
+    )
+    .unwrap()
+    .unwrap();
     assert!(registry.commit_compaction(tenant(), merged).unwrap());
     // Shard 0 leaves the merged segment; a reserve that the one-shard segments of shards 1 and 2
     // fit but the rewrite's scratch does not.
@@ -809,10 +847,17 @@ fn a_refused_rewrite_falls_back_to_one_shard_segments() {
             .map(|&i| fixtures[i].reader.one_shard_key_list_bytes())
             .max()
             .unwrap();
-    let prepared =
-        ShardRegistry::prepare_compaction(&base, Compaction::Rewrite(partial), singles, 1)
-            .unwrap()
-            .unwrap();
+    // The reservation also covers the replaced segment, which takes the overlap pool once
+    // replaced.
+    let reserve = singles.max(partial.memory_charge_bytes());
+    let prepared = ShardRegistry::prepare_compaction(
+        &base,
+        Compaction::Rewrite(partial),
+        &limited(reserve),
+        1,
+    )
+    .unwrap()
+    .unwrap();
     assert!(prepared.fallback());
     assert!(registry.commit_compaction(tenant(), prepared).unwrap());
     let index = registry.snapshot(tenant()).superindex().clone();
@@ -933,10 +978,13 @@ fn compactions_and_merges_on_several_threads_equal_one_thread() {
         assert_eq!(many.segments()[0], one.segments()[0], "{threads} threads");
     }
     for inputs in [&index.segments()[..40], &index.segments()[5..12]] {
-        let one = index.merge(inputs, u64::MAX, u64::MAX, 1).unwrap().unwrap();
+        let one = index
+            .merge(inputs, u64::MAX, &Overlap::unlimited(), 1)
+            .unwrap()
+            .unwrap();
         for threads in [2, 5, 16] {
             let many = index
-                .merge(inputs, u64::MAX, u64::MAX, threads)
+                .merge(inputs, u64::MAX, &Overlap::unlimited(), threads)
                 .unwrap()
                 .unwrap();
             assert_eq!(
@@ -956,11 +1004,11 @@ fn compactions_and_merges_on_several_threads_equal_one_thread() {
     }
     let segments = grown.segments().to_vec();
     let one = grown
-        .merge(&segments, u64::MAX, u64::MAX, 1)
+        .merge(&segments, u64::MAX, &Overlap::unlimited(), 1)
         .unwrap()
         .unwrap();
     let many = grown
-        .merge(&segments, u64::MAX, u64::MAX, 6)
+        .merge(&segments, u64::MAX, &Overlap::unlimited(), 6)
         .unwrap()
         .unwrap();
     assert_eq!(many.segment(), one.segment());
@@ -986,9 +1034,14 @@ fn removals_renumber_loaded_shards_and_a_prepared_merge_still_commits() {
         .cloned()
         .collect();
     assert_eq!(inputs.len(), 20);
-    let prepared = ShardRegistry::prepare_compaction(&base, Compaction::Merge(inputs), u64::MAX, 2)
-        .unwrap()
-        .unwrap();
+    let prepared = ShardRegistry::prepare_compaction(
+        &base,
+        Compaction::Merge(inputs),
+        &Overlap::unlimited(),
+        2,
+    )
+    .unwrap()
+    .unwrap();
     // Keeping 60 of 140 shards leaves more removed ordinals than live ones.
     engine
         .registry()
@@ -1073,10 +1126,14 @@ fn a_selection_made_before_a_renumbering_merges_the_current_ordinals() {
         .unwrap();
     let base = engine.registry().snapshot(tenant());
     assert_eq!(base.superindex().ordinal_universe(), 2);
-    let prepared =
-        ShardRegistry::prepare_compaction(&base, Compaction::Rewrite(selected), u64::MAX, 1)
-            .unwrap()
-            .unwrap();
+    let prepared = ShardRegistry::prepare_compaction(
+        &base,
+        Compaction::Rewrite(selected),
+        &Overlap::unlimited(),
+        1,
+    )
+    .unwrap()
+    .unwrap();
     assert!(
         engine
             .registry()

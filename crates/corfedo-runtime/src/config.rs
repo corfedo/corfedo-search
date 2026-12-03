@@ -250,18 +250,20 @@ impl SearchConfig {
             .unwrap_or(self.max_memory_bytes / 3)
     }
 
-    /// Memory superindex compaction may use beside loaded data: 1/32 of `max_memory_bytes`.
-    /// Loads never use it, so a node whose loads fill their budget can still compact.
-    pub fn compaction_reserve(&self) -> u64 {
-        self.max_memory_bytes / 32
+    /// The overlap pool: memory superindex compactions use beside managed memory, 1/10 of
+    /// `max_memory_bytes`. It holds a compaction's scratch and new segments while they are
+    /// prepared, and the segments a compaction replaced while old snapshots hold them. Loads never
+    /// use it, so a node whose loads fill managed memory can still compact.
+    pub fn overlap_pool(&self) -> u64 {
+        self.max_memory_bytes / 10
     }
 
     /// The memory loads may use, which the node registers: `max_memory_bytes` less the
-    /// headroom and the compaction reserve.
+    /// headroom and the overlap pool.
     pub fn managed_memory_bytes(&self) -> u64 {
         self.max_memory_bytes
             .saturating_sub(self.memory_headroom())
-            .saturating_sub(self.compaction_reserve())
+            .saturating_sub(self.overlap_pool())
     }
 
     pub fn validate(&self) -> Result<()> {

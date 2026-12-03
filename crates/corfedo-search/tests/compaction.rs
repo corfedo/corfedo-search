@@ -7,7 +7,7 @@ use corfedo_model::*;
 use corfedo_search::{
     plan::QueryPlan,
     registry::{Placement, PreparedShard, ShardRegistry},
-    superindex::Superindex,
+    superindex::{Overlap, Superindex},
 };
 use std::{
     alloc::{GlobalAlloc, Layout, System},
@@ -82,6 +82,14 @@ fn text(seed: &mut Seed, len: usize) -> String {
         .collect()
 }
 
+/// A merge's overlap pool: `budget`, without a limit of its own.
+fn pool(budget: &MemoryBudget) -> Overlap {
+    Overlap {
+        budget: Some(budget.clone()),
+        limit: u64::MAX,
+    }
+}
+
 /// The smallest free budget at which `index` compacts.
 fn reservation(budget: &MemoryBudget, index: &Superindex) -> u64 {
     let (mut low, mut high) = (0, budget.usage().capacity - budget.usage().used);
@@ -93,7 +101,10 @@ fn reservation(budget: &MemoryBudget, index: &Superindex) -> u64 {
                 MemoryClass::Building,
             )
             .unwrap();
-        if index.merge(index.segments(), u64::MAX, u64::MAX, 1).is_ok() {
+        if index
+            .merge(index.segments(), u64::MAX, &pool(budget), 1)
+            .is_ok()
+        {
             high = free;
         } else {
             low = free + 1;
@@ -182,7 +193,7 @@ fn compaction_allocates_its_exact_reservation_and_retains_the_charged_owners() {
     PEAK.store(base, Relaxed);
     assert!(
         index
-            .merge(index.segments(), u64::MAX, u64::MAX, 1)
+            .merge(index.segments(), u64::MAX, &pool(&budget), 1)
             .is_err()
     );
     assert_eq!(PEAK.load(Relaxed), base, "a refused merge allocated");
@@ -192,7 +203,7 @@ fn compaction_allocates_its_exact_reservation_and_retains_the_charged_owners() {
     PEAK.store(base, Relaxed);
     let grown = GROWN.load(Relaxed);
     let merged = index
-        .merge(index.segments(), u64::MAX, u64::MAX, 1)
+        .merge(index.segments(), u64::MAX, &pool(&budget), 1)
         .unwrap()
         .unwrap();
     let peak = PEAK.load(Relaxed) - base;
@@ -205,6 +216,15 @@ fn compaction_allocates_its_exact_reservation_and_retains_the_charged_owners() {
     // The segment's ordinal table, in one allocation with its `Arc` counts, is bookkeeping
     // outside the budget.
     let table = (arc + 4 * live as u64).next_multiple_of(8);
+    // The reservation is the larger of the scratch and new segment and the inputs' bytes, which
+    // they take in the overlap pool once replaced. Here the new segment is larger than the inputs,
+    // which read their keys from their shards, so the heap reaches the reservation.
+    let replaced: u64 = index
+        .segments()
+        .iter()
+        .map(|s| s.memory_charge_bytes())
+        .sum();
+    assert!(replaced <= charged);
     assert_eq!(
         peak as u64,
         reserved + table,

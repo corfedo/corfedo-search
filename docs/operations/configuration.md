@@ -85,7 +85,7 @@ CORFEDO_STORAGE_SHARED_ROOT=/var/lib/corfedo/storage
 | `CORFEDO_LOADS` | required | Loads that download at once, 1–64. Loads from the node's cache run beside them, up to one per core. |
 | `CORFEDO_TRANSFER_BYTES` | required | Bytes that running downloads may transfer together, from 1 byte to 4 GiB, at most `max_memory_bytes` and `max_disk_bytes`. |
 | `CORFEDO_MAX_MEMORY_BYTES` | required | Memory envelope of the node; see [memory](memory.md). |
-| `CORFEDO_MEMORY_HEADROOM_BYTES` | a third of `max_memory_bytes` | Memory kept for the runtime, queries and the allocator; it must leave loads some memory. |
+| `CORFEDO_MEMORY_HEADROOM_BYTES` | a third of `max_memory_bytes` | Memory kept for the runtime, queries and the allocator. Together with the [overlap pool](memory.md#search-node-envelope), a tenth of `max_memory_bytes`, it must leave loads some memory. |
 | `CORFEDO_MAX_DISK_BYTES` | required | Bytes of the [artifact cache](storage.md#search-node-artifact-cache) under `data_dir`. |
 | `CORFEDO_MAX_ASSIGNMENTS` | required | Shard placements of one snapshot, 1–16384. |
 | `CORFEDO_COMPUTE_SLOTS` | required | Requests and search workers that compute at once, 1–256; see [RPC execution](rpc-and-telemetry.md). |

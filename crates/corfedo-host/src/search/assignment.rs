@@ -1,6 +1,7 @@
 //! Assignment snapshots: validation against the node's durable placement authority, the
 //! authority record written before a snapshot applies, and the snapshot's load tasks and
-//! desired registry published in one step under the node state lock. A refused snapshot keeps the
+//! desired sets, staged against the serving registry and committed in one step under the node
+//! state lock. A refused snapshot keeps the
 //! accepted assignment and the serving view and replaces the recorded refusal, which readiness
 //! reports until a later snapshot is accepted.
 use super::authority::{AUTHORITY_RECORD, Authority};
@@ -11,8 +12,7 @@ use anyhow::{Result, ensure};
 use corfedo_model::*;
 use corfedo_protocol::engine as p;
 use corfedo_runtime::durable;
-use corfedo_search::SearchEngine;
-use corfedo_search::registry::{Placement, ShardRegistry};
+use corfedo_search::registry::{Placement, StagedDesired};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -23,7 +23,8 @@ use std::{
 struct PreparedSnapshot {
     authority: Authority,
     tasks: BTreeMap<Key, Task>,
-    registry: Arc<ShardRegistry>,
+    /// The tenants' desired sets, staged against the serving registry.
+    desired: StagedDesired,
     wanted: BTreeSet<ArtifactId>,
     /// The identities the record keeps only in the snapshot.
     recorded: BTreeSet<ArtifactId>,
@@ -91,7 +92,7 @@ impl Node {
             PreparedSnapshot {
                 authority,
                 tasks,
-                registry,
+                desired,
                 wanted,
                 ..
             },
@@ -120,10 +121,12 @@ impl Node {
         s.authority = authority;
         s.refusal = None;
         s.tasks = tasks;
-        modules::reconcile(&mut s, &registry);
+        // The node state lock orders this commit with installs and compaction commits, so the
+        // staged snapshots are still current.
+        serving.search.registry().commit_desired(desired)?;
+        modules::reconcile(&mut s, serving.search.registry());
         self.publish_serving(&s, |v| {
             v.confirmed = true;
-            v.search = Arc::new(SearchEngine::with_registry(registry));
             v.modules.retain(|tenant, _| s.modules.contains_key(tenant));
         });
         let cached: Vec<_> = s.cache.keys().copied().collect();
@@ -314,9 +317,9 @@ impl Node {
             tasks.insert(key.clone(), kept.unwrap_or_else(|| task(key, vec![])));
         }
 
-        // Set each tenant's desired placements in a fork of the serving registry; a shard already
+        // Stage each tenant's desired placements against the serving registry; a shard already
         // loaded there is installed.
-        let registry = Arc::new(serving.search.registry().fork());
+        let mut registry = serving.search.registry().stage_desired();
         // Removed tenants also need an empty desired set in the new view.
         for (a, _) in previous.search.iter().filter_map(search_entry) {
             tenants.entry(a.content().tenant_id).or_default();
@@ -373,7 +376,7 @@ impl Node {
         Ok(PreparedSnapshot {
             authority,
             tasks,
-            registry,
+            desired: registry,
             wanted,
             recorded,
         })
