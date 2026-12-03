@@ -1,6 +1,6 @@
-//! Superindex compaction allocates within its exact reservation, never grows a buffer and
-//! retains exactly the charged owners. The test binary owns the global allocator, so it
-//! holds a single test.
+//! Superindex compaction allocates within its exact reservation, never grows a buffer, allocates
+//! nothing when its scratch is refused and retains exactly the charged owners. The test binary
+//! owns the global allocator, so it holds a single test.
 mod common;
 use common::*;
 use corfedo_model::*;
@@ -93,7 +93,7 @@ fn reservation(budget: &MemoryBudget, index: &Superindex) -> u64 {
                 MemoryClass::Building,
             )
             .unwrap();
-        if index.compact(u64::MAX, u64::MAX, 1).is_ok() {
+        if index.merge(index.segments(), u64::MAX, u64::MAX, 1).is_ok() {
             high = free;
         } else {
             low = free + 1;
@@ -174,34 +174,49 @@ fn compaction_allocates_its_exact_reservation_and_retains_the_charged_owners() {
     let reserved = reservation(&budget, &index);
     let used = budget.usage().used;
     let superindex = budget.usage().classes[MemoryClass::Superindex as usize];
+
+    // Without room for its scratch, a merge allocates nothing.
+    let free = budget.usage().capacity - used;
+    let blocker = budget.reserve(free, MemoryClass::Building).unwrap();
+    let base = LIVE.load(Relaxed);
+    PEAK.store(base, Relaxed);
+    assert!(index.merge(index.segments(), u64::MAX, u64::MAX, 1).is_err());
+    assert_eq!(PEAK.load(Relaxed), base, "a refused merge allocated");
+    drop(blocker);
+
     let base = LIVE.load(Relaxed);
     PEAK.store(base, Relaxed);
     let grown = GROWN.load(Relaxed);
-    let compacted = index.compact(u64::MAX, u64::MAX, 1).unwrap();
+    let merged = index
+        .merge(index.segments(), u64::MAX, u64::MAX, 1)
+        .unwrap()
+        .unwrap();
     let peak = PEAK.load(Relaxed) - base;
     let retained = LIVE.load(Relaxed) - base;
     assert_eq!(GROWN.load(Relaxed), grown, "compaction grew a buffer");
 
-    let charged = compacted.segment_bytes();
+    let live = 24 - removed.len();
+    let charged = merged.segment().memory_charge_bytes();
     let arc = 2 * std::mem::size_of::<usize>() as u64;
-    let segments = std::mem::size_of::<Arc<()>>() as u64;
-    // The ordinal table and its `Arc` header are bookkeeping outside the budget.
-    let table = compacted.ordinal_bytes() + arc;
+    // The segment's ordinal table, in one allocation with its `Arc` counts, is bookkeeping
+    // outside the budget.
+    let table = (arc + 4 * live as u64).next_multiple_of(8);
     assert_eq!(
         peak as u64,
         reserved + table,
         "peak heap equals the reservation and the ordinal table"
     );
-    assert_eq!(retained as u64, charged + table + arc + segments);
+    assert_eq!(retained as u64, charged + arc + table);
     assert_eq!(
         budget.usage().classes[MemoryClass::Superindex as usize],
         superindex + charged
     );
     assert_eq!(budget.usage().used, used + charged);
 
+    let compacted = index.replace(index.segments(), vec![merged]).unwrap();
     assert_eq!(compacted.segment_count(), 1);
-    assert_eq!(compacted.len(), 24 - removed.len());
-    assert!(!compacted.has_removed_ordinals());
+    assert_eq!(compacted.len(), live);
+    assert_eq!(compacted.segments()[0].shard_ordinals().len(), live);
     let mut meter =
         WorkMeter::new(ExecutionBudget::default(), WorkCancellation::default()).unwrap();
     for (_, repository) in &removed {

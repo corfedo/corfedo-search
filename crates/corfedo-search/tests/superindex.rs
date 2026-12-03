@@ -21,12 +21,12 @@ fn a_removed_shards_segment_is_dropped_and_old_snapshots_keep_their_ordinals() {
     assert_eq!(index.segment_count(), 1);
     assert_eq!(old.segment_count(), 2);
     assert!(index.has_removed_ordinals());
-    let mut compact = index.compact(u64::MAX, u64::MAX, 1).unwrap();
-    assert!(!compact.has_removed_ordinals());
-    assert_eq!(compact.slots(), [Some(b.reference.id())]);
-    compact.remove(0).unwrap();
+    let mut compact = compacted(&index, 1);
+    assert_eq!(compact.segment_count(), 1);
+    assert_eq!(compact.segments()[0].shard_ordinals(), [bo]);
+    assert_eq!(compact.slots(), [None, Some(b.reference.id())]);
+    compact.remove(bo).unwrap();
     assert!(compact.is_empty());
-    compact = compact.compact(u64::MAX, u64::MAX, 1).unwrap();
     assert_eq!(compact.segment_count(), 0);
     assert_eq!(old.slots()[ao as usize], Some(a.reference.id()));
     assert_eq!(old.slots()[bo as usize], Some(b.reference.id()));
@@ -61,13 +61,13 @@ fn absent_keys_prune_and_reinstall_has_one_live_ordinal() {
             .unwrap()
             .contains(next)
     );
-    let compact = index.compact(u64::MAX, u64::MAX, 1).unwrap();
+    let compact = compacted(&index, 1);
     assert_eq!(compact.segment_count(), 1);
     assert!(
         !plan
             .candidate_shards(&compact, &mut meter)
             .unwrap()
-            .contains(0)
+            .contains(next)
     );
     index.remove(next).unwrap();
     assert!(index.is_empty());
@@ -255,8 +255,8 @@ fn loaded_ordinals_and_results_follow_install_remove_reinstall_and_compaction() 
     let after = engine.registry().snapshot(tenant());
     assert_snapshot(&after);
     assert_eq!(after.superindex().segment_count(), 1);
-    assert_eq!(after.superindex().slots().len(), 2);
-    assert!(after.superindex().slots().windows(2).all(|w| w[0] < w[1]));
+    // A compaction keeps the ordinals.
+    assert_eq!(after.superindex().slots(), before.superindex().slots());
     for f in &fixtures {
         assert!(std::sync::Arc::ptr_eq(
             &before.loaded_shard(f.reference.id()).unwrap().reader,
@@ -306,7 +306,7 @@ fn every_list_is_stored_so_compacted_segments_prune_exactly() {
             .insert(f.reference.id(), Segment::single(f.reader.clone()))
             .unwrap();
     }
-    let compact = index.compact(u64::MAX, u64::MAX, 1).unwrap();
+    let compact = compacted(&index, 1);
     assert_eq!(compact.segment_count(), 1);
     let shards = |text: &str| {
         let mut meter =
@@ -467,85 +467,71 @@ fn exhaustion_in_superindex_stops_before_any_shard_is_examined() {
     assert_eq!(stop.shards_pruned, 0);
 }
 
-#[test]
-fn merges_and_compactions_rebase_onto_shards_installed_and_removed_meanwhile() {
-    let fixtures: Vec<_> = (0..11)
+/// The artifacts whose shards `index` may match for `uniq{i}zz`.
+fn unique_candidates(index: &Superindex, i: usize) -> Vec<ArtifactId> {
+    let plan = QueryPlan::new(literal_query(&format!("uniq{i:02}zz"))).unwrap();
+    let mut meter =
+        WorkMeter::new(ExecutionBudget::default(), WorkCancellation::default()).unwrap();
+    let set = plan.candidate_shards(index, &mut meter).unwrap();
+    (0..index.ordinal_universe())
+        .filter(|o| set.contains(*o) && index.slots()[*o as usize].is_some())
+        .map(|o| index.slots()[o as usize].unwrap())
+        .collect()
+}
+
+fn unique_fixtures(n: u64) -> Vec<Fixture> {
+    (0..n)
         .map(|i| {
             let text = format!("uniq{i:02}zz shared");
-            fixture(identity(i + 1, i as u128), 0, 1, vec![file("a.rs", &text)])
+            fixture(identity(i + 1, u128::from(i)), 0, 1, vec![file("a.rs", &text)])
         })
-        .collect();
+        .collect()
+}
+
+#[test]
+fn a_merge_applies_onto_shards_installed_and_removed_meanwhile() {
+    let fixtures = unique_fixtures(11);
     let mut base = Superindex::default();
     for f in &fixtures[..9] {
         base.insert(f.reference.id(), Segment::single(f.reader.clone()))
             .unwrap();
     }
-    let inputs = base.segments()[..8].to_vec();
+    let first = base.segments()[..4].to_vec();
+    let merged = base.merge(&first, u64::MAX, u64::MAX, 1).unwrap();
+    let base = base.replace(&first, merged.into_iter().collect()).unwrap();
+    // The merged segment of shards 0–3 and the one-shard segments of shards 4 and 5.
+    let inputs = base.segments()[..3].to_vec();
     let merged = base.merge(&inputs, u64::MAX, u64::MAX, 1).unwrap();
-    let compacted = base.compact(u64::MAX, u64::MAX, 1).unwrap();
     let mut current = base.clone();
-    current
-        .insert(
-            fixtures[9].reference.id(),
-            Segment::single(fixtures[9].reader.clone()),
-        )
-        .unwrap();
-    current
-        .insert(
-            fixtures[10].reference.id(),
-            Segment::single(fixtures[10].reader.clone()),
-        )
-        .unwrap();
+    for f in &fixtures[9..] {
+        current
+            .insert(f.reference.id(), Segment::single(f.reader.clone()))
+            .unwrap();
+    }
+    // Shard 2 leaves the merged segment present; shard 9 was never an input.
     current.remove(2).unwrap();
     current.remove(9).unwrap();
-    let candidates = |index: &Superindex, i: usize| {
-        let plan = QueryPlan::new(literal_query(&format!("uniq{i:02}zz"))).unwrap();
-        let mut meter =
-            WorkMeter::new(ExecutionBudget::default(), WorkCancellation::default()).unwrap();
-        let set = plan.candidate_shards(index, &mut meter).unwrap();
-        (0..index.ordinal_universe())
-            .filter(|o| set.contains(*o) && index.slots()[*o as usize].is_some())
-            .map(|o| index.slots()[o as usize].unwrap())
-            .collect::<Vec<_>>()
-    };
-    // Removing ordinals 2 and 9 dropped their one-shard segments, one of them a merge input.
-    assert_eq!(current.segment_count(), 9);
     let replaced = current
-        .replace_segments(&inputs, merged.into_iter().collect())
+        .replace(&inputs, merged.into_iter().collect())
         .unwrap();
-    assert_eq!(replaced.segment_count(), 3);
+    assert_eq!(replaced.segment_count(), 5);
     assert_eq!(replaced.slots(), current.slots());
-    let (rebased, remap) = current.rebase_compaction(&base, compacted.clone()).unwrap();
-    assert_eq!(rebased.segment_count(), 2);
-    assert_eq!(rebased.len(), current.len());
-    for (old, new) in remap.iter().enumerate() {
-        let new = new.unwrap() as usize;
-        assert_eq!(rebased.slots()[new], current.slots()[old]);
-    }
-    assert_eq!(rebased.slots()[10], current.slots()[10]);
     for (i, f) in fixtures.iter().enumerate() {
         let expected: Vec<_> = if i == 2 || i == 9 {
             vec![]
         } else {
             vec![f.reference.id()]
         };
-        assert_eq!(candidates(&current, i), expected, "uncompacted {i}");
-        assert_eq!(candidates(&replaced, i), expected, "merged {i}");
-        assert_eq!(candidates(&rebased, i), expected, "compacted {i}");
+        assert_eq!(unique_candidates(&current, i), expected, "uncompacted {i}");
+        assert_eq!(unique_candidates(&replaced, i), expected, "merged {i}");
     }
-    // A superindex that no longer holds the inputs takes neither.
-    assert!(replaced.replace_segments(&inputs, vec![]).is_none());
-    assert!(replaced.rebase_compaction(&base, compacted).is_none());
+    // A superindex that no longer holds the inputs takes none of them.
+    assert!(replaced.replace(&inputs, vec![]).is_none());
 }
 
 #[test]
-fn a_merge_whose_input_another_compaction_replaced_is_not_applied() {
-    let fixtures: Vec<_> = (0..3)
-        .map(|i| {
-            let text = format!("uniq{i:02}zz shared");
-            fixture(identity(i + 1, i as u128), 0, 1, vec![file("a.rs", &text)])
-        })
-        .collect();
+fn a_merge_whose_input_was_dropped_or_replaced_is_not_applied() {
+    let fixtures = unique_fixtures(3);
     let mut base = Superindex::default();
     for f in &fixtures {
         base.insert(f.reference.id(), Segment::single(f.reader.clone()))
@@ -554,7 +540,7 @@ fn a_merge_whose_input_another_compaction_replaced_is_not_applied() {
     let (first, second) = (base.segments()[0].clone(), base.segments()[1].clone());
     let rewritten = base.merge(std::slice::from_ref(&first), u64::MAX, u64::MAX, 1);
     let current = base
-        .replace_segments(
+        .replace(
             std::slice::from_ref(&first),
             rewritten.unwrap().into_iter().collect(),
         )
@@ -564,9 +550,134 @@ fn a_merge_whose_input_another_compaction_replaced_is_not_applied() {
     let merged = base.merge(&inputs, u64::MAX, u64::MAX, 1).unwrap();
     assert!(
         current
-            .replace_segments(&inputs, merged.into_iter().collect())
+            .replace(&inputs, merged.into_iter().collect())
             .is_none()
     );
+    // The second shard's removal drops its one-shard segment, an input.
+    let mut current = base.clone();
+    current.remove(1).unwrap();
+    let merged = base.merge(&inputs, u64::MAX, u64::MAX, 1).unwrap();
+    assert!(
+        current
+            .replace(&inputs, merged.into_iter().collect())
+            .is_none()
+    );
+}
+
+#[test]
+fn renumbering_keeps_payloads_and_old_snapshots_and_bounds_the_universe() {
+    let fixtures = unique_fixtures(200);
+    let mut index = Superindex::default();
+    for f in &fixtures[..100] {
+        index
+            .insert(f.reference.id(), Segment::single(f.reader.clone()))
+            .unwrap();
+    }
+    let all = index.segments().to_vec();
+    let merged = index.merge(&all[..60], u64::MAX, u64::MAX, 1).unwrap();
+    index = index.replace(&all[..60], merged.into_iter().collect()).unwrap();
+    let merged_payload = index.segments()[0].payload().clone();
+    // Shards 0–39 sit in the merged segment, 60–79 in one-shard segments.
+    for ordinal in (0..40).chain(60..80) {
+        index.remove(ordinal).unwrap();
+    }
+    let old = index.clone();
+    assert!(index.densify().is_none(), "a universe below 128 is kept");
+    // Churn: reinstalling shards 80–99 under new ordinals until removed ones outnumber the live.
+    let mut renumbered = 0;
+    for round in 0..20 {
+        for (i, f) in fixtures.iter().enumerate().skip(80).take(20) {
+            let ordinal = index
+                .slots()
+                .iter()
+                .position(|s| *s == Some(f.reference.id()))
+                .unwrap() as u32;
+            index.remove(ordinal).unwrap();
+            index
+                .insert(f.reference.id(), Segment::single(f.reader.clone()))
+                .unwrap();
+            if let Some(remap) = index.densify() {
+                renumbered += 1;
+                assert!(remap.iter().flatten().count() == index.len(), "{round} {i}");
+            }
+            let universe = index.ordinal_universe() as usize;
+            assert!(universe < 128 || universe <= 2 * index.len(), "{round} {i}");
+        }
+    }
+    assert!(renumbered > 0);
+    assert_eq!(index.len(), 40);
+    // The merged segment keeps its payload; its removed shards have no ordinal.
+    let segment = index
+        .segments()
+        .iter()
+        .find(|s| s.same_payload(&old.segments()[0]))
+        .unwrap();
+    assert!(std::sync::Arc::ptr_eq(segment.payload(), &merged_payload));
+    assert_eq!(
+        segment.shard_ordinals().iter().filter(|o| **o == u32::MAX).count(),
+        40
+    );
+    // Removed shards match in no snapshot; live ones in every snapshot, under their ordinals.
+    for (i, f) in fixtures.iter().enumerate().take(100) {
+        let expected: Vec<_> = if i < 40 || (60..80).contains(&i) {
+            vec![]
+        } else {
+            vec![f.reference.id()]
+        };
+        assert_eq!(unique_candidates(&index, i), expected, "renumbered {i}");
+        assert_eq!(unique_candidates(&old, i), expected, "old {i}");
+    }
+    // Three-character literals are prefix requirements.
+    let prefix = |index: &Superindex, text: &str| {
+        let mut meter =
+            WorkMeter::new(ExecutionBudget::default(), WorkCancellation::default()).unwrap();
+        let set = QueryPlan::new(literal_query(text))
+            .unwrap()
+            .candidate_shards(index, &mut meter)
+            .unwrap();
+        (0..index.ordinal_universe())
+            .filter(|o| set.contains(*o))
+            .map(|o| index.slots()[o as usize].unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(prefix(&index, "q07"), vec![]);
+    assert_eq!(prefix(&index, "q47"), vec![fixtures[47].reference.id()]);
+    assert_eq!(prefix(&old, "q47"), vec![fixtures[47].reference.id()]);
+}
+
+#[test]
+fn a_merge_prepared_before_removals_and_a_renumbering_commits_exact_candidates() {
+    let fixtures = unique_fixtures(150);
+    let mut base = Superindex::default();
+    for f in &fixtures {
+        base.insert(f.reference.id(), Segment::single(f.reader.clone()))
+            .unwrap();
+    }
+    let all = base.segments().to_vec();
+    let merged = base.merge(&all[..100], u64::MAX, u64::MAX, 1).unwrap();
+    let base = base.replace(&all[..100], merged.into_iter().collect()).unwrap();
+    // A merge of the merged segment and shards 100–109, prepared before the removals.
+    let inputs = base.segments()[..11].to_vec();
+    let prepared = base.merge(&inputs, u64::MAX, u64::MAX, 2).unwrap();
+    let mut current = base.clone();
+    for ordinal in (0..80).chain(130..140) {
+        current.remove(ordinal).unwrap();
+    }
+    assert!(current.densify().is_some());
+    assert_eq!(current.ordinal_universe(), 60);
+    let replaced = current
+        .replace(&inputs, prepared.into_iter().collect())
+        .unwrap();
+    assert_eq!(replaced.segment_count(), 1 + 30);
+    assert_eq!(replaced.live_shards(&replaced.segments()[0]), 30);
+    for (i, f) in fixtures.iter().enumerate() {
+        let expected: Vec<_> = if i < 80 || (130..140).contains(&i) {
+            vec![]
+        } else {
+            vec![f.reference.id()]
+        };
+        assert_eq!(unique_candidates(&replaced, i), expected, "{i}");
+    }
 }
 
 #[test]
@@ -592,7 +703,7 @@ fn a_merge_is_refused_above_its_bound_or_the_reserve() {
         .merge(&inputs, u64::MAX, u64::MAX, 1)
         .unwrap()
         .unwrap();
-    let bytes = merged.memory_charge_bytes();
+    let bytes = merged.segment().memory_charge_bytes();
     assert_eq!(
         index.merge(&inputs, bytes - 1, u64::MAX, 1).unwrap_err(),
         CompactionError::OverBound
@@ -602,16 +713,6 @@ fn a_merge_is_refused_above_its_bound_or_the_reserve() {
         CompactionError::OverReserve
     );
     assert!(index.merge(&inputs, bytes, u64::MAX, 1).is_ok());
-    let compacted = index.compact(u64::MAX, u64::MAX, 1).unwrap();
-    let bytes = compacted.segment_bytes();
-    assert_eq!(
-        index.compact(bytes - 1, u64::MAX, 1).unwrap_err(),
-        CompactionError::OverBound
-    );
-    assert_eq!(
-        index.compact(bytes, bytes, 1).unwrap_err(),
-        CompactionError::OverReserve
-    );
 }
 
 #[test]
@@ -673,14 +774,9 @@ fn a_refused_rewrite_falls_back_to_one_shard_segments() {
     let merged =
         ShardRegistry::prepare_compaction(&base, Compaction::Merge(inputs), u64::MAX, 1).unwrap();
     assert!(registry.commit_compaction(tenant(), merged).unwrap());
-    // Shard 0 leaves the merged segment; shard 3 is reloaded until the merge scratch, which maps
-    // every ordinal, needs more than the one-shard segments of shards 1 and 2.
-    let tokens = place(2, &[1, 2, 3]);
-    for _ in 0..1000 {
-        registry
-            .install(&token(&tokens, 3), fixtures[3].reader.clone())
-            .unwrap();
-    }
+    // Shard 0 leaves the merged segment; a reserve that the one-shard segments of shards 1 and 2
+    // fit but the rewrite's scratch does not.
+    place(2, &[1, 2, 3]);
     let base = registry.snapshot(tenant());
     let index = base.superindex();
     let partial = index
@@ -692,7 +788,7 @@ fn a_refused_rewrite_falls_back_to_one_shard_segments() {
     assert_eq!(index.live_shards(&partial), 2);
     let singles: u64 = [1, 2]
         .iter()
-        .map(|&i| Segment::single(fixtures[i].reader.clone()).memory_charge_bytes() + 64)
+        .map(|&i| Segment::single(fixtures[i].reader.clone()).memory_charge_bytes() + 128)
         .sum::<u64>()
         + [1, 2]
             .iter()
@@ -814,11 +910,11 @@ fn compactions_and_merges_on_several_threads_equal_one_thread() {
     for ordinal in [3, 17, 40] {
         index.remove(ordinal).unwrap();
     }
-    let one = index.compact(u64::MAX, u64::MAX, 1).unwrap();
+    let one = compacted(&index, 1);
     for threads in [2, 3, 8, 64] {
-        let many = index.compact(u64::MAX, u64::MAX, threads).unwrap();
+        let many = compacted(&index, threads);
         assert_eq!(many.slots(), one.slots());
-        assert_eq!(*many.segments()[0], *one.segments()[0], "{threads} threads");
+        assert_eq!(many.segments()[0], one.segments()[0], "{threads} threads");
     }
     for inputs in [&index.segments()[..40], &index.segments()[5..12]] {
         let one = index.merge(inputs, u64::MAX, u64::MAX, 1).unwrap().unwrap();
@@ -827,7 +923,12 @@ fn compactions_and_merges_on_several_threads_equal_one_thread() {
                 .merge(inputs, u64::MAX, u64::MAX, threads)
                 .unwrap()
                 .unwrap();
-            assert_eq!(*many, *one, "{} inputs, {threads} threads", inputs.len());
+            assert_eq!(
+                many.segment(),
+                one.segment(),
+                "{} inputs, {threads} threads",
+                inputs.len()
+            );
         }
     }
     // A compacted segment merged with new one-shard segments takes the heap path per range.
@@ -846,5 +947,64 @@ fn compactions_and_merges_on_several_threads_equal_one_thread() {
         .merge(&segments, u64::MAX, u64::MAX, 6)
         .unwrap()
         .unwrap();
-    assert_eq!(*many, *one);
+    assert_eq!(many.segment(), one.segment());
+}
+
+#[test]
+fn removals_renumber_loaded_shards_and_a_prepared_merge_still_commits() {
+    use corfedo_search::registry::*;
+    let fixtures = unique_fixtures(140);
+    let engine = SearchEngine::new();
+    install(&engine, &fixtures, 1);
+    let base = engine.registry().snapshot(tenant());
+    let kept: BTreeSet<_> = fixtures[..60].iter().map(|f| f.reference.id()).collect();
+    let inputs: Vec<_> = base
+        .superindex()
+        .segments()
+        .iter()
+        .filter(|s| {
+            fixtures[..20].iter().any(|f| {
+                base.superindex().slots()[s.shard_ordinals()[0] as usize] == Some(f.reference.id())
+            })
+        })
+        .cloned()
+        .collect();
+    assert_eq!(inputs.len(), 20);
+    let prepared =
+        ShardRegistry::prepare_compaction(&base, Compaction::Merge(inputs), u64::MAX, 2).unwrap();
+    // Keeping 60 of 140 shards leaves more removed ordinals than live ones.
+    engine
+        .registry()
+        .set_desired(
+            tenant(),
+            PlacementSnapshotRevision::new(2).unwrap(),
+            fixtures[..60]
+                .iter()
+                .map(|f| Placement {
+                    artifact: f.reference.clone(),
+                    assignment_revision: AssignmentRevision::new(1).unwrap(),
+                })
+                .collect(),
+        )
+        .unwrap();
+    let renumbered = engine.registry().snapshot(tenant());
+    assert_eq!(renumbered.superindex().ordinal_universe(), 60);
+    assert!(engine.registry().commit_compaction(tenant(), prepared).unwrap());
+    let after = engine.registry().snapshot(tenant());
+    let index = after.superindex();
+    assert_eq!(index.segment_count(), 1 + 40);
+    assert_eq!(index.ordinal_universe(), 60);
+    for f in &fixtures[..60] {
+        let loaded = after.loaded_shard(f.reference.id()).unwrap();
+        assert_eq!(index.slots()[loaded.ordinal as usize], Some(f.reference.id()));
+    }
+    for (i, f) in fixtures.iter().enumerate() {
+        let expected: Vec<_> = if kept.contains(&f.reference.id()) {
+            vec![f.reference.id()]
+        } else {
+            vec![]
+        };
+        assert_eq!(unique_candidates(index, i), expected, "{i}");
+        assert_eq!(unique_candidates(base.superindex(), i), vec![f.reference.id()], "base {i}");
+    }
 }

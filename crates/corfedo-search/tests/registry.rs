@@ -292,7 +292,7 @@ fn prepared_segments_are_shared_across_activation_and_authority_forks() {
         .iter()
         .zip(next.superindex().segments())
     {
-        assert!(std::sync::Arc::ptr_eq(a, b));
+        assert!(a.same_payload(b));
     }
 }
 

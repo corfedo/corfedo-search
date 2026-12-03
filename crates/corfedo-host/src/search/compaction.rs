@@ -1,10 +1,10 @@
-//! Superindex compaction: a background task that merges a tenant's segments in tiers, runs full
-//! compactions once the tenant's shard set is quiet, and rewrites segments of removed shards when
-//! a load waits for memory. Commits are ordered with reconciliation by the node state lock.
+//! Superindex compaction: a background task that merges a tenant's segments in tiers, merges them
+//! all once the tenant's shard set is quiet, and rewrites segments of removed shards when a load
+//! waits for memory. Commits are ordered with reconciliation by the node state lock.
 use super::Node;
 use corfedo_model::*;
 use corfedo_search::registry::{Compaction, ShardRegistry};
-use corfedo_search::superindex::{Segment, Superindex};
+use corfedo_search::superindex::{Payload, Segment, Superindex};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Weak, atomic::Ordering},
@@ -50,9 +50,9 @@ impl Node {
 
     /// While a tenant's shards are being installed or removed, only segments of similar size
     /// are merged, so a shard is rewritten a few times instead of with every compaction. A full
-    /// compaction, which also drops removed ordinals, waits until the tenant's shard set has
-    /// not changed for `QUIET_COMPACTION`, or until removed ordinals are half of the universe,
-    /// and runs only for a tenant whose segments fit the compaction reserve. When a load waits
+    /// compaction merges every segment into one without the removed shards; it waits until the
+    /// tenant's shard set has not changed for `QUIET_COMPACTION`, and runs only for a tenant
+    /// whose segments fit the compaction reserve. When a load waits
     /// for memory, every segment that holds removed shards is rewritten first. Refused work is
     /// not selected again until its inputs change.
     fn compact(&self, state: &mut Compactor) {
@@ -82,7 +82,12 @@ impl Node {
                     if index.live_shards(segment) < segment.shard_ordinals().len()
                         && !refused.contains(std::slice::from_ref(segment))
                     {
-                        self.run_compaction(tenant, Compaction::Rewrite(segment.clone()), refused);
+                        self.run_compaction(
+                            tenant,
+                            "rewrite",
+                            Compaction::Rewrite(segment.clone()),
+                            refused,
+                        );
                     }
                 }
             }
@@ -97,25 +102,25 @@ impl Node {
                     now
                 }
             };
-            // The merge scratch maps every ordinal of the universe.
-            let cap = self.config.compaction_reserve().saturating_sub(
-                u64::from(index.ordinal_universe()) * size_of::<Option<u32>>() as u64,
-            );
-            let removed = index.ordinal_universe() as usize - index.len();
-            let compaction = if let Some(inputs) = tiered_merge(index, cap, refused) {
-                Compaction::Merge(inputs)
-            } else if (index.segment_count() > 1 || removed > 0)
-                && (now.duration_since(since) >= QUIET_COMPACTION
-                    || 2 * removed > index.ordinal_universe() as usize)
+            let cap = self.config.compaction_reserve();
+            let removed = index
+                .segments()
+                .iter()
+                .any(|s| index.live_shards(s) < s.shard_ordinals().len());
+            let (kind, inputs) = if let Some(inputs) = tiered_merge(index, cap, refused) {
+                ("merge", inputs)
+            } else if (index.segment_count() > 1 || removed)
+                && now.duration_since(since) >= QUIET_COMPACTION
                 && index.merge_bytes() <= cap
                 && state.refused_full.get(&tenant) != Some(&signature)
             {
-                Compaction::Full
+                ("full", index.segments().to_vec())
             } else {
                 continue;
             };
-            let full = matches!(compaction, Compaction::Full);
-            if !self.run_compaction(tenant, compaction, refused) && full {
+            if !self.run_compaction(tenant, kind, Compaction::Merge(inputs), refused)
+                && kind == "full"
+            {
                 state.refused_full.insert(tenant, signature);
             }
         }
@@ -126,20 +131,20 @@ impl Node {
     fn run_compaction(
         &self,
         tenant: TenantId,
+        kind: &'static str,
         compaction: Compaction,
         refused: &mut Refused,
     ) -> bool {
         let base = self.registry().snapshot(tenant);
         let index = base.superindex();
-        let (kind, inputs) = match &compaction {
-            Compaction::Merge(inputs) => ("merge", inputs.clone()),
-            Compaction::Rewrite(segment) => ("rewrite", vec![segment.clone()]),
-            Compaction::Full => ("full", index.segments().to_vec()),
+        let inputs = match &compaction {
+            Compaction::Merge(inputs) => inputs.clone(),
+            Compaction::Rewrite(segment) => vec![segment.clone()],
         };
         // The selected segments may have been dropped or replaced since they were selected.
         if inputs
             .iter()
-            .any(|i| !index.segments().iter().any(|s| Arc::ptr_eq(s, i)))
+            .any(|i| !index.segments().iter().any(|s| s.same_payload(i)))
         {
             return true;
         }
@@ -216,34 +221,35 @@ struct Compactor {
     refused_full: BTreeMap<TenantId, (u32, usize)>,
 }
 
-/// Input sets of refused merges and rewrites. A set's segments stay allocated while it is held,
-/// so a new segment cannot take the address of a refused one.
+/// Input sets of refused merges and rewrites, by payload. A set's payloads stay allocated while
+/// it is held, so a new payload cannot take the address of a refused one.
 #[derive(Default)]
-struct Refused(Vec<Vec<Weak<Segment>>>);
+struct Refused(Vec<Vec<Weak<Payload>>>);
 impl Refused {
-    fn insert(&mut self, inputs: &[Arc<Segment>]) {
-        self.0.push(inputs.iter().map(Arc::downgrade).collect());
+    fn insert(&mut self, inputs: &[Segment]) {
+        self.0
+            .push(inputs.iter().map(|s| Arc::downgrade(s.payload())).collect());
     }
 
-    fn contains(&self, inputs: &[Arc<Segment>]) -> bool {
+    fn contains(&self, inputs: &[Segment]) -> bool {
         self.0.iter().any(|set| {
             set.len() == inputs.len()
                 && set.iter().all(|w| {
                     inputs
                         .iter()
-                        .any(|i| std::ptr::eq(w.as_ptr(), Arc::as_ptr(i)))
+                        .any(|i| std::ptr::eq(w.as_ptr(), Arc::as_ptr(i.payload())))
                 })
         })
     }
 
-    /// Forgets the sets whose segments are no longer all in `index`.
+    /// Forgets the sets whose payloads are no longer all in `index`.
     fn retain(&mut self, index: &Superindex) {
         self.0.retain(|set| {
             set.iter().all(|w| {
                 index
                     .segments()
                     .iter()
-                    .any(|s| std::ptr::eq(w.as_ptr(), Arc::as_ptr(s)))
+                    .any(|s| std::ptr::eq(w.as_ptr(), Arc::as_ptr(s.payload())))
             })
         });
     }
@@ -256,8 +262,8 @@ const QUIET_COMPACTION: Duration = Duration::from_secs(5);
 const MERGE_FACTOR: usize = 8;
 /// The smallest segments, whose keys take up to `cap` bytes merged, of the lowest tier that holds
 /// `MERGE_FACTOR` of them, unless that set was refused.
-fn tiered_merge(index: &Superindex, cap: u64, refused: &Refused) -> Option<Vec<Arc<Segment>>> {
-    let mut tiers: BTreeMap<u32, Vec<Arc<Segment>>> = BTreeMap::new();
+fn tiered_merge(index: &Superindex, cap: u64, refused: &Refused) -> Option<Vec<Segment>> {
+    let mut tiers: BTreeMap<u32, Vec<Segment>> = BTreeMap::new();
     for segment in index.segments() {
         let live = index.live_shards(segment).max(1);
         tiers

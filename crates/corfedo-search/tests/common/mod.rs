@@ -437,3 +437,16 @@ pub fn fan_out_pool(threads: usize, source: PermitSource) -> WorkerPool {
     )
     .unwrap()
 }
+
+/// `index` with every segment merged into one on `threads` threads, keeping its ordinals.
+pub fn compacted(index: &superindex::Superindex, threads: usize) -> superindex::Superindex {
+    if index.segments().is_empty() {
+        return index.clone();
+    }
+    let merged = index
+        .merge(index.segments(), u64::MAX, u64::MAX, threads)
+        .unwrap();
+    index
+        .replace(index.segments(), merged.into_iter().collect())
+        .unwrap()
+}

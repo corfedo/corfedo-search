@@ -52,9 +52,8 @@ pub(crate) fn kind_code(kind: SymbolType) -> u16 {
         .expect("symbol kind table") as u16
 }
 
-/// Bytes a one-shard superindex segment holds besides its encoded families: its owner (360
-/// bytes), its ordinal list (4 bytes) and the counts of the shared pointer that keeps it (16
-/// bytes). `corfedo-search` checks that this is what its segment holds.
+/// Bytes a superindex segment's payload holds besides its encoded families: its owner and the
+/// counts of the shared pointer that keeps it. `corfedo-search` checks that its payload fits.
 pub const SEGMENT_FIXED_BYTES: u64 = 380;
 /// Entries of a shard's language table, at most.
 pub(crate) const MAX_LANGUAGES: usize = 1024;

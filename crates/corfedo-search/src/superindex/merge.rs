@@ -12,7 +12,7 @@ use corfedo_shard::{
     PartMeasure, PartSizes, PartStart, PostingList, PostingSizes, SEGMENT_BLOCK_KEYS, plan_parts,
     write_parts,
 };
-use std::{cmp::Reverse, collections::BinaryHeap, sync::Arc, sync::Mutex};
+use std::{cmp::Reverse, collections::BinaryHeap, sync::Mutex};
 
 /// Segments up to which a range is merged with the heap: their lists are mostly long, and the
 /// heap keeps them whole instead of sorting their ordinals.
@@ -34,38 +34,21 @@ struct Scratch<'a> {
     list: Vec<u32>,
 }
 
-impl Scratch<'_> {
-    fn bytes(&self) -> u64 {
-        (self.pairs.capacity() * size_of::<u64>()
-            + self.inputs.capacity() * size_of::<(FamilyRange<'_>, PostingList<'_>)>()
-            + self.heap.capacity() * size_of::<Reverse<(u32, usize)>>()
-            + self.list.capacity() * size_of::<u32>()) as u64
-    }
-}
-
-/// The merge of `segments`, whose shard ordinals `remap` maps to the new segment's ordinals
-/// (`None` drops a shard).
-pub(super) struct Merger<'a> {
-    segments: &'a [Arc<Segment>],
-    remap: &'a [Option<u32>],
+/// The shape of a merge's scratch, computed from its inputs before anything is allocated:
+/// [`Self::scratch_bytes`] is what [`Merger::new`] allocates.
+pub(super) struct Plan {
+    threads: usize,
+    pairs: usize,
+    inputs: usize,
     universe: u32,
-    scratch: Vec<Scratch<'a>>,
-    sample: Vec<u32>,
-    ranges: [Vec<(u32, u32)>; FAMILIES],
-    parts: [Vec<PartSizes>; FAMILIES],
-    starts: [Vec<PartStart>; FAMILIES],
+    ranges: [usize; FAMILIES],
+    sample: usize,
 }
 
-impl<'a> Merger<'a> {
-    /// Allocates the scratch of a merge on up to `threads` threads; fewer when the scratch of
-    /// `threads` would take more than half of `reserve`.
-    pub(super) fn new(
-        segments: &'a [Arc<Segment>],
-        remap: &'a [Option<u32>],
-        universe: u32,
-        threads: usize,
-        reserve: u64,
-    ) -> Self {
+impl Plan {
+    /// The scratch of a merge of `segments` into `universe` shards on up to `threads` threads;
+    /// fewer when the scratch of `threads` would take more than half of `reserve`.
+    pub(super) fn new(segments: &[Segment], universe: u32, threads: usize, reserve: u64) -> Self {
         let sort = segments.len() > HEAP_INPUTS;
         let pairs = if sort {
             SORT_PAIRS.max(universe as usize)
@@ -101,42 +84,79 @@ impl<'a> Merger<'a> {
                     .min(MAX_RANGES)
             }
         });
-        let sampled = ranges.iter().any(|r| *r > 1);
+        let sample = if ranges.iter().any(|r| *r > 1) {
+            SAMPLE_KEYS + segments.len()
+        } else {
+            0
+        };
         Self {
-            segments,
-            remap,
+            threads,
+            pairs,
+            inputs: segments.len(),
             universe,
-            scratch: (0..threads)
-                .map(|_| Scratch {
-                    pairs: Vec::with_capacity(pairs),
-                    inputs: Vec::with_capacity(segments.len()),
-                    heap: BinaryHeap::with_capacity(segments.len()),
-                    list: Vec::with_capacity(universe as usize),
-                })
-                .collect(),
-            sample: Vec::with_capacity(if sampled {
-                SAMPLE_KEYS + segments.len()
-            } else {
-                0
-            }),
-            ranges: ranges.map(Vec::with_capacity),
-            parts: ranges.map(Vec::with_capacity),
-            starts: ranges.map(Vec::with_capacity),
+            ranges,
+            sample,
         }
     }
 
     pub(super) fn scratch_bytes(&self) -> u64 {
-        let vecs = |capacity: usize, item: usize| (capacity * item) as u64;
-        self.scratch.iter().map(Scratch::bytes).sum::<u64>()
-            + vecs(self.scratch.capacity(), size_of::<Scratch<'_>>())
-            + vecs(self.sample.capacity(), size_of::<u32>())
-            + (0..FAMILIES)
-                .map(|f| {
-                    vecs(self.ranges[f].capacity(), size_of::<(u32, u32)>())
-                        + vecs(self.parts[f].capacity(), size_of::<PartSizes>())
-                        + vecs(self.starts[f].capacity(), size_of::<PartStart>())
-                })
-                .sum::<u64>()
+        let thread = self.pairs * size_of::<u64>()
+            + self.inputs * size_of::<(FamilyRange<'_>, PostingList<'_>)>()
+            + self.inputs * size_of::<Reverse<(u32, usize)>>()
+            + self.universe as usize * size_of::<u32>();
+        let ranges: usize = self
+            .ranges
+            .iter()
+            .map(|r| {
+                r * (size_of::<(u32, u32)>() + size_of::<PartSizes>() + size_of::<PartStart>())
+            })
+            .sum();
+        (self.threads * (thread + size_of::<Scratch<'_>>())
+            + self.sample * size_of::<u32>()
+            + ranges) as u64
+    }
+}
+
+/// The merge of `segments`. The new ordinal of local ordinal `l` of segment `i` is
+/// `remap[offsets[i] + l]`, `u32::MAX` for a shard the merge drops.
+pub(super) struct Merger<'a> {
+    segments: &'a [Segment],
+    remap: &'a [u32],
+    offsets: &'a [usize],
+    universe: u32,
+    scratch: Vec<Scratch<'a>>,
+    sample: Vec<u32>,
+    ranges: [Vec<(u32, u32)>; FAMILIES],
+    parts: [Vec<PartSizes>; FAMILIES],
+    starts: [Vec<PartStart>; FAMILIES],
+}
+
+impl<'a> Merger<'a> {
+    /// Allocates the scratch of `plan`.
+    pub(super) fn new(
+        plan: Plan,
+        segments: &'a [Segment],
+        remap: &'a [u32],
+        offsets: &'a [usize],
+    ) -> Self {
+        let mut scratch = Vec::with_capacity(plan.threads);
+        scratch.extend((0..plan.threads).map(|_| Scratch {
+            pairs: Vec::with_capacity(plan.pairs),
+            inputs: Vec::with_capacity(plan.inputs),
+            heap: BinaryHeap::with_capacity(plan.inputs),
+            list: Vec::with_capacity(plan.universe as usize),
+        }));
+        Self {
+            segments,
+            remap,
+            offsets,
+            universe: plan.universe,
+            scratch,
+            sample: Vec::with_capacity(plan.sample),
+            ranges: plan.ranges.map(Vec::with_capacity),
+            parts: plan.ranges.map(Vec::with_capacity),
+            starts: plan.ranges.map(Vec::with_capacity),
+        }
     }
 
     /// The sizes of the merged `family`, and the places of its ranges for [`Self::write`].
@@ -145,6 +165,7 @@ impl<'a> Merger<'a> {
         let Self {
             segments,
             remap,
+            offsets,
             universe,
             scratch,
             ranges,
@@ -152,7 +173,11 @@ impl<'a> Merger<'a> {
             starts,
             ..
         } = self;
-        let (segments, remap, universe) = (*segments, *remap, *universe);
+        let map = Map {
+            remap,
+            offsets,
+        };
+        let (segments, universe) = (*segments, *universe);
         parts[family].clear();
         parts[family].resize(ranges[family].len(), PartSizes::default());
         let work = Mutex::new(ranges[family].iter().zip(parts[family].iter_mut()));
@@ -161,7 +186,7 @@ impl<'a> Merger<'a> {
                 let mut measure = PartMeasure::new(universe, SEGMENT_BLOCK_KEYS);
                 merge_range(
                     segments,
-                    remap,
+                    map,
                     family,
                     first,
                     last,
@@ -179,13 +204,18 @@ impl<'a> Merger<'a> {
         let Self {
             segments,
             remap,
+            offsets,
             universe,
             scratch,
             ranges,
             starts,
             ..
         } = self;
-        let (segments, remap, universe) = (*segments, *remap, *universe);
+        let map = Map {
+            remap,
+            offsets,
+        };
+        let (segments, universe) = (*segments, *universe);
         write_parts(
             universe,
             SEGMENT_BLOCK_KEYS,
@@ -197,7 +227,7 @@ impl<'a> Merger<'a> {
                     while let Some((&(first, last), mut encoder)) = next(&work) {
                         merge_range(
                             segments,
-                            remap,
+                            map,
                             family,
                             first,
                             last,
@@ -273,18 +303,34 @@ where
     }
 }
 
+/// Each input's local ordinals mapped to the new segment's.
+#[derive(Clone, Copy)]
+struct Map<'a> {
+    remap: &'a [u32],
+    offsets: &'a [usize],
+}
+
+impl Map<'_> {
+    /// The new ordinal of `local` of input `input`, or none when the merge drops it.
+    #[inline]
+    fn get(self, input: usize, local: u32) -> Option<u32> {
+        let new = self.remap[self.offsets[input] + local as usize];
+        (new != u32::MAX).then_some(new)
+    }
+}
+
 /// Calls `emit` with every key of `family` in `first..=last` and its ascending new ordinals,
 /// in key order. Keys whose shards were all dropped are left out.
 fn merge_range<'a>(
-    segments: &'a [Arc<Segment>],
-    remap: &[Option<u32>],
+    segments: &'a [Segment],
+    map: Map<'_>,
     family: usize,
     first: u32,
     last: u32,
     scratch: &mut Scratch<'a>,
     mut emit: impl FnMut(u32, &[u32]),
 ) {
-    if segments.len() > HEAP_INPUTS && gather(segments, remap, family, first, last, scratch) {
+    if segments.len() > HEAP_INPUTS && gather(segments, map, family, first, last, scratch) {
         scratch.pairs.sort_unstable();
         let mut pairs = scratch.pairs.iter().peekable();
         while let Some(&pair) = pairs.next() {
@@ -319,10 +365,9 @@ fn merge_range<'a>(
         }
     }
     let mut take = |i: usize, list: &mut Vec<u32>, heap: &mut BinaryHeap<_>| {
-        let shards = &segments[i].shards;
         let (range, head) = &mut inputs[i];
         for local in head.iter() {
-            if let Some(new) = remap[shards[local as usize] as usize] {
+            if let Some(new) = map.get(i, local) {
                 list.push(new);
             }
         }
@@ -351,8 +396,8 @@ fn merge_range<'a>(
 /// Gathers the `(key, new ordinal)` pairs of `family` in `first..=last` into the sort buffer;
 /// false when they do not fit it.
 fn gather(
-    segments: &[Arc<Segment>],
-    remap: &[Option<u32>],
+    segments: &[Segment],
+    map: Map<'_>,
     family: usize,
     first: u32,
     last: u32,
@@ -360,10 +405,10 @@ fn gather(
 ) -> bool {
     let pairs = &mut scratch.pairs;
     pairs.clear();
-    for segment in segments {
+    for (i, segment) in segments.iter().enumerate() {
         for (key, list) in segment.index(family).range(first, last) {
             for local in list.iter() {
-                if let Some(new) = remap[segment.shards[local as usize] as usize] {
+                if let Some(new) = map.get(i, local) {
                     if pairs.len() == pairs.capacity() {
                         return false;
                     }

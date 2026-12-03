@@ -1,6 +1,6 @@
 //! Serialized authority checks and publication of complete build snapshots. Builds are keyed by
 //! their pin, so a tenant may hold several builds of one repository.
-use crate::superindex::{CompactionError, Segment, Superindex};
+use crate::superindex::{CompactionError, Merged, Segment, Superindex};
 use corfedo_model::*;
 use corfedo_shard::ShardReader;
 use std::{
@@ -48,12 +48,14 @@ impl PreparedShard {
         let resident = reader.reference().resident_bytes();
         let reader =
             Arc::new(reader.with_memory_charge(charge.split(reader_bytes, MemoryClass::Reader)?)?);
-        let segment = Segment::single(reader.clone());
-        let segment_bytes = segment.memory_charge_bytes();
-        if reader_bytes + segment_bytes > resident {
-            return Err(MemoryError::Underestimated);
-        }
-        let segment = segment.with_charge(charge.split(segment_bytes, MemoryClass::Superindex)?)?;
+        let segment = Segment::single_with(reader.clone(), |segment_bytes| {
+            if reader_bytes + segment_bytes > resident {
+                return Err(MemoryError::Underestimated);
+            }
+            charge
+                .split(segment_bytes, MemoryClass::Superindex)
+                .map(Some)
+        })?;
         Ok(Self { reader, segment })
     }
 }
@@ -288,6 +290,7 @@ impl ShardRegistry {
         if next_builds.is_empty() {
             superindex = Superindex::default();
         }
+        densify(&mut next_builds, &mut superindex);
         let tokens = desired
             .values()
             .map(|p| InstallToken {
@@ -379,12 +382,14 @@ impl ShardRegistry {
             .insert(tenant, Arc::new(next));
     }
 
-    /// Compacts every segment of the tenant's superindex into one, with no reserve, on every
+    /// Merges every segment of the tenant's superindex into one, with no reserve, on every
     /// available core.
     pub fn compact(&self, tenant: TenantId) -> Result<(), CompactionError> {
         let base = self.snapshot(tenant);
         let threads = std::thread::available_parallelism().map_or(1, usize::from);
-        let prepared = Self::prepare_compaction(&base, Compaction::Full, u64::MAX, threads)?;
+        let inputs = base.superindex.segments().to_vec();
+        let prepared =
+            Self::prepare_compaction(&base, Compaction::Merge(inputs), u64::MAX, threads)?;
         self.commit_compaction(tenant, prepared).map(|_| ())
     }
 
@@ -399,50 +404,37 @@ impl ShardRegistry {
         threads: usize,
     ) -> Result<PreparedCompaction, CompactionError> {
         let index = &base.superindex;
-        let (work, fallback) = match compaction {
+        let (inputs, outputs, fallback) = match compaction {
             Compaction::Merge(inputs) => {
                 let bound = base.one_shard_bytes(&inputs);
                 let merged = index.merge(&inputs, bound, reserve, threads)?;
-                (
-                    PreparedWork::Merge(inputs, merged.into_iter().collect()),
-                    false,
-                )
+                (inputs, merged.into_iter().collect(), false)
             }
             Compaction::Rewrite(segment) => {
                 let inputs = vec![segment];
                 match index.merge(&inputs, base.one_shard_bytes(&inputs), reserve, threads) {
-                    Ok(merged) => (
-                        PreparedWork::Merge(inputs, merged.into_iter().collect()),
-                        false,
-                    ),
+                    Ok(merged) => (inputs, merged.into_iter().collect(), false),
                     Err(e) if e.refused() => {
                         let readers = base.readers();
                         let singles =
                             index.singles(&inputs[0], |o| readers.get(&o).copied(), reserve)?;
-                        (PreparedWork::Merge(inputs, singles), true)
+                        (inputs, singles, true)
                     }
                     Err(e) => return Err(e),
                 }
             }
-            Compaction::Full => {
-                let bound = base.one_shard_bytes(index.segments());
-                (
-                    PreparedWork::Full(index.compact(bound, reserve, threads)?),
-                    false,
-                )
-            }
         };
         Ok(PreparedCompaction {
-            base: base.clone(),
-            work,
+            inputs,
+            outputs,
             fallback,
         })
     }
 
     /// Applies a prepared compaction to the tenant's current snapshot, which may have changed
-    /// since the compaction's base: shards installed or removed meanwhile are kept. Returns
-    /// whether it was applied; it is not when the current superindex no longer contains the
-    /// compacted segments.
+    /// since the compaction's base: shards installed or removed meanwhile are kept, and shards
+    /// renumbered meanwhile are found by their artifacts. Returns whether it was applied; it is
+    /// not when an input segment is no longer in the current superindex.
     pub fn commit_compaction(
         &self,
         tenant: TenantId,
@@ -450,54 +442,15 @@ impl ShardRegistry {
     ) -> Result<bool, CompactionError> {
         let _publication = self.publication.lock().expect("publication lock");
         let current = self.snapshot(tenant);
-        let (superindex, remap) = match prepared.work {
-            PreparedWork::Merge(inputs, outputs) => {
-                match current.superindex.replace_segments(&inputs, outputs) {
-                    Some(superindex) => (superindex, None),
-                    None => return Ok(false),
-                }
-            }
-            PreparedWork::Full(compacted) => match current
-                .superindex
-                .rebase_compaction(&prepared.base.superindex, compacted)
-            {
-                Some((superindex, remap)) => (superindex, Some(remap)),
-                None => return Ok(false),
-            },
-        };
-        // A full compaction renumbers every live shard, so every build is rebuilt.
-        let builds = match remap {
-            None => current.builds.clone(),
-            Some(remap) => {
-                let renumber = |s: &LoadedShard| LoadedShard {
-                    ordinal: match remap.get(s.ordinal as usize) {
-                        Some(Some(new)) => *new,
-                        _ => s.ordinal,
-                    },
-                    reader: s.reader.clone(),
-                };
-                current
-                    .builds
-                    .iter()
-                    .map(|(pin, build)| {
-                        let build = Build {
-                            parts: build
-                                .parts
-                                .iter()
-                                .map(|s| s.as_ref().map(renumber))
-                                .collect(),
-                            active: build.active.as_ref().map(|(shards, totals)| {
-                                (shards.iter().map(renumber).collect(), *totals)
-                            }),
-                        };
-                        (*pin, Arc::new(build))
-                    })
-                    .collect()
-            }
+        let Some(superindex) = current
+            .superindex
+            .replace(&prepared.inputs, prepared.outputs)
+        else {
+            return Ok(false);
         };
         let next = SearchSnapshot {
             desired: current.desired.clone(),
-            builds,
+            builds: current.builds.clone(),
             superindex,
             files: current.files,
             symbols: current.symbols,
@@ -520,7 +473,7 @@ impl SearchSnapshot {
 
     /// What the live shards of `segments` declare for their one-shard segments: their resident
     /// bytes less their readers, which stay charged whatever segment holds their keys.
-    fn one_shard_bytes(&self, segments: &[Arc<Segment>]) -> u64 {
+    fn one_shard_bytes(&self, segments: &[Segment]) -> u64 {
         let index = &self.superindex;
         let live: BTreeSet<u32> = segments
             .iter()
@@ -562,18 +515,17 @@ impl SearchSnapshot {
     }
 }
 
-/// A superindex compaction: a merge of some segments that keeps ordinals, a rewrite of one
-/// segment without its removed shards, or a full compaction that merges every segment and
-/// renumbers live shards densely.
+/// A superindex compaction: a merge of some segments, or a rewrite of one segment without its
+/// removed shards.
 pub enum Compaction {
-    Merge(Vec<Arc<Segment>>),
-    Rewrite(Arc<Segment>),
-    Full,
+    Merge(Vec<Segment>),
+    Rewrite(Segment),
 }
 
+/// A prepared compaction: its inputs and the segments that replace them.
 pub struct PreparedCompaction {
-    base: Arc<SearchSnapshot>,
-    work: PreparedWork,
+    inputs: Vec<Segment>,
+    outputs: Vec<Merged>,
     fallback: bool,
 }
 
@@ -582,12 +534,6 @@ impl PreparedCompaction {
     pub fn fallback(&self) -> bool {
         self.fallback
     }
-}
-
-enum PreparedWork {
-    /// Inputs and the segments that replace them.
-    Merge(Vec<Arc<Segment>>, Vec<Arc<Segment>>),
-    Full(Superindex),
 }
 
 /// A shard's place in its build: the build and its partition ordinal and count.
@@ -690,11 +636,33 @@ fn publish(
         };
         builds.insert(pin, Arc::new(build));
     }
+    densify(&mut builds, &mut superindex);
     Ok(SearchSnapshot::new(
         current.desired.clone(),
         builds,
         superindex,
     ))
+}
+
+/// Renumbers the superindex's live shards densely once removed ordinals outnumber them
+/// ([`Superindex::densify`]), and the loaded shards' ordinals with them.
+fn densify(builds: &mut BTreeMap<BuildPin, Arc<Build>>, superindex: &mut Superindex) {
+    let Some(remap) = superindex.densify() else {
+        return;
+    };
+    let renumber = |s: &LoadedShard| LoadedShard {
+        ordinal: remap[s.ordinal as usize].expect("loaded shards are live"),
+        reader: s.reader.clone(),
+    };
+    for build in builds.values_mut() {
+        *build = Arc::new(Build {
+            parts: build.parts.iter().map(|s| s.as_ref().map(renumber)).collect(),
+            active: build
+                .active
+                .as_ref()
+                .map(|(shards, totals)| (shards.iter().map(renumber).collect(), *totals)),
+        });
+    }
 }
 
 /// Validates a complete immutable build once, including cross-partition paths, and returns its

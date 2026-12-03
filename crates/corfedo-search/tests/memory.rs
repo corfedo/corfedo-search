@@ -269,8 +269,11 @@ fn a_shard_declares_its_reader_and_one_shard_segment() {
         // bounds its share of any segment they are merged into.
         let mut index = Superindex::default();
         index.insert(f.reference.id(), single).unwrap();
-        let encoded = index.compact(u64::MAX, u64::MAX, 1).unwrap();
-        let encoded = &encoded.segments()[0];
+        let encoded = index
+            .merge(index.segments(), u64::MAX, u64::MAX, 1)
+            .unwrap()
+            .unwrap();
+        let encoded = encoded.segment();
         assert_eq!(
             f.reader.one_shard_segment_bytes(),
             encoded.family_bytes().iter().sum::<usize>() as u64
