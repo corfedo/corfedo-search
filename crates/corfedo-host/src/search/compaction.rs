@@ -1,8 +1,10 @@
 //! Background compaction of each tenant's superindex and module index: once its first loads end,
 //! each is compacted into as few segments as the segment cap allows; while its shards change,
-//! new segments merge in tiers; once its shard set is quiet, the smallest segments merge up to
-//! the cap and segments of removed shards or builds are rewritten; and when a load waits for
-//! memory, segments of removed shards and builds are rewritten. Both indexes follow one policy
+//! new segments merge in tiers and a segment of which a quarter is removed is rewritten; once its
+//! shard set is quiet, the smallest segments merge up to the cap and segments of removed shards
+//! or builds are rewritten; and when a load waits for memory, segments of removed shards and
+//! builds are rewritten. A compaction stops when the compactor stops and, unless it reclaims
+//! memory, when a load waits for memory. Both indexes follow one policy
 //! and draw on one overlap pool. Commits are ordered with reconciliation by the node state lock.
 use super::{Node, permit_source};
 use corfedo_compaction::{Overlap, Workers};
@@ -127,7 +129,7 @@ impl Node {
     /// the pool. While the tenant's first loads run nothing is merged; when they end its
     /// segments are merged at once. Later, while its shards are installed or removed, segments
     /// of similar size are merged, so a shard or build is rewritten a few times instead of with
-    /// every compaction, and once the index's shard or build set has not changed for
+    /// every compaction, or else a segment of which a quarter is removed is rewritten, and once the index's shard or build set has not changed for
     /// `QUIET_COMPACTION` the smallest segments are merged up to the cap and segments holding
     /// removed shards or builds are rewritten. When a load waits for memory, the segments whose
     /// bytes exceed what their live shards or builds declare are rewritten first, those that
@@ -665,6 +667,9 @@ fn live<I: Segmented>(index: &I, segments: &[I::Segment]) -> BTreeMap<I::Id, usi
 /// Merges of the smallest segments and rewrites wait for this long without installs or removals
 /// in the tenant.
 const QUIET_COMPACTION: Duration = Duration::from_secs(5);
+/// The share of a segment's shards or builds, as a fraction, removed from which the segment is
+/// rewritten also while the tenant's set changes.
+const REWRITE_REMOVED: (u64, u64) = (1, 4);
 /// Segments merge in tiers of this factor: a tier holds segments of up to `MERGE_FACTOR^k`
 /// merged bytes ([`Segmented::merge_bytes`]).
 const MERGE_FACTOR: u64 = 8;
@@ -677,7 +682,8 @@ enum Work<S> {
 
 /// The work the policy selects in `index`: once its set is `quiet`, a merge of the smallest
 /// segments or else a rewrite of the segment with the most removed shards or builds; before, a
-/// tiered merge.
+/// tiered merge or else a rewrite of a segment of which at least [`REWRITE_REMOVED`] is removed,
+/// so that a tenant whose shards keep changing does not keep removed ones indefinitely.
 fn select<I: Segmented>(
     index: &I,
     quiet: bool,
@@ -685,7 +691,16 @@ fn select<I: Segmented>(
     refused: &Refused<I>,
 ) -> Option<(Kind, Work<I::Segment>)> {
     if !quiet {
-        return tiered_merge(index, fits, refused).map(|inputs| (Kind::Merge, Work::Merge(inputs)));
+        if let Some(inputs) = tiered_merge(index, fits, refused) {
+            return Some((Kind::Merge, Work::Merge(inputs)));
+        }
+        return most_removed(index, refused)
+            .filter(|s| {
+                let (removed, held) =
+                    ((index.held(s) - index.live(s)) as u64, index.held(s) as u64);
+                removed * REWRITE_REMOVED.1 >= held * REWRITE_REMOVED.0
+            })
+            .map(|segment| (Kind::Rewrite, Work::Rewrite(segment)));
     }
     if let Some(inputs) = smallest(index, fits, refused) {
         return Some((Kind::Full, Work::Merge(inputs)));

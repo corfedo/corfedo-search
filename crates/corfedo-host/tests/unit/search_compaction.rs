@@ -165,6 +165,61 @@ async fn merges_stay_within_the_cap_and_refused_inputs_are_not_selected_again() 
     run.await.unwrap().unwrap();
 }
 
+#[tokio::test]
+async fn while_shards_change_a_segment_of_which_a_quarter_is_removed_is_rewritten() {
+    let root = tempfile::tempdir().unwrap();
+    let a = built(root.path(), 63, "alpha");
+    let b = built(root.path(), 64, "beta");
+    let mut config = node_config(root.path());
+    config.compaction_ms = 60_000;
+    let node = open(root.path(), config, &[&a, &b]).await;
+    let _held = (node.overlap)
+        .reserve(node.overlap.usage().capacity, MemoryClass::Building)
+        .unwrap();
+    let stop = CancellationToken::new();
+    let run = tokio::spawn(node.clone().run_scheduler(stop.clone()));
+    node.reconcile(both(&node, 1, &a, &b)).await.unwrap();
+    ready(&node).await;
+    let index = index(&node);
+    // No merge fits, so only a rewrite can be selected while the shards change.
+    let none = |_: &[Segment]| false;
+    let mut refused = Refused::default();
+    let merged_of = |count: usize| {
+        let inputs = index.segments()[..count].to_vec();
+        let merged = (index.merge(&inputs, u64::MAX, &Overlap::unlimited(), 1))
+            .unwrap()
+            .unwrap();
+        let merged = index.replace(&inputs, vec![merged]).unwrap();
+        let segment = merged.segments()[0].clone();
+        assert_eq!(merged.live_shards(&segment), count);
+        (merged, segment)
+    };
+    let (merged, segment) = merged_of(4);
+    assert!(select(&merged, false, &none, &refused).is_none());
+    // One of four shards removed: the segment is rewritten without waiting for a quiet set.
+    let mut fewer = merged.clone();
+    fewer.remove(segment.shard_ordinals()[0]).unwrap();
+    match select(&fewer, false, &none, &refused) {
+        Some((Kind::Rewrite, Work::Rewrite(s))) => assert_eq!(s.id(), segment.id()),
+        _ => panic!("a rewrite of the segment"),
+    }
+    // A refused rewrite is not selected again.
+    refused.insert(&fewer, std::slice::from_ref(&segment));
+    assert!(select(&fewer, false, &none, &refused).is_none());
+    // One of five removed stays below the share until the set is quiet.
+    let refused = Refused::default();
+    let (merged, segment) = merged_of(5);
+    let mut fewer = merged.clone();
+    fewer.remove(segment.shard_ordinals()[0]).unwrap();
+    assert!(select(&fewer, false, &none, &refused).is_none());
+    assert!(matches!(
+        select(&fewer, true, &none, &refused),
+        Some((Kind::Rewrite, Work::Rewrite(_)))
+    ));
+    stop.cancel();
+    run.await.unwrap().unwrap();
+}
+
 /// A node whose tenant has segments of removed shards and whose next load, of build `c`, waits
 /// for memory another owner holds; `reconcile` of `with_c` starts that load.
 struct Reclaim {
@@ -200,7 +255,12 @@ async fn reclaim(root: &std::path::Path) -> Reclaim {
         .collect();
     let b = build(root, 64, &files, 4096);
     let c = build(root, 65, &[("c.rs", "pub fn gamma() {}")], 4096);
-    let node = open(root, node_config(root), &[&a, &b, &c]).await;
+    // The compactor runs only when woken: when the first loads end and when a load waits for
+    // memory. On its interval it would rewrite the segments of the withdrawn shards while the
+    // tenant's shards change, before a load waits.
+    let mut config = node_config(root);
+    config.compaction_ms = 60_000;
+    let node = open(root, config, &[&a, &b, &c]).await;
     let stop = CancellationToken::new();
     let run = tokio::spawn(node.clone().run_scheduler(stop.clone()));
     node.reconcile(both(&node, 1, &a, &b)).await.unwrap();
