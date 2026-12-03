@@ -148,7 +148,7 @@ fn indexer(env: &mut Variables) -> Option<IndexerConfig> {
     let common = common(env);
     let slots = env.required("SLOTS");
     let max_build_memory_bytes = env.required("MAX_BUILD_MEMORY_BYTES");
-    let renewal_ms = env.or("RENEWAL_MS", 1000);
+    let renewal_ms = env.or("RENEWAL_MS", 5000);
     let git_timeout_ms = env.required("GIT_TIMEOUT_MS");
     let git_ca_bundle = env.optional("GIT_CA_BUNDLE");
     let max_pending_results = env.or("MAX_PENDING_RESULTS", 100);

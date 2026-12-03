@@ -113,7 +113,7 @@ CORFEDO_COMPUTE_SLOTS=8
 | `CORFEDO_SLOTS` | required | Build attempts that run at once, 1–64. |
 | `CORFEDO_MAX_BUILD_MEMORY_BYTES` | required | Working memory of all running builds, at least 256 MiB; see [memory](memory.md#indexer-build-memory). |
 | `CORFEDO_GIT_TIMEOUT_MS` | required | Bound of one Git command, 100–3600000. |
-| `CORFEDO_RENEWAL_MS` | 1000 | Lease renewal interval, 10–60000. |
+| `CORFEDO_RENEWAL_MS` | 5000 | Lease renewal interval, 10–60000. |
 | `CORFEDO_MAX_PENDING_RESULTS` | 100 | Running attempts and undelivered terminal records together, `slots`–100000. |
 | `CORFEDO_GIT_CA_BUNDLE` | Git's default trust store | Absolute path of a PEM CA bundle for private HTTPS Git hosts; it must be an existing file at startup. |
 | `CORFEDO_REPOSITORY_CACHE_MAX_BYTES` | no cache | Bytes all cache entries may hold, at least 64 MiB. |

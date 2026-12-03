@@ -213,7 +213,7 @@ fn an_indexer_reads_its_variables_and_has_no_repository_cache_without_them() {
             config.git_timeout_ms,
             config.max_pending_results
         ),
-        (1000, 300_000, 100)
+        (5000, 300_000, 100)
     );
     assert_eq!(config.git_ca_bundle, None);
     assert!(config.repository_cache.is_none());
