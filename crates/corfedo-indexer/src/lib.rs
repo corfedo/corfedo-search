@@ -26,11 +26,11 @@ pub const MAX_PARTITION_BYTES: usize = 128 * 1024 * 1024;
 /// with no other change. The
 /// platform rebuilds every repository when its target revision changes. `tests/output_revision.rs` fails when the
 /// output of its corpus changes without an increment.
-pub const OUTPUT_REVISION: u32 = 1;
+pub const OUTPUT_REVISION: u32 = 2;
 /// The oldest output revision whose artifacts this release's search nodes load. It rises when a release stops reading
 /// older output; search nodes report it at registration, and Control serves no build below it.
 /// `corfedo-host/tests/search_min_read_output.rs` loads a committed build at this revision.
-pub const MIN_READ_OUTPUT_REVISION: u32 = 1;
+pub const MIN_READ_OUTPUT_REVISION: u32 = 2;
 const _: () = assert!(MIN_READ_OUTPUT_REVISION <= OUTPUT_REVISION);
 
 #[derive(Clone, Default)]

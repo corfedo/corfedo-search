@@ -51,7 +51,7 @@ Four numbers describe compatibility. Each changes for its own reason, and none f
 | --- | --- | --- | --- |
 | Protocol version | `corfedo_protocol::SEARCH_PROTOCOL_VERSIONS`, `INDEXER_PROTOCOL_VERSIONS` | 1 | Wire version, per role. |
 | Artifact format | `corfedo_shard::FORMAT_VERSION` | 1 | Layout of persisted artifacts, in `ArtifactReference.format_version`. |
-| Build output revision | `corfedo_indexer::OUTPUT_REVISION`, `MIN_READ_OUTPUT_REVISION` | 1, 1 | Which output the same commit and inputs build to. |
+| Build output revision | `corfedo_indexer::OUTPUT_REVISION`, `MIN_READ_OUTPUT_REVISION` | 2, 2 | Which output the same commit and inputs build to. |
 | Release | Workspace version in `Cargo.toml` | SemVer | The engine release and the package version. |
 
 **Protocol version and artifact format.** At registration a node lists `supported_protocol_versions` and
