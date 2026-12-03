@@ -29,10 +29,7 @@
 use crate::{
     PostingList,
     layout::{align_up, u32_at, u64_at},
-    presence::{
-        TAG_BITMAP, TAG_LIST, TAG_SINGLE, bitmap_bytes, read_varint, strict_varint, validate_list,
-        varint_len,
-    },
+    presence::{ListEncoding, read_list, read_varint, strict_varint, validate_list, varint_len},
 };
 use anyhow::{Context, Result, ensure};
 use std::cmp::Ordering;
@@ -643,46 +640,13 @@ impl<'a> TokenEntries<'a> {
             if mask & field.bit() == 0 {
                 continue;
             }
-            let descriptor = read_varint(self.body, &mut self.at)?;
-            let value = u32::try_from(descriptor >> 2).ok()?;
-            let (files, list_len) = match descriptor & 3 {
-                TAG_SINGLE => (PostingList::Single(value), 0),
-                TAG_BITMAP => {
-                    let words = bitmap_bytes(universe);
-                    let words_at = self
-                        .arena
-                        .get(self.list_at..self.list_at.checked_add(words)?)?;
-                    (
-                        PostingList::Bitmap {
-                            words: words_at,
-                            count: value,
-                            universe,
-                        },
-                        words,
-                    )
-                }
-                TAG_LIST => {
-                    let len = self.varint()?;
-                    let bytes = self
-                        .arena
-                        .get(self.list_at..self.list_at.checked_add(len)?)?;
-                    (
-                        PostingList::Varint {
-                            bytes,
-                            count: value,
-                            universe,
-                        },
-                        len,
-                    )
-                }
-                _ => return None,
-            };
-            if let PostingList::Single(v) = files
-                && v >= universe
-            {
-                return None;
-            }
-            self.list_at += list_len;
+            let files = read_list(
+                self.body,
+                &mut self.at,
+                self.arena,
+                &mut self.list_at,
+                universe,
+            )?;
             let counts_len = if field == TokenField::Content {
                 self.varint()?
             } else {
@@ -973,40 +937,23 @@ impl TokenEncoder {
         }
         self.sizes.posting_count += count as u64;
         let files = postings.clone().map(|(file, _)| file);
-        if count == 1 {
-            let ordinal = files.clone().next().expect("one ordinal");
-            debug_assert!(ordinal < self.universe);
-            self.body_varint((u64::from(ordinal) << 2) | TAG_SINGLE);
-        } else {
-            let mut list_len = 0usize;
-            let mut prior: Option<u32> = None;
-            for v in files.clone() {
-                debug_assert!(v < self.universe && prior.is_none_or(|p| p < v));
-                list_len += varint_len(u64::from(prior.map_or(v, |p| v - p - 1)));
-                prior = Some(v);
-            }
-            let words = bitmap_bytes(self.universe);
-            if words < list_len {
-                self.body_varint(((count as u64) << 2) | TAG_BITMAP);
-                if let Output::Write {
-                    bytes, arena_at, ..
-                } = &mut self.out
-                {
-                    for v in files {
-                        bytes[*arena_at + v as usize / 8] |= 1 << (v % 8);
-                    }
-                    *arena_at += words;
-                }
-                self.sizes.arena_len += words as u64;
-            } else {
-                self.body_varint(((count as u64) << 2) | TAG_LIST);
-                self.body_varint(list_len as u64);
-                let mut prior: Option<u32> = None;
-                for v in files {
-                    self.arena_varint(u64::from(prior.map_or(v, |p| v - p - 1)));
-                    prior = Some(v);
-                }
-            }
+        let encoding = ListEncoding::of(self.universe, &files);
+        self.sizes.body_len += encoding.body() as u64;
+        self.sizes.arena_len += encoding.arena() as u64;
+        if let Output::Write {
+            bytes,
+            body_at,
+            arena_at,
+            body_end,
+            ..
+        } = &mut self.out
+        {
+            // The arena follows the body, so one split serves both.
+            let arena_start = align_up(*body_end);
+            let (body, arena) = bytes.split_at_mut(arena_start);
+            let mut arena_local = *arena_at - arena_start;
+            encoding.write(files, body, body_at, arena, &mut arena_local);
+            *arena_at = arena_start + arena_local;
         }
         if field == TokenField::Content {
             let counts_len: usize = postings

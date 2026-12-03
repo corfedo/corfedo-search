@@ -71,17 +71,14 @@ pub const SHARD_LOAD_BYTES: u64 =
     LOAD_BYTES_PER_FILE * MAX_FILES as u64 + LOAD_LANGUAGE_KEY_BYTES + LOAD_FIXED_BYTES;
 // `EngineLimits.ShardLoadBytes` in the protocol package ships this value.
 const _: () = assert!(SHARD_LOAD_BYTES == 869_632);
-/// The managed memory a search node retains for a loaded shard: its reader and its one-shard
-/// superindex segment. Search nodes check a load's charge against the reference's declared value.
+/// The managed memory a search node retains for a loaded shard: its reader and its share of the
+/// superindex ([`ShardReader::superindex_bytes`]). Search nodes check a load's charge against the
+/// reference's declared value.
 pub fn shard_resident_bytes(bytes: &[u8]) -> Result<u64> {
     let ranges = crate::format::decode_section_table(bytes, bytes.len(), false)?;
     let header = crate::format::decode_container_identity(bytes, &ranges)?;
     let layout = validate_layout(bytes, ranges, &header, Check::Open)?;
-    let segment = layout.one_shard_segment_bytes(bytes, |family| {
-        layout.postings[family]
-            .view(&bytes[layout.sections[(SECTION_CONTENT_POSTINGS as usize) + family - 1].clone()])
-    });
-    Ok(layout.reader_bytes() + segment + SEGMENT_FIXED_BYTES)
+    Ok(layout.reader_bytes() + layout.superindex_bytes)
 }
 
 #[derive(Clone, Debug)]
@@ -93,6 +90,8 @@ pub(crate) struct Layout {
     units: ContentUnits,
     /// Content, tail, symbol and path posting sections.
     postings: [PostingLayout; 4],
+    /// See [`ShardReader::superindex_bytes`].
+    superindex_bytes: u64,
     tokens: TokenLayout,
 }
 
@@ -115,41 +114,39 @@ impl Layout {
 
     /// The distinct language keys of the language table, ascending.
     fn language_keys(&self, bytes: &[u8]) -> Vec<u32> {
-        let files = &bytes[self.sections[SECTION_FILES as usize - 1].clone()];
-        let strings = &bytes[self.sections[SECTION_STRINGS as usize - 1].clone()];
-        let mut keys: Vec<u32> = (0..u32_at(files, 4) as usize)
-            .map(|i| {
-                let (offset, len) = (u32_at(files, 8 + i * 8), u32_at(files, 12 + i * 8));
-                crate::grams::language_key(
-                    &strings[offset as usize..offset as usize + len as usize],
-                )
-            })
-            .collect();
-        keys.sort_unstable();
-        keys.dedup();
-        keys
+        language_keys(
+            &bytes[self.sections[SECTION_FILES as usize - 1].clone()],
+            &bytes[self.sections[SECTION_STRINGS as usize - 1].clone()],
+        )
     }
+}
 
-    fn one_shard_segment_bytes<'a>(
-        &self,
-        bytes: &[u8],
-        postings: impl Fn(usize) -> PostingIndex<'a>,
-    ) -> u64 {
-        let measure = |keys: &mut dyn Iterator<Item = u32>| {
-            let mut encoder = crate::PostingEncoder::measure(1, crate::SEGMENT_BLOCK_KEYS);
-            for key in keys {
-                encoder.push(key, std::iter::once(0));
-            }
-            encoder
-                .sizes()
-                .section_len(crate::SEGMENT_BLOCK_KEYS)
-                .expect("one-shard segment") as u64
-        };
-        (0..3)
-            .map(|family| measure(&mut postings(family).entries().map(|(key, _)| key)))
-            .sum::<u64>()
-            + measure(&mut self.language_keys(bytes).into_iter())
-    }
+/// The distinct language keys of a language table, ascending.
+fn language_keys(files: &[u8], strings: &[u8]) -> Vec<u32> {
+    let mut keys: Vec<u32> = (0..u32_at(files, 4) as usize)
+        .map(|i| {
+            let (offset, len) = (u32_at(files, 8 + i * 8), u32_at(files, 12 + i * 8));
+            crate::grams::language_key(&strings[offset as usize..offset as usize + len as usize])
+        })
+        .collect();
+    keys.sort_unstable();
+    keys.dedup();
+    keys
+}
+
+/// What a shard declares for its keys in the superindex: for its content, tail and symbol
+/// sections and its language keys what they take in any segment they are merged into, at most
+/// ([`crate::superindex_bound`]), and a segment payload's fixed bytes. The language keys' share
+/// also covers their copy in the shard's one-shard segment, 4 bytes per key.
+fn superindex_bytes(postings: [PostingIndex<'_>; 3], languages: &[u32]) -> u64 {
+    let deltas = languages
+        .windows(2)
+        .map(|w| crate::presence::varint_len(u64::from(w[1] - w[0])) as u64)
+        .sum();
+    let count = languages.len() as u64;
+    postings.iter().map(|p| p.superindex_bound()).sum::<u64>()
+        + crate::superindex_bound(count, deltas).max(std::mem::size_of::<u32>() as u64 * count)
+        + SEGMENT_FIXED_BYTES
 }
 
 impl ContentUnits {
@@ -335,15 +332,17 @@ impl ShardReader {
         Ok(self.layout.reader_bytes())
     }
 
-    /// Encoded bytes of the shard's one-shard superindex segment: its content quadgram, content
-    /// tail, symbol trigram and language keys, each with the list `{0}`.
-    pub fn one_shard_segment_bytes(&self) -> u64 {
-        self.layout
-            .one_shard_segment_bytes(self.mapping.bytes(), |family| self.postings(family))
+    /// What the shard declares for its keys in the superindex: what its content quadgram,
+    /// content tail, symbol trigram and language keys take in any segment they are merged into,
+    /// at most ([`crate::superindex_bound`]), or in its one-shard segment, and a segment
+    /// payload's fixed bytes. Opening the shard computes it from the posting section headers and
+    /// the language table.
+    pub fn superindex_bytes(&self) -> u64 {
+        self.layout.superindex_bytes
     }
 
-    /// Heap bytes of the sorted key list that measuring or building the one-shard superindex
-    /// segment holds: 4 bytes per language table entry for the language keys.
+    /// Heap bytes of the language key list that building the shard's one-shard superindex
+    /// segment sorts and keeps: 4 bytes per language table entry.
     pub fn one_shard_key_list_bytes(&self) -> u64 {
         std::mem::size_of::<u32>() as u64 * u64::from(self.language_count())
     }
@@ -929,13 +928,21 @@ pub(crate) fn validate_layout(
         "module records length"
     );
 
+    let postings: [PostingLayout; 4] = postings.try_into().expect("four posting families");
+    let superindex_bytes = superindex_bytes(
+        std::array::from_fn(|family| {
+            postings[family].view(section(SECTION_CONTENT_POSTINGS + family as u32))
+        }),
+        &language_keys(files, strings_bytes),
+    );
     Ok(Layout {
         sections,
         files_at,
         file_count,
         symbol_count,
         units,
-        postings: postings.try_into().expect("four posting families"),
+        postings,
+        superindex_bytes,
         tokens,
     })
 }

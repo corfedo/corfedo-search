@@ -36,22 +36,23 @@ impl PreparedShard {
         Self { reader, segment }
     }
 
-    /// The caller reserves the load's charge before opening the reader. The reader and segment
-    /// must stay within the bytes the shard declares resident; the remainder is released when
-    /// the charge drops.
+    /// The caller reserves the load's charge before opening the reader. The bytes the shard
+    /// declares resident must cover its reader and its superindex share
+    /// ([`ShardReader::superindex_bytes`]), which covers its one-shard segment; the remainder
+    /// is released when the charge drops.
     pub fn with_memory_charge(
         reader: ShardReader,
         charge: MemoryCharge,
     ) -> Result<Self, MemoryError> {
         let mut charge = charge;
         let reader_bytes = reader.memory_charge_bytes()?;
-        let resident = reader.reference().resident_bytes();
+        if reader_bytes + reader.superindex_bytes() > reader.reference().resident_bytes() {
+            return Err(MemoryError::Underestimated);
+        }
         let reader =
             Arc::new(reader.with_memory_charge(charge.split(reader_bytes, MemoryClass::Reader)?)?);
         let segment = Segment::single_with(reader.clone(), |segment_bytes| {
-            if reader_bytes + segment_bytes > resident {
-                return Err(MemoryError::Underestimated);
-            }
+            debug_assert!(segment_bytes <= reader.superindex_bytes());
             charge
                 .split(segment_bytes, MemoryClass::Superindex)
                 .map(Some)
@@ -389,46 +390,45 @@ impl ShardRegistry {
         let threads = std::thread::available_parallelism().map_or(1, usize::from);
         let inputs = base.superindex.segments().to_vec();
         let prepared =
-            Self::prepare_compaction(&base, Compaction::Merge(inputs), u64::MAX, threads)?;
+            Self::prepare_compaction(&base, Compaction::Merge(inputs), u64::MAX, threads)?
+                .expect("the snapshot's own segments");
         self.commit_compaction(tenant, prepared).map(|_| ())
     }
 
     /// Computes a compaction of `base` on up to `threads` threads without holding any registry
-    /// lock. Its new segments stay within the one-shard segments of their live shards, and its
-    /// reservation within `reserve`. A refused rewrite falls back to the live shards' one-shard
-    /// segments.
+    /// lock, or none when an input segment is not in `base`. The inputs may come from another
+    /// snapshot: the compaction reads `base`'s segments that hold their payloads. Its new
+    /// segments stay within what their live shards declare for their keys, and its reservation
+    /// within `reserve`. A refused rewrite falls back to the live shards' one-shard segments.
     pub fn prepare_compaction(
         base: &Arc<SearchSnapshot>,
         compaction: Compaction,
         reserve: u64,
         threads: usize,
-    ) -> Result<PreparedCompaction, CompactionError> {
+    ) -> Result<Option<PreparedCompaction>, CompactionError> {
         let index = &base.superindex;
-        let (inputs, outputs, fallback) = match compaction {
-            Compaction::Merge(inputs) => {
-                let bound = base.one_shard_bytes(&inputs);
-                let merged = index.merge(&inputs, bound, reserve, threads)?;
-                (inputs, merged.into_iter().collect(), false)
-            }
-            Compaction::Rewrite(segment) => {
-                let inputs = vec![segment];
-                match index.merge(&inputs, base.one_shard_bytes(&inputs), reserve, threads) {
-                    Ok(merged) => (inputs, merged.into_iter().collect(), false),
-                    Err(e) if e.refused() => {
-                        let readers = base.readers();
-                        let singles =
-                            index.singles(&inputs[0], |o| readers.get(&o).copied(), reserve)?;
-                        (inputs, singles, true)
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
+        let (inputs, rewrite) = match compaction {
+            Compaction::Merge(inputs) => (inputs, false),
+            Compaction::Rewrite(segment) => (vec![segment], true),
         };
-        Ok(PreparedCompaction {
+        let Some(inputs) = index.resolve(&inputs) else {
+            return Ok(None);
+        };
+        let merged = index.merge(&inputs, base.superindex_bytes(&inputs), reserve, threads);
+        let (outputs, fallback) = match merged {
+            Ok(merged) => (merged.into_iter().collect(), false),
+            Err(e) if rewrite && e.refused() => {
+                let readers = base.readers();
+                let singles = index.singles(&inputs[0], |o| readers.get(&o).copied(), reserve)?;
+                (singles, true)
+            }
+            Err(e) => return Err(e),
+        };
+        Ok(Some(PreparedCompaction {
             inputs,
             outputs,
             fallback,
-        })
+        }))
     }
 
     /// Applies a prepared compaction to the tenant's current snapshot, which may have changed
@@ -471,9 +471,9 @@ impl SearchSnapshot {
             .collect()
     }
 
-    /// What the live shards of `segments` declare for their one-shard segments: their resident
-    /// bytes less their readers, which stay charged whatever segment holds their keys.
-    fn one_shard_bytes(&self, segments: &[Segment]) -> u64 {
+    /// What the live shards of `segments` declare for their keys in the superindex
+    /// ([`ShardReader::superindex_bytes`]).
+    fn superindex_bytes(&self, segments: &[Segment]) -> u64 {
         let index = &self.superindex;
         let live: BTreeSet<u32> = segments
             .iter()
@@ -484,11 +484,7 @@ impl SearchSnapshot {
             .values()
             .flat_map(|b| b.parts.iter().flatten())
             .filter(|s| live.contains(&s.ordinal))
-            .map(|s| {
-                s.reference()
-                    .resident_bytes()
-                    .saturating_sub(s.reader.memory_charge_bytes().unwrap_or(0))
-            })
+            .map(|s| s.reader.superindex_bytes())
             .sum()
     }
 
@@ -656,7 +652,11 @@ fn densify(builds: &mut BTreeMap<BuildPin, Arc<Build>>, superindex: &mut Superin
     };
     for build in builds.values_mut() {
         *build = Arc::new(Build {
-            parts: build.parts.iter().map(|s| s.as_ref().map(renumber)).collect(),
+            parts: build
+                .parts
+                .iter()
+                .map(|s| s.as_ref().map(renumber))
+                .collect(),
             active: build
                 .active
                 .as_ref()

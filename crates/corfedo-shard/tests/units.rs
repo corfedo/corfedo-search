@@ -168,16 +168,13 @@ fn postings_by_file_are_a_semantic_error_when_a_file_has_several_units() {
             (k, list)
         })
         .collect();
-    let changed = replace(
-        &bytes,
-        6,
-        encode_postings(6, SHARD_BLOCK_KEYS, |e| {
-            for (k, l) in &lists {
-                e.push(*k, l.iter().copied());
-            }
-        })
-        .unwrap(),
-    );
+    let section = encode_postings(6, SHARD_BLOCK_KEYS, |e| {
+        for (k, l) in &lists {
+            e.push(*k, l.iter().copied());
+        }
+    })
+    .unwrap();
+    let changed = replace(&bytes, 6, section);
     assert!(admit(&changed).is_ok());
     assert!(verify_artifact_semantics(&changed).is_err());
 }

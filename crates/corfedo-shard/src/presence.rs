@@ -1,26 +1,38 @@
 //! Blocked posting indexes shared by shard sections and superindex segments.
 //!
 //! ```text
-//! offset 0   universe       u32
-//! offset 4   key_count      u32
-//! offset 8   block_keys     u32
-//! offset 12  reserved       u32   0
-//! offset 16  body_len       u32
-//! offset 20  arena_len      u32
-//! offset 24  posting_count  u64
+//! offset 0   universe          u32
+//! offset 4   key_count         u32
+//! offset 8   block_keys        u32
+//! offset 12  key_delta_bytes   u32   over every key after the first, the varint length of its
+//!                                    gap to the key before it
+//! offset 16  body_len          u32
+//! offset 20  arena_len         u32
+//! offset 24  posting_count     u64
 //! offset 32  ceil(key_count / block_keys) × { first_key u32, body_offset u32, arena_offset u32 }
-//!            body: per key a varint key delta (0 for a block's first key) and a varint
-//!            descriptor `(value << 2) | tag`; LIST descriptors are followed by a varint
-//!            byte length
+//!            body: per key a varint key delta (0 for a block's first key) and its list's
+//!            descriptor
 //!            zero padding to a multiple of 8 from the section start
 //!            arena: the LIST and BITMAP lists of each block, in key order
 //! ```
 //!
-//! Tags: 0 LIST (value = count ≥ 2; first ordinal, then `next − previous − 1`, as
-//! varints), 1 BITMAP (value = count; `ceil(universe / 64)` little-endian words), 2 SINGLE
-//! (value = the ordinal, no arena bytes). A single ordinal is SINGLE; otherwise a list is
-//! a BITMAP exactly when the bitmap is smaller than its LIST bytes, so the encoding of a
-//! set of lists is unique.
+//! A list's descriptor starts with one byte:
+//!
+//! ```text
+//! 0..=127    SINGLE: the ordinal
+//! 128..=191  SINGLE: an ordinal in 128..16,384, its high six bits, then one byte of its low bits
+//! 192..=207  PAIR: the first ordinal f and the gap g = second − f − 1, both below 16,384, as the
+//!            28 bits (f << 14) | g over the byte's low four bits and three more bytes
+//! 224..=239  LIST of 3 + (byte − 224) ordinals, then a varint byte length
+//! 240        LIST: a varint count, then a varint byte length
+//! 241        BITMAP: a varint count; `ceil(universe / 64)` little-endian words in the arena
+//! 242        SINGLE: an ordinal of at least 16,384, as a varint
+//! ```
+//!
+//! A LIST's arena bytes are its first ordinal, then `next − previous − 1`, as varints. A list
+//! of one ordinal is a SINGLE, of two ordinals that fit a PAIR a PAIR; otherwise a list is a
+//! BITMAP exactly when the bitmap is smaller than its LIST bytes, and a LIST of 3 to 18
+//! ordinals takes the short form, so the encoding of a set of lists is unique.
 //!
 //! Readers bound every offset, varint and ordinal by the section and the universe, so
 //! arbitrary bytes behind a valid header never read out of bounds; a malformed list ends
@@ -32,13 +44,94 @@ pub const POSTING_HEADER: usize = 32;
 /// Keys per block in shard sections.
 pub const SHARD_BLOCK_KEYS: u32 = 8;
 /// Keys per block in superindex segments.
-pub const SEGMENT_BLOCK_KEYS: u32 = 16;
+pub const SEGMENT_BLOCK_KEYS: u32 = 32;
 const BLOCK_HEADER: usize = 12;
-pub(crate) const TAG_LIST: u64 = 0;
-pub(crate) const TAG_BITMAP: u64 = 1;
-pub(crate) const TAG_SINGLE: u64 = 2;
-/// A `u32` value, or a `u32` count shifted past a two-bit tag, fits five varint bytes.
+/// A `u32` value fits five varint bytes.
 const MAX_VARINT: usize = 5;
+/// The body is padded to a multiple of 8 bytes.
+const MAX_PADDING: u64 = 7;
+/// First bytes of the descriptors; see the module documentation.
+const SHORT_SINGLE: u8 = 128;
+const PAIR: u8 = 192;
+const PAIR_END: u8 = 207;
+const SHORT_LIST: u8 = 224;
+const LIST: u8 = 240;
+const BITMAP: u8 = 241;
+const LONG_SINGLE: u8 = 242;
+/// Two-byte SINGLE ordinals, and a PAIR's first ordinal and gap, are below this.
+pub const SHORT_ORDINALS: u32 = 1 << 14;
+/// The counts of a short LIST.
+const SHORT_LIST_COUNTS: std::ops::RangeInclusive<u32> = 3..=18;
+
+/// Whether the ascending ordinals `first` and `second` fit a PAIR.
+#[inline]
+fn pairs(first: u32, second: u32) -> bool {
+    first < SHORT_ORDINALS && second - first - 1 < SHORT_ORDINALS
+}
+
+/// Reads the descriptor at `body[*at..]` and its list at `arena[*arena_at..]`, advancing both;
+/// `None` when they are out of bounds, malformed or hold an ordinal beyond `universe`.
+#[inline]
+pub(crate) fn read_list<'a>(
+    body: &[u8],
+    at: &mut usize,
+    arena: &'a [u8],
+    arena_at: &mut usize,
+    universe: u32,
+) -> Option<PostingList<'a>> {
+    let first = *body.get(*at)?;
+    *at += 1;
+    let list = match first {
+        0..SHORT_SINGLE => PostingList::Single(u32::from(first)),
+        SHORT_SINGLE..PAIR => {
+            let low = *body.get(*at)?;
+            *at += 1;
+            PostingList::Single((u32::from(first - SHORT_SINGLE) << 8) | u32::from(low))
+        }
+        PAIR..=PAIR_END => {
+            let rest = body.get(*at..*at + 3)?;
+            *at += 3;
+            let value = (u32::from(first - PAIR) << 24)
+                | (u32::from(rest[0]) << 16)
+                | (u32::from(rest[1]) << 8)
+                | u32::from(rest[2]);
+            let f = value >> 14;
+            PostingList::Pair(f, f + (value & (SHORT_ORDINALS - 1)) + 1)
+        }
+        SHORT_LIST..=LIST => {
+            let count = if first == LIST {
+                u32::try_from(read_varint(body, at)?).ok()?
+            } else {
+                u32::from(first - SHORT_LIST) + SHORT_LIST_COUNTS.start()
+            };
+            let len = usize::try_from(read_varint(body, at)?).ok()?;
+            let bytes = arena.get(*arena_at..arena_at.checked_add(len)?)?;
+            *arena_at += len;
+            PostingList::Varint {
+                bytes,
+                count,
+                universe,
+            }
+        }
+        BITMAP => {
+            let count = u32::try_from(read_varint(body, at)?).ok()?;
+            let len = bitmap_bytes(universe);
+            let words = arena.get(*arena_at..arena_at.checked_add(len)?)?;
+            *arena_at += len;
+            PostingList::Bitmap {
+                words,
+                count,
+                universe,
+            }
+        }
+        LONG_SINGLE => PostingList::Single(u32::try_from(read_varint(body, at)?).ok()?),
+        _ => return None,
+    };
+    match list {
+        PostingList::Single(v) | PostingList::Pair(_, v) if v >= universe => None,
+        list => Some(list),
+    }
+}
 
 #[inline]
 pub(crate) fn varint_len(value: u64) -> usize {
@@ -77,7 +170,7 @@ pub(crate) fn strict_varint(bytes: &[u8], at: &mut usize, max: u64) -> Result<u6
     Ok(value)
 }
 
-/// Checks the list descriptor at `body[*at..]` and its list at `arena[*arena_at..]`: tag,
+/// Checks the list descriptor at `body[*at..]` and its list at `arena[*arena_at..]`: form,
 /// count, canonical representation, ordinals strictly increasing below `universe` and the exact
 /// LIST length. Advances both offsets past them.
 pub(crate) fn validate_list<'a>(
@@ -88,66 +181,106 @@ pub(crate) fn validate_list<'a>(
     universe: u32,
 ) -> Result<PostingList<'a>> {
     let words = bitmap_bytes(universe);
-    let descriptor = strict_varint(body, at, (u64::from(u32::MAX) << 2) | 3)?;
-    let value = descriptor >> 2;
-    match descriptor & 3 {
-        TAG_SINGLE => {
-            ensure!(value < u64::from(universe), "posting ordinal bound");
-            Ok(PostingList::Single(value as u32))
+    let first = *body.get(*at).context("posting descriptor bounds")?;
+    *at += 1;
+    match first {
+        0..SHORT_SINGLE => {
+            ensure!(u32::from(first) < universe, "posting ordinal bound");
+            Ok(PostingList::Single(u32::from(first)))
         }
-        TAG_BITMAP => {
-            let bitmap = arena
-                .get(*arena_at..*arena_at + words)
-                .context("posting bitmap bounds")?;
-            let (mut popcount, mut list_len, mut prior) = (0u64, 0usize, None);
-            for (w, chunk) in bitmap.as_chunks::<8>().0.iter().enumerate() {
-                let mut bits = u64::from_le_bytes(*chunk);
-                popcount += u64::from(bits.count_ones());
-                while bits != 0 {
-                    let v = w as u32 * 64 + bits.trailing_zeros();
-                    bits &= bits - 1;
-                    ensure!(v < universe, "posting bitmap high bits");
-                    list_len += varint_len(u64::from(prior.map_or(v, |p: u32| v - p - 1)));
-                    prior = Some(v);
-                }
-            }
+        SHORT_SINGLE..PAIR | PAIR..=PAIR_END => {
+            *at -= 1;
+            let list =
+                read_list(body, at, arena, arena_at, universe).context("posting ordinal bound")?;
             ensure!(
-                value >= 2 && popcount == value && words < list_len,
-                "posting bitmap count/canonical form"
+                !matches!(list, PostingList::Single(v) if v < u32::from(SHORT_SINGLE)),
+                "posting single canonical form"
             );
-            *arena_at += words;
-            Ok(PostingList::Bitmap {
-                words: bitmap,
-                count: value as u32,
-                universe,
-            })
+            Ok(list)
         }
-        TAG_LIST => {
+        SHORT_LIST..=LIST => {
+            let count = if first == LIST {
+                let count = strict_varint(body, at, u64::from(u32::MAX))? as u32;
+                ensure!(
+                    count == 2 || count > *SHORT_LIST_COUNTS.end(),
+                    "posting list count/canonical form"
+                );
+                count
+            } else {
+                u32::from(first - SHORT_LIST) + SHORT_LIST_COUNTS.start()
+            };
             let len = strict_varint(body, at, u64::from(u32::MAX))? as usize;
             let list = arena
                 .get(*arena_at..*arena_at + len)
                 .context("posting list bounds")?;
-            ensure!(
-                value >= 2 && len <= words,
-                "posting list count/canonical form"
-            );
+            ensure!(len <= words, "posting list count/canonical form");
             let mut p = 0;
             let mut ordinal = strict_varint(list, &mut p, u64::from(u32::MAX))?;
-            for i in 1..=value {
+            let head = ordinal;
+            for i in 1..=count {
                 ensure!(ordinal < u64::from(universe), "posting ordinal bound");
-                if i < value {
+                if i < count {
                     ordinal += strict_varint(list, &mut p, u64::from(u32::MAX))? + 1;
+                }
+                if i == 1 && count == 2 {
+                    ensure!(
+                        !pairs(head as u32, (ordinal.min(u64::from(u32::MAX))) as u32),
+                        "posting pair canonical form"
+                    );
                 }
             }
             ensure!(p == len, "posting list length");
             *arena_at += len;
             Ok(PostingList::Varint {
                 bytes: list,
-                count: value as u32,
+                count,
                 universe,
             })
         }
-        _ => bail!("posting descriptor tag"),
+        BITMAP => {
+            let count = strict_varint(body, at, u64::from(u32::MAX))?;
+            let bitmap = arena
+                .get(*arena_at..*arena_at + words)
+                .context("posting bitmap bounds")?;
+            let (mut popcount, mut list_len, mut prior) = (0u64, 0usize, None);
+            let mut head = [0u32; 2];
+            for (w, chunk) in bitmap.as_chunks::<8>().0.iter().enumerate() {
+                let mut bits = u64::from_le_bytes(*chunk);
+                while bits != 0 {
+                    let v = w as u32 * 64 + bits.trailing_zeros();
+                    bits &= bits - 1;
+                    ensure!(v < universe, "posting bitmap high bits");
+                    if popcount < 2 {
+                        head[popcount as usize] = v;
+                    }
+                    popcount += 1;
+                    list_len += varint_len(u64::from(prior.map_or(v, |p: u32| v - p - 1)));
+                    prior = Some(v);
+                }
+            }
+            ensure!(
+                count >= 2
+                    && popcount == count
+                    && words < list_len
+                    && !(count == 2 && pairs(head[0], head[1])),
+                "posting bitmap count/canonical form"
+            );
+            *arena_at += words;
+            Ok(PostingList::Bitmap {
+                words: bitmap,
+                count: count as u32,
+                universe,
+            })
+        }
+        LONG_SINGLE => {
+            let ordinal = strict_varint(body, at, u64::from(u32::MAX))?;
+            ensure!(
+                ordinal >= u64::from(SHORT_ORDINALS) && ordinal < u64::from(universe),
+                "posting single canonical form/bound"
+            );
+            Ok(PostingList::Single(ordinal as u32))
+        }
+        _ => bail!("posting descriptor"),
     }
 }
 
@@ -172,8 +305,8 @@ pub struct PostingLayout {
 }
 
 impl PostingLayout {
-    /// Header checks only: universe, block size, reserved word, the key/posting
-    /// emptiness rule and the section length arithmetic.
+    /// Header checks only: universe, block size, the key/posting emptiness rule and the
+    /// section length arithmetic.
     pub fn parse(bytes: &[u8], universe: u32, block_keys: u32) -> Result<Self> {
         ensure!(bytes.len() >= POSTING_HEADER, "posting header");
         let key_count = u32_at(bytes, 4);
@@ -181,11 +314,8 @@ impl PostingLayout {
         let arena_len = u32_at(bytes, 20) as usize;
         let posting_count = u64_at(bytes, 24);
         ensure!(
-            u32_at(bytes, 0) == universe
-                && u32_at(bytes, 8) == block_keys
-                && block_keys > 0
-                && u32_at(bytes, 12) == 0,
-            "posting universe/block size/reserved"
+            u32_at(bytes, 0) == universe && u32_at(bytes, 8) == block_keys && block_keys > 0,
+            "posting universe/block size"
         );
         ensure!(
             (key_count == 0) == (posting_count == 0),
@@ -264,6 +394,20 @@ impl<'a> PostingIndex<'a> {
         self.layout.posting_count
     }
 
+    /// Over every key after the first, the varint length of its gap to the key before it.
+    pub fn key_delta_bytes(self) -> u32 {
+        u32_at(self.bytes, 12)
+    }
+
+    /// What the section's keys take in any superindex segment they are merged into, at most
+    /// ([`superindex_bound`]).
+    pub fn superindex_bound(self) -> u64 {
+        superindex_bound(
+            u64::from(self.layout.key_count),
+            u64::from(self.key_delta_bytes()),
+        )
+    }
+
     pub fn byte_len(self) -> usize {
         self.layout.len
     }
@@ -336,6 +480,7 @@ impl<'a> PostingIndex<'a> {
         let (body, arena) = (self.body(), self.arena());
         let (mut at, mut arena_at, mut postings) = (0usize, 0usize, 0u64);
         let mut previous: Option<u32> = None;
+        let mut deltas = 0u64;
         for block in 0..layout.blocks {
             let (first, body_offset, arena_offset) = self.block(block);
             ensure!(
@@ -358,6 +503,9 @@ impl<'a> PostingIndex<'a> {
                     previous.is_none_or(|p| p < key) && u64::from(key) < key_bound,
                     "posting key order/bound"
                 );
+                if let Some(p) = previous {
+                    deltas += varint_len(u64::from(key - p)) as u64;
+                }
                 previous = Some(key);
                 let list = validate_list(body, &mut at, arena, &mut arena_at, layout.universe)?;
                 postings += u64::from(list.len());
@@ -369,7 +517,32 @@ impl<'a> PostingIndex<'a> {
                 && postings == layout.posting_count,
             "posting body/arena tiling or posting count"
         );
+        ensure!(
+            deltas == u64::from(self.key_delta_bytes()),
+            "posting key delta bytes"
+        );
         Ok(())
+    }
+}
+
+/// The bytes a family of `key_count` keys, whose gaps after the first take `delta_bytes`,
+/// takes in any superindex segment of at most [`SHORT_ORDINALS`] shards it is merged into, at
+/// most: the header and padding, a block table entry per [`SEGMENT_BLOCK_KEYS`] keys, at most
+/// five bytes for its first key's delta and two bytes per key besides its own deltas. A key's
+/// predecessor in a merge is at least its predecessor in the family, so its delta is at most
+/// the family's; a block's first key takes one byte; a SINGLE takes at most two bytes; a PAIR
+/// four; and a longer list at most two bytes per ordinal once the one-byte deltas of the keys
+/// it merges are saved. A family without keys takes the header.
+pub fn superindex_bound(key_count: u64, delta_bytes: u64) -> u64 {
+    if key_count == 0 {
+        POSTING_HEADER as u64
+    } else {
+        POSTING_HEADER as u64
+            + MAX_PADDING
+            + BLOCK_HEADER as u64 * key_count.div_ceil(u64::from(SEGMENT_BLOCK_KEYS))
+            + MAX_VARINT as u64
+            + delta_bytes
+            + 2 * key_count
     }
 }
 
@@ -450,45 +623,14 @@ impl<'a> Iterator for KeyRange<'a> {
                 return self.stop();
             };
             self.key = Some(key);
-            let Some(descriptor) = read_varint(self.body, &mut self.at) else {
+            let Some(list) = read_list(
+                self.body,
+                &mut self.at,
+                self.arena,
+                &mut self.list_at,
+                layout.universe,
+            ) else {
                 return self.stop();
-            };
-            let value = descriptor >> 2;
-            let universe = layout.universe;
-            let list = match descriptor & 3 {
-                TAG_SINGLE => match u32::try_from(value) {
-                    Ok(v) if v < universe => PostingList::Single(v),
-                    _ => PostingList::EMPTY,
-                },
-                TAG_BITMAP => {
-                    let words = bitmap_bytes(universe);
-                    let start = self.list_at;
-                    self.list_at = start.saturating_add(words);
-                    match self.arena.get(start..self.list_at) {
-                        Some(words) => PostingList::Bitmap {
-                            words,
-                            count: u32::try_from(value).unwrap_or(0),
-                            universe,
-                        },
-                        None => PostingList::EMPTY,
-                    }
-                }
-                TAG_LIST => {
-                    let Some(len) = read_varint(self.body, &mut self.at) else {
-                        return self.stop();
-                    };
-                    let start = self.list_at;
-                    self.list_at = start.saturating_add(usize::try_from(len).unwrap_or(usize::MAX));
-                    match self.arena.get(start..self.list_at) {
-                        Some(bytes) => PostingList::Varint {
-                            bytes,
-                            count: u32::try_from(value).unwrap_or(0),
-                            universe,
-                        },
-                        None => PostingList::EMPTY,
-                    }
-                }
-                _ => return self.stop(),
             };
             if key > self.last {
                 return self.stop();
@@ -505,6 +647,8 @@ impl<'a> Iterator for KeyRange<'a> {
 #[derive(Clone, Copy, Debug)]
 pub enum PostingList<'a> {
     Single(u32),
+    /// Two ordinals, ascending.
+    Pair(u32, u32),
     Varint {
         bytes: &'a [u8],
         count: u32,
@@ -518,16 +662,11 @@ pub enum PostingList<'a> {
 }
 
 impl<'a> PostingList<'a> {
-    const EMPTY: Self = Self::Varint {
-        bytes: &[],
-        count: 0,
-        universe: 0,
-    };
-
     /// The stored cardinality.
     pub fn len(self) -> u32 {
         match self {
             Self::Single(_) => 1,
+            Self::Pair(..) => 2,
             Self::Varint { count, .. } | Self::Bitmap { count, .. } => count,
         }
     }
@@ -539,6 +678,7 @@ impl<'a> PostingList<'a> {
     pub fn iter(self) -> PostingIter<'a> {
         match self {
             Self::Single(v) => PostingIter::Single(Some(v)),
+            Self::Pair(a, b) => PostingIter::Pair([a, b], 0),
             Self::Varint {
                 bytes,
                 count,
@@ -575,6 +715,8 @@ impl<'a> PostingList<'a> {
 
 pub enum PostingIter<'a> {
     Single(Option<u32>),
+    /// Two ordinals and how many were yielded.
+    Pair([u32; 2], usize),
     Varint {
         bytes: &'a [u8],
         at: usize,
@@ -597,6 +739,11 @@ impl Iterator for PostingIter<'_> {
     fn next(&mut self) -> Option<u32> {
         match self {
             Self::Single(v) => v.take(),
+            Self::Pair(values, next) => {
+                let value = values.get(*next).copied();
+                *next += 1;
+                value
+            }
             Self::Varint {
                 bytes,
                 at,
@@ -663,6 +810,10 @@ impl<'a> Cursor<'a> {
                 self.decoded += 1;
                 v == target
             }
+            PostingList::Pair(a, b) => {
+                self.decoded += 1;
+                a == target || b == target
+            }
             PostingList::Bitmap {
                 words, universe, ..
             } => {
@@ -700,7 +851,7 @@ impl<'a> Cursor<'a> {
     /// with the same target goes on from there. Targets must not decrease between calls.
     pub fn seek_within(&mut self, target: u32, limit: u64) -> Option<bool> {
         match self.list {
-            PostingList::Single(_) | PostingList::Bitmap { .. } => {
+            PostingList::Single(_) | PostingList::Pair(..) | PostingList::Bitmap { .. } => {
                 (limit > 0).then(|| self.seek(target))
             }
             PostingList::Varint { .. } => {
@@ -727,14 +878,14 @@ impl<'a> Cursor<'a> {
         }
     }
 
-    /// The most values and words the next [`Self::seek`] examines: one for a single value or a
-    /// bitmap; for a varint list, its values not yet examined and the end of the list.
+    /// The most values and words the next [`Self::seek`] examines: one for a single value, a
+    /// pair or a bitmap; for a varint list, its values not yet examined and the end of the list.
     pub fn seek_bound(&self) -> u64 {
         match self.list {
             PostingList::Varint { count, .. } => {
                 (u64::from(count) + 1).saturating_sub(self.decoded)
             }
-            PostingList::Single(_) | PostingList::Bitmap { .. } => 1,
+            PostingList::Single(_) | PostingList::Pair(..) | PostingList::Bitmap { .. } => 1,
         }
     }
 }
@@ -743,6 +894,8 @@ impl<'a> Cursor<'a> {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PostingSizes {
     pub key_count: u32,
+    /// See [`PostingIndex::key_delta_bytes`].
+    pub key_delta_bytes: u64,
     pub body_len: u64,
     pub arena_len: u64,
     pub posting_count: u64,
@@ -751,7 +904,10 @@ pub struct PostingSizes {
 impl PostingSizes {
     /// Encoded section bytes; `None` when an offset does not fit `u32`.
     pub fn section_len(&self, block_keys: u32) -> Option<usize> {
-        if self.body_len > u64::from(u32::MAX) || self.arena_len > u64::from(u32::MAX) {
+        if [self.key_delta_bytes, self.body_len, self.arena_len]
+            .iter()
+            .any(|v| *v > u64::from(u32::MAX))
+        {
             return None;
         }
         let blocks = self.key_count.div_ceil(block_keys) as usize;
@@ -766,65 +922,87 @@ impl PostingSizes {
     }
 }
 
-/// How one list is encoded: its descriptor, the LIST byte length, and its arena bytes.
-#[derive(Clone, Copy)]
-struct ListEncoding {
-    descriptor: u64,
-    list_len: Option<usize>,
-    arena: usize,
+/// How one list is encoded; see the module documentation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ListEncoding {
+    Single(u32),
+    Pair(u32, u32),
+    List { count: u32, len: usize },
+    Bitmap { count: u32, words: usize },
 }
 
 impl ListEncoding {
     /// The unique encoding of `list`, a non-empty list of strictly increasing ordinals below
     /// `universe`.
     #[inline]
-    fn of<I>(universe: u32, list: &I) -> Self
+    pub(crate) fn of<I>(universe: u32, list: &I) -> Self
     where
         I: ExactSizeIterator<Item = u32> + Clone,
     {
         let count = list.len();
         assert!(count > 0, "empty posting list");
+        let mut head = list.clone();
+        let first = head.next().expect("one ordinal");
+        debug_assert!(first < universe);
         if count == 1 {
-            let ordinal = list.clone().next().expect("one ordinal");
-            debug_assert!(ordinal < universe);
-            return Self {
-                descriptor: (u64::from(ordinal) << 2) | TAG_SINGLE,
-                list_len: None,
-                arena: 0,
-            };
+            return Self::Single(first);
         }
-        let mut list_len = 0usize;
+        if count == 2 {
+            let second = head.next().expect("two ordinals");
+            if pairs(first, second) {
+                return Self::Pair(first, second);
+            }
+        }
+        let mut len = 0usize;
         let mut prior: Option<u32> = None;
         for v in list.clone() {
             debug_assert!(v < universe && prior.is_none_or(|p| p < v));
-            list_len += varint_len(u64::from(prior.map_or(v, |p| v - p - 1)));
+            len += varint_len(u64::from(prior.map_or(v, |p| v - p - 1)));
             prior = Some(v);
         }
         let words = bitmap_bytes(universe);
-        if words < list_len {
-            Self {
-                descriptor: ((count as u64) << 2) | TAG_BITMAP,
-                list_len: None,
-                arena: words,
-            }
+        let count = count as u32;
+        if words < len {
+            Self::Bitmap { count, words }
         } else {
-            Self {
-                descriptor: ((count as u64) << 2) | TAG_LIST,
-                list_len: Some(list_len),
-                arena: list_len,
-            }
+            Self::List { count, len }
         }
     }
 
-    /// Body bytes of the descriptor and the LIST length.
-    fn body(self) -> usize {
-        varint_len(self.descriptor) + self.list_len.map_or(0, |len| varint_len(len as u64))
+    /// Body bytes of the descriptor.
+    #[inline]
+    pub(crate) fn body(self) -> usize {
+        match self {
+            Self::Single(o) if o < u32::from(SHORT_SINGLE) => 1,
+            Self::Single(o) if o < SHORT_ORDINALS => 2,
+            Self::Single(o) => 1 + varint_len(u64::from(o)),
+            Self::Pair(..) => 4,
+            Self::List { count, len } => {
+                let count = if SHORT_LIST_COUNTS.contains(&count) {
+                    0
+                } else {
+                    varint_len(u64::from(count))
+                };
+                1 + count + varint_len(len as u64)
+            }
+            Self::Bitmap { count, .. } => 1 + varint_len(u64::from(count)),
+        }
     }
 
-    /// Writes the descriptor and LIST length at `body[*body_at..]` and the list at
-    /// `arena[*arena_at..]`, whose bitmap bytes must be zero.
+    /// Arena bytes of the list.
     #[inline]
-    fn write<I>(
+    pub(crate) fn arena(self) -> usize {
+        match self {
+            Self::List { len, .. } => len,
+            Self::Bitmap { words, .. } => words,
+            Self::Single(_) | Self::Pair(..) => 0,
+        }
+    }
+
+    /// Writes the descriptor at `body[*body_at..]` and the list at `arena[*arena_at..]`, whose
+    /// bitmap bytes must be zero.
+    #[inline]
+    pub(crate) fn write<I>(
         self,
         list: I,
         body: &mut [u8],
@@ -834,9 +1012,35 @@ impl ListEncoding {
     ) where
         I: Iterator<Item = u32>,
     {
-        put_varint(body, body_at, self.descriptor);
-        match self.list_len {
-            Some(len) => {
+        let mut put = |bytes: &[u8]| {
+            body[*body_at..*body_at + bytes.len()].copy_from_slice(bytes);
+            *body_at += bytes.len();
+        };
+        match self {
+            Self::Single(o) if o < u32::from(SHORT_SINGLE) => put(&[o as u8]),
+            Self::Single(o) if o < SHORT_ORDINALS => {
+                put(&[SHORT_SINGLE | (o >> 8) as u8, o as u8]);
+            }
+            Self::Single(o) => {
+                put(&[LONG_SINGLE]);
+                put_varint(body, body_at, u64::from(o));
+            }
+            Self::Pair(a, b) => {
+                let value = (a << 14) | (b - a - 1);
+                put(&[
+                    PAIR | (value >> 24) as u8,
+                    (value >> 16) as u8,
+                    (value >> 8) as u8,
+                    value as u8,
+                ]);
+            }
+            Self::List { count, len } => {
+                if SHORT_LIST_COUNTS.contains(&count) {
+                    put(&[SHORT_LIST + (count - SHORT_LIST_COUNTS.start()) as u8]);
+                } else {
+                    put(&[LIST]);
+                    put_varint(body, body_at, u64::from(count));
+                }
                 put_varint(body, body_at, len as u64);
                 let mut prior: Option<u32> = None;
                 for v in list {
@@ -844,13 +1048,14 @@ impl ListEncoding {
                     prior = Some(v);
                 }
             }
-            None if self.descriptor & 3 == TAG_BITMAP => {
+            Self::Bitmap { count, words } => {
+                put(&[BITMAP]);
+                put_varint(body, body_at, u64::from(count));
                 for v in list {
                     arena[*arena_at + v as usize / 8] |= 1 << (v % 8);
                 }
-                *arena_at += self.arena;
+                *arena_at += words;
             }
-            None => {}
         }
     }
 }
@@ -876,6 +1081,7 @@ fn section(universe: u32, block_keys: u32, sizes: PostingSizes) -> Result<Vec<u8
         (0, universe),
         (4, sizes.key_count),
         (8, block_keys),
+        (12, sizes.key_delta_bytes as u32),
         (16, sizes.body_len as u32),
         (20, sizes.arena_len as u32),
     ] {
@@ -885,155 +1091,54 @@ fn section(universe: u32, block_keys: u32, sizes: PostingSizes) -> Result<Vec<u8
     Ok(bytes)
 }
 
-enum Output {
-    Measure,
-    Write {
-        bytes: Vec<u8>,
-        blocks_at: usize,
-        body_at: usize,
-        arena_at: usize,
-        body_end: usize,
-    },
+/// Receives the lists of one pass of [`encode_postings`]: the measuring pass, then the writing
+/// pass, which must push the same lists.
+pub enum PostingEncoder<'a> {
+    Measure(PartMeasure),
+    Write(PartEncoder<'a>),
 }
 
-/// Two-pass encoder: a measuring pass computes [`PostingSizes`]; a writing pass with the
-/// same lists fills one allocation of exactly the measured length.
-pub struct PostingEncoder {
-    universe: u32,
-    block_keys: u32,
-    sizes: PostingSizes,
-    previous: u32,
-    out: Output,
-}
-
-impl PostingEncoder {
-    pub fn measure(universe: u32, block_keys: u32) -> Self {
-        assert!(block_keys > 0, "posting block size");
-        Self {
-            universe,
-            block_keys,
-            sizes: PostingSizes::default(),
-            previous: 0,
-            out: Output::Measure,
-        }
-    }
-
-    /// Allocates the section for lists whose measured sizes are `sizes`.
-    pub fn write(universe: u32, block_keys: u32, sizes: PostingSizes) -> Result<Self> {
-        let bytes = section(universe, block_keys, sizes)?;
-        let body_at = sizes.body_at(block_keys);
-        Ok(Self {
-            out: Output::Write {
-                blocks_at: POSTING_HEADER,
-                body_at,
-                body_end: body_at + sizes.body_len as usize,
-                arena_at: align_up(body_at + sizes.body_len as usize),
-                bytes,
-            },
-            ..Self::measure(universe, block_keys)
-        })
-    }
-
-    pub fn sizes(&self) -> PostingSizes {
-        self.sizes
-    }
-
+impl PostingEncoder<'_> {
+    /// Appends the list of `key`; keys must increase and lists hold strictly increasing
+    /// ordinals below the universe.
     #[inline]
-    fn body_varint(&mut self, value: u64) {
-        self.sizes.body_len += varint_len(value) as u64;
-        if let Output::Write { bytes, body_at, .. } = &mut self.out {
-            put_varint(bytes, body_at, value);
-        }
-    }
-
-    /// Appends the list of `key`; keys must increase and lists hold strictly
-    /// increasing ordinals below the universe.
     pub fn push<I>(&mut self, key: u32, list: I)
     where
         I: ExactSizeIterator<Item = u32> + Clone,
     {
-        let encoding = ListEncoding::of(self.universe, &list);
-        assert!(
-            self.sizes.key_count == 0 || key > self.previous,
-            "posting key order"
-        );
-        if self.sizes.key_count.is_multiple_of(self.block_keys) {
-            if let Output::Write {
-                bytes, blocks_at, ..
-            } = &mut self.out
-            {
-                let (body_offset, arena_offset) =
-                    (self.sizes.body_len as u32, self.sizes.arena_len as u32);
-                for value in [key, body_offset, arena_offset] {
-                    bytes[*blocks_at..*blocks_at + 4].copy_from_slice(&value.to_le_bytes());
-                    *blocks_at += 4;
-                }
-            }
-            self.body_varint(0);
-        } else {
-            self.body_varint(u64::from(key - self.previous));
-        }
-        self.previous = key;
-        self.sizes.key_count += 1;
-        self.sizes.posting_count += list.len() as u64;
-        self.sizes.body_len += encoding.body() as u64;
-        self.sizes.arena_len += encoding.arena as u64;
-        if let Output::Write {
-            bytes,
-            body_at,
-            arena_at,
-            body_end,
-            ..
-        } = &mut self.out
-        {
-            // The arena follows the body, so one split serves both.
-            let arena_start = align_up(*body_end);
-            let (body, arena) = bytes.split_at_mut(arena_start);
-            let mut arena_local = *arena_at - arena_start;
-            encoding.write(list, body, body_at, arena, &mut arena_local);
-            *arena_at = arena_start + arena_local;
-        }
-    }
-
-    /// The written section. Panics when the writing pass did not reproduce the
-    /// measured sizes.
-    pub fn finish(self, measured: PostingSizes) -> Vec<u8> {
-        assert_eq!(self.sizes, measured, "posting passes disagree");
-        match self.out {
-            Output::Write {
-                bytes,
-                body_at,
-                body_end,
-                arena_at,
-                ..
-            } => {
-                assert!(
-                    body_at == body_end && arena_at == bytes.len(),
-                    "posting section filled"
-                );
-                bytes
-            }
-            Output::Measure => panic!("measuring encoder has no output"),
+        match self {
+            Self::Measure(measure) => measure.push(key, list),
+            Self::Write(write) => write.push(key, list),
         }
     }
 }
 
-/// Encodes the lists `push_all` pushes, calling it once to measure and once to write.
+/// Encodes the lists `push_all` pushes, calling it once to measure and once to write; the
+/// index is one part ([`plan_parts`], [`write_parts`]).
 pub fn encode_postings(
     universe: u32,
     block_keys: u32,
-    push_all: impl Fn(&mut PostingEncoder),
+    push_all: impl Fn(&mut PostingEncoder<'_>),
 ) -> Result<Vec<u8>> {
-    let mut measure = PostingEncoder::measure(universe, block_keys);
+    let mut measure = PostingEncoder::Measure(PartMeasure::new(universe, block_keys));
     push_all(&mut measure);
-    let sizes = measure.sizes();
-    let mut write = PostingEncoder::write(universe, block_keys, sizes)?;
-    push_all(&mut write);
-    Ok(write.finish(sizes))
+    let PostingEncoder::Measure(measure) = measure else {
+        unreachable!("measuring pass")
+    };
+    let mut starts = Vec::with_capacity(1);
+    let sizes = plan_parts(block_keys, &[measure.finish()], &mut starts);
+    write_parts(universe, block_keys, sizes, &starts, |encoders| {
+        let mut write = PostingEncoder::Write(encoders.next().expect("one part"));
+        push_all(&mut write);
+        let PostingEncoder::Write(write) = write else {
+            unreachable!("writing pass")
+        };
+        write.finish();
+    })
 }
 
 /// The largest block size a part can be measured for.
-pub const MAX_PART_BLOCK_KEYS: u32 = 16;
+pub const MAX_PART_BLOCK_KEYS: u32 = 32;
 
 /// Sizes of one part of an index, a run of consecutive keys, measured without knowing where
 /// the part starts. Only a key that starts a block depends on it: its delta is the one-byte 0
@@ -1047,6 +1152,8 @@ pub struct PartSizes {
     pub arena_len: u64,
     /// Body bytes of every descriptor and LIST length and of every key delta after the first.
     body_len: u64,
+    /// The varint bytes of every key's gap after the first.
+    delta_bytes: u64,
     first_key: u32,
     last_key: u32,
     block_savings: [u64; MAX_PART_BLOCK_KEYS as usize],
@@ -1086,13 +1193,14 @@ impl PartMeasure {
             assert!(key > s.last_key, "posting key order");
             let delta = varint_len(u64::from(key - s.last_key)) as u64;
             s.body_len += delta;
+            s.delta_bytes += delta;
             s.block_savings[(s.key_count % self.block_keys) as usize] += delta - 1;
         }
         s.last_key = key;
         s.key_count += 1;
         s.posting_count += list.len() as u64;
         s.body_len += encoding.body() as u64;
-        s.arena_len += encoding.arena as u64;
+        s.arena_len += encoding.arena() as u64;
     }
 
     pub fn finish(self) -> PartSizes {
@@ -1131,12 +1239,18 @@ pub fn plan_parts(
         let at = sizes.key_count;
         // The local index of the part's first key that starts a block.
         let first_block = (block_keys - at % block_keys) % block_keys;
-        let first_delta = match previous {
-            Some(p) if first_block != 0 && part.key_count > 0 => {
+        // The varint bytes of the gap between the part's first key and the key before it.
+        let gap = match previous {
+            Some(p) if part.key_count > 0 => {
                 assert!(part.first_key > p, "posting part order");
                 varint_len(u64::from(part.first_key - p)) as u64
             }
-            _ => u64::from(part.key_count > 0),
+            _ => 0,
+        };
+        let first_delta = if first_block != 0 && gap > 0 {
+            gap
+        } else {
+            u64::from(part.key_count > 0)
         };
         let body_len = if part.key_count == 0 {
             0
@@ -1165,6 +1279,7 @@ pub fn plan_parts(
             .key_count
             .checked_add(part.key_count)
             .expect("posting key count");
+        sizes.key_delta_bytes += gap + part.delta_bytes;
         sizes.body_len += body_len;
         sizes.arena_len += part.arena_len;
         sizes.posting_count += part.posting_count;
@@ -1174,7 +1289,7 @@ pub fn plan_parts(
 
 /// Allocates the section of `sizes`, splits it at the parts' `starts` and passes one encoder per
 /// part, in order, to `write`, which must push every part's lists exactly as they were measured.
-/// Returns the section, byte for byte what one [`PostingEncoder`] writes for the same lists.
+/// Returns the section, byte for byte what [`encode_postings`] writes for the same lists.
 pub fn write_parts(
     universe: u32,
     block_keys: u32,

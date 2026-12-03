@@ -467,7 +467,7 @@ fn base_shard() -> Vec<u8> {
 }
 // Key `ab`: content of file 0 counted twice; key `ac`: content of file 0 counted once and the
 // path of file 1.
-const BODY: [u8; 13] = [2, b'a', b'b', 1, 2, 1, 1, 1, b'c', 9, 2, 1, 6];
+const BODY: [u8; 13] = [2, b'a', b'b', 1, 0, 1, 1, 1, b'c', 9, 0, 1, 1];
 const ARENA: [u8; 2] = [2, 1];
 fn with(section: Vec<u8>) -> Vec<u8> {
     replace(&base_shard(), 11, section)
@@ -527,13 +527,13 @@ fn lists_follow_the_representation_rule_and_blocks_hold_16_keys() {
     );
     // The first key: `k00`, mask 1, LIST of 24 files in 24 bytes, 24 counts.
     assert_eq!(
-        &encoded[body_at..body_at + 8],
-        &[3, b'k', b'0', b'0', 1, 24 << 2, 24, 24]
+        &encoded[body_at..body_at + 9],
+        &[3, b'k', b'0', b'0', 1, 240, 24, 24, 24]
     );
     // The second: shared 2, rest `1`, mask 1, BITMAP of 25 files, 25 counts.
     assert_eq!(
-        &encoded[body_at + 8..body_at + 8 + 6],
-        &[2, 1, b'1', 1, (25 << 2) | 1, 25]
+        &encoded[body_at + 9..body_at + 9 + 7],
+        &[2, 1, b'1', 1, 241, 25, 25]
     );
     assert!(TokenPostings::open(&encoded, 129).is_err());
 }
@@ -586,35 +586,35 @@ fn admission_checks_varints_and_keys() {
     let variant = |body: &[u8]| raw(2, 2, 3, &[(0, 0)], body, &ARENA);
     // A rest length of two in two bytes.
     rejected(variant(&[
-        0x82, 0, b'a', b'b', 1, 2, 1, 1, 1, b'c', 9, 2, 1, 6,
+        0x82, 0, b'a', b'b', 1, 0, 1, 1, 1, b'c', 9, 0, 1, 1,
     ]));
     // Key bytes outside `[A-Za-z0-9_]`.
-    rejected(variant(&[2, b'a', b'-', 1, 2, 1, 1, 1, b'c', 9, 2, 1, 6]));
-    rejected(variant(&[2, b'a', 0xc3, 1, 2, 1, 1, 1, b'c', 9, 2, 1, 6]));
+    rejected(variant(&[2, b'a', b'-', 1, 0, 1, 1, 1, b'c', 9, 0, 1, 1]));
+    rejected(variant(&[2, b'a', 0xc3, 1, 0, 1, 1, 1, b'c', 9, 0, 1, 1]));
     // An empty key.
     rejected(raw(
         2,
         2,
         3,
         &[(0, 0)],
-        &[0, 1, 2, 1, 1, 2, b'a', b'c', 9, 2, 1, 6],
+        &[0, 1, 0, 1, 1, 2, b'a', b'c', 9, 0, 1, 1],
         &ARENA,
     ));
     // A key of 33 bytes.
     let mut long = vec![33];
     long.extend([b'a'; 33]);
-    long.extend([1, 2, 1]);
+    long.extend([1, 0, 1]);
     rejected(raw(2, 1, 1, &[(0, 0)], &long, &[1]));
     let mut limit = vec![32];
     limit.extend([b'a'; 32]);
-    limit.extend([1, 2, 1]);
+    limit.extend([1, 0, 1]);
     assert!(admit(&with(raw(2, 1, 1, &[(0, 0)], &limit, &[1]))).is_ok());
     // Not the longest shared prefix: `ac` written as shared 0, rest `ac`.
     rejected(variant(&[
-        2, b'a', b'b', 1, 2, 1, 0, 2, b'a', b'c', 9, 2, 1, 6,
+        2, b'a', b'b', 1, 0, 1, 0, 2, b'a', b'c', 9, 0, 1, 1,
     ]));
     // A shared prefix longer than the previous key.
-    rejected(variant(&[2, b'a', b'b', 1, 2, 1, 3, 1, b'c', 9, 2, 1, 6]));
+    rejected(variant(&[2, b'a', b'b', 1, 0, 1, 3, 1, b'c', 9, 0, 1, 1]));
 }
 
 #[test]
@@ -623,9 +623,9 @@ fn admission_checks_key_order() {
         let shared = first.iter().zip(second).take_while(|(a, b)| a == b).count();
         let mut body = vec![first.len() as u8];
         body.extend(first);
-        body.extend([1, 2, 1, shared as u8, (second.len() - shared) as u8]);
+        body.extend([1, 0, 1, shared as u8, (second.len() - shared) as u8]);
         body.extend(&second[shared..]);
-        body.extend([1, 2, 1]);
+        body.extend([1, 0, 1]);
         with(raw(2, 2, 2, &[(0, 0)], &body, &[1, 1]))
     };
     assert!(admit(&pair(b"ab", b"ac")).is_ok());
@@ -662,7 +662,7 @@ fn admission_checks_key_order() {
                 shared
             };
             body.extend(&key[shared..]);
-            body.extend([1, 2, 1]);
+            body.extend([1, 0, 1]);
         }
         let section = raw(1, 17, 17, &[(0, 0), (second, 16)], &body, &[1; 17]);
         replace(&shard, 11, section)
@@ -676,31 +676,33 @@ fn admission_checks_masks_lists_and_counts() {
     let variant = |body: &[u8], arena: &[u8]| raw(2, 2, 3, &[(0, 0)], body, arena);
     // A zero mask and a mask bit outside the four fields.
     rejected(raw(2, 1, 1, &[(0, 0)], &[2, b'a', b'b', 0], &[]));
-    rejected(raw(2, 1, 1, &[(0, 0)], &[2, b'a', b'b', 17, 2, 1, 2], &[1]));
+    rejected(raw(2, 1, 1, &[(0, 0)], &[2, b'a', b'b', 17, 0, 1, 0], &[1]));
     // An ordinal at the universe.
     rejected(variant(
-        &[2, b'a', b'b', 1, 10, 1, 1, 1, b'c', 9, 2, 1, 6],
+        &[2, b'a', b'b', 1, 2, 1, 1, 1, b'c', 9, 0, 1, 1],
         &ARENA,
     ));
     // Content of the stored file.
     rejected(variant(
-        &[2, b'a', b'b', 1, 6, 1, 1, 1, b'c', 9, 2, 1, 6],
+        &[2, b'a', b'b', 1, 1, 1, 1, 1, b'c', 9, 0, 1, 1],
         &ARENA,
     ));
     // A count of zero, two counts for one posting and a count length that misses the count.
     rejected(variant(&BODY, &[0, 1]));
     rejected(variant(
-        &[2, b'a', b'b', 1, 2, 2, 1, 1, b'c', 9, 2, 1, 6],
+        &[2, b'a', b'b', 1, 0, 2, 1, 1, b'c', 9, 0, 1, 1],
         &[2, 1, 1, 1],
     ));
     rejected(variant(
-        &[2, b'a', b'b', 1, 2, 0, 1, 1, b'c', 9, 2, 1, 6],
+        &[2, b'a', b'b', 1, 0, 0, 1, 1, b'c', 9, 0, 1, 1],
         &[1],
     ));
-    // Over two files a bitmap is 8 bytes, so `{0, 1}` is a LIST of 2 bytes and not a BITMAP.
-    let list = [2, b'a', b'b', 8, 2 << 2, 2];
-    assert!(admit(&with(raw(2, 1, 2, &[(0, 0)], &list, &[0, 0]))).is_ok());
-    let bitmap = [2, b'a', b'b', 8, (2 << 2) | 1];
+    // `{0, 1}` is a PAIR, and neither a LIST nor a BITMAP.
+    let pair = [2, b'a', b'b', 8, 192, 0, 0, 0];
+    assert!(admit(&with(raw(2, 1, 2, &[(0, 0)], &pair, &[]))).is_ok());
+    let list = [2, b'a', b'b', 8, 240, 2, 2];
+    rejected(raw(2, 1, 2, &[(0, 0)], &list, &[0, 0]));
+    let bitmap = [2, b'a', b'b', 8, 241, 2];
     rejected(raw(2, 1, 2, &[(0, 0)], &bitmap, &[3, 0, 0, 0, 0, 0, 0, 0]));
     // A LIST of one file in place of SINGLE.
     rejected(raw(
@@ -708,7 +710,7 @@ fn admission_checks_masks_lists_and_counts() {
         1,
         1,
         &[(0, 0)],
-        &[2, b'a', b'b', 8, 1 << 2, 1],
+        &[2, b'a', b'b', 8, 240, 1, 1],
         &[1],
     ));
 }
@@ -729,14 +731,14 @@ fn admission_bounds_counts_by_content_and_postings_by_field_bytes() {
             } else {
                 body.extend([1, 1, b'a' + k]);
             }
-            body.extend([8, 2]);
+            body.extend([8, 0]);
         }
         with(raw(2, u32::from(n), u64::from(n), &[(0, 0)], &body, &[]))
     };
     assert!(admit(&paths(10)).is_ok());
     assert!(admit(&paths(11)).is_err());
     // Declared names: the shard declares none, so one declared posting fails.
-    rejected(raw(2, 1, 1, &[(0, 0)], &[2, b'a', b'b', 2, 2], &[]));
+    rejected(raw(2, 1, 1, &[(0, 0)], &[2, b'a', b'b', 2, 0], &[]));
     // The file field: stems `a` and `b`, two bytes.
     let stems = |n: u8| {
         let mut body = vec![];
@@ -746,7 +748,7 @@ fn admission_bounds_counts_by_content_and_postings_by_field_bytes() {
             } else {
                 body.extend([1, 1, b'a' + k]);
             }
-            body.extend([4, 2]);
+            body.extend([4, 0]);
         }
         with(raw(2, u32::from(n), u64::from(n), &[(0, 0)], &body, &[]))
     };

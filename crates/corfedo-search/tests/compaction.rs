@@ -180,7 +180,11 @@ fn compaction_allocates_its_exact_reservation_and_retains_the_charged_owners() {
     let blocker = budget.reserve(free, MemoryClass::Building).unwrap();
     let base = LIVE.load(Relaxed);
     PEAK.store(base, Relaxed);
-    assert!(index.merge(index.segments(), u64::MAX, u64::MAX, 1).is_err());
+    assert!(
+        index
+            .merge(index.segments(), u64::MAX, u64::MAX, 1)
+            .is_err()
+    );
     assert_eq!(PEAK.load(Relaxed), base, "a refused merge allocated");
     drop(blocker);
 

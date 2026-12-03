@@ -161,10 +161,56 @@ fn large_universes_and_wide_keys_round_trip() {
 
 fn representation(universe: u32, list: &[u32]) -> &'static str {
     let bytes = encode(universe, 8, &Lists::from([(5, list.to_vec())]));
+    index(&bytes, universe, 8).validate(1 << 24).unwrap();
     match index(&bytes, universe, 8).lookup(5).unwrap() {
         PostingList::Single(_) => "single",
+        PostingList::Pair(..) => "pair",
         PostingList::Varint { .. } => "list",
         PostingList::Bitmap { .. } => "bitmap",
+    }
+}
+
+/// The descriptor's first byte and the body bytes of the list of a one-key index.
+fn descriptor(universe: u32, list: &[u32]) -> (u8, usize) {
+    let bytes = encode(universe, 8, &Lists::from([(5, list.to_vec())]));
+    let body_len = u32::from_le_bytes(bytes[16..20].try_into().unwrap()) as usize;
+    // The key's delta byte precedes the descriptor.
+    (bytes[32 + 12 + 1], body_len - 1)
+}
+
+#[test]
+fn descriptors_at_their_boundaries() {
+    let universe = 100_000;
+    for (ordinal, first, len) in [
+        (0, 0, 1),
+        (127, 127, 1),
+        (128, 128, 2),
+        (16_383, 191, 2),
+        (16_384, 242, 4),
+        (99_999, 242, 4),
+    ] {
+        assert_eq!(descriptor(universe, &[ordinal]), (first, len), "{ordinal}");
+        check_against_oracle(universe, 8, &Lists::from([(5, vec![ordinal])]));
+    }
+    // Pairs: first ordinal and gap below 16,384.
+    for (list, form) in [
+        (vec![0, 1], "pair"),
+        (vec![16_383, 32_767], "pair"),
+        (vec![0, 16_384], "pair"),
+        (vec![0, 16_385], "list"),
+        (vec![16_384, 16_385], "list"),
+    ] {
+        assert_eq!(representation(universe, &list), form, "{list:?}");
+        check_against_oracle(universe, 8, &Lists::from([(5, list)]));
+    }
+    assert_eq!(descriptor(universe, &[0, 1]).1, 4);
+    // Lists of 3 to 18 ordinals take one descriptor byte before their length.
+    for (count, first) in [(3u32, 224), (18, 239), (19, 240)] {
+        let list: Vec<u32> = (0..count).map(|i| i * 1000).collect();
+        let (byte, len) = descriptor(universe, &list);
+        assert_eq!(byte, first, "{count}");
+        assert_eq!(len, if count < 19 { 2 } else { 3 }, "{count}");
+        check_against_oracle(universe, 8, &Lists::from([(5, list)]));
     }
 }
 
@@ -172,6 +218,8 @@ fn representation(universe: u32, list: &[u32]) -> &'static str {
 fn single_list_and_bitmap_thresholds() {
     assert_eq!(representation(1, &[0]), "single");
     assert_eq!(representation(100_000, &[99_999]), "single");
+    // Two ordinals that fit a pair are a pair whatever the bitmap's size.
+    assert_eq!(representation(2, &[0, 1]), "pair");
     // Universe 64: an 8-byte bitmap. Eight 1-byte varints tie and stay a LIST; nine
     // switch to the bitmap.
     assert_eq!(representation(64, &(0..8).collect::<Vec<_>>()), "list");
@@ -248,7 +296,7 @@ fn encode_in_parts(universe: u32, block_keys: u32, lists: &Lists, cuts: &[usize]
 fn parts_encode_byte_for_byte_like_one_encoder() {
     let mut rng = Rng(0x9a27_5e1f);
     for round in 0..60 {
-        let block_keys = [1, 2, 8, 16][round % 4];
+        let block_keys = [1, 2, 8, 16, 32][round % 5];
         let universe = [1, 3, 64, 200, 3000][round % 5];
         let keys = rng.below(300) as usize;
         let key_space = [400, 1 << 20, u64::from(u32::MAX) + 1][round % 3];
@@ -279,7 +327,7 @@ fn parts_encode_byte_for_byte_like_one_encoder() {
     .map(|k| (k, vec![0, 1]))
     .collect();
     for cuts in [vec![], vec![1], vec![1, 2, 3, 4, 5, 6, 7], vec![3, 3, 5]] {
-        for block_keys in [1, 2, 3, 16] {
+        for block_keys in [1, 2, 3, 16, 32] {
             assert_eq!(
                 encode_in_parts(2, block_keys, &lists, &cuts),
                 encode(2, block_keys, &lists)
@@ -318,6 +366,31 @@ fn put32(b: &mut [u8], at: usize, v: u32) {
     b[at..at + 4].copy_from_slice(&v.to_le_bytes());
 }
 
+/// A one-key index over `universe` whose key 3 has `postings` postings in the list `descriptor`
+/// with `arena` bytes.
+fn raw(universe: u32, postings: u64, descriptor: &[u8], arena: &[u8]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for v in [universe, 1, 8, 0] {
+        bytes.extend(v.to_le_bytes());
+    }
+    bytes.extend((1 + descriptor.len() as u32).to_le_bytes());
+    bytes.extend((arena.len() as u32).to_le_bytes());
+    bytes.extend(postings.to_le_bytes());
+    bytes.extend([3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    bytes.push(0);
+    bytes.extend(descriptor);
+    bytes.resize(bytes.len().next_multiple_of(8), 0);
+    bytes.extend(arena);
+    bytes
+}
+
+fn raw_rejected(universe: u32, postings: u64, descriptor: &[u8], arena: &[u8]) -> bool {
+    let bytes = raw(universe, postings, descriptor, arena);
+    PostingIndex::open(&bytes, universe, 8)
+        .and_then(|index| index.validate(1 << 24))
+        .is_err()
+}
+
 const BODY: usize = 32 + 2 * 12;
 macro_rules! malformed {
     ($name:ident, $change:expr) => {
@@ -329,7 +402,10 @@ macro_rules! malformed {
 }
 malformed!(wrong_universe, |b| put32(b, 0, 65));
 malformed!(wrong_block_size, |b| put32(b, 8, 16));
-malformed!(reserved_header_word, |b| put32(b, 12, 1));
+malformed!(key_delta_bytes, |b| {
+    let stored = u32::from_le_bytes(b[12..16].try_into().unwrap());
+    put32(b, 12, stored + 1);
+});
 malformed!(length_arithmetic, |b| b.extend([0; 8]));
 malformed!(body_length_field, |b| put32(b, 16, 1));
 malformed!(key_count_without_postings, |b| {
@@ -352,90 +428,118 @@ malformed!(block_first_key_disagrees_with_body, |b| {
 malformed!(unsorted_block_first_keys, |b| put32(b, 32 + 12, 1));
 malformed!(body_tiling_gap, |b| put32(b, 32 + 12 + 4, 1));
 malformed!(arena_tiling_gap, |b| put32(b, 32 + 12 + 8, 1));
-malformed!(descriptor_tag_three, |b| {
-    // The first descriptor (SINGLE 1 = 0x06) gets tag 3.
-    b[BODY + 1] = 0x07;
+malformed!(unused_descriptor, |b| {
+    // The first descriptor (SINGLE 1) becomes a byte no form takes.
+    b[BODY + 1] = 243;
 });
-malformed!(overlong_varint, |b| {
-    let mut lists = Lists::new();
-    lists.insert(3, vec![1]);
-    let mut bytes = encode(64, 8, &lists);
-    // Descriptor 0x06 re-encoded as two bytes 0x86 0x00 with the length fields fixed.
-    let at = 32 + 12;
-    bytes.splice(at + 1..at + 2, [0x86, 0x00]);
-    put32(&mut bytes, 16, 3);
-    bytes.truncate(32 + 12 + 3);
-    bytes.resize(48, 0);
-    *b = bytes;
-});
-malformed!(list_should_be_single, |b| {
-    *b = encode(64, 8, &Lists::from([(3, vec![1, 2])]));
-    // LIST count 2 → count 1 with one list byte.
-    let at = 32 + 12 + 1;
-    b[at] = 1 << 2;
-    b[at + 1] = 1;
-    put32(b, 20, 1);
-    put32(b, 24, 1);
-    b.truncate(b.len() - 1);
-});
-malformed!(list_should_be_bitmap, |b| {
-    // A 9-element LIST over universe 64 is larger than the 8-byte bitmap.
-    let mut bytes = Vec::new();
-    for v in [64u32, 1, 8, 0] {
-        bytes.extend(v.to_le_bytes());
-    }
-    bytes.extend(3u32.to_le_bytes());
-    bytes.extend(9u32.to_le_bytes());
-    bytes.extend(9u64.to_le_bytes());
-    bytes.extend([7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-    bytes.extend([0, 9 << 2, 9]);
-    bytes.resize(48, 0);
-    bytes.extend([0, 0, 0, 0, 0, 0, 0, 0, 0]);
-    *b = bytes;
-});
-malformed!(bitmap_should_be_list, |b| {
-    let mut bytes = Vec::new();
-    for v in [64u32, 1, 8, 0, 2, 8] {
-        bytes.extend(v.to_le_bytes());
-    }
-    bytes.extend(2u64.to_le_bytes());
-    bytes.extend([7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-    bytes.extend([0, (2 << 2) | 1]);
-    bytes.resize(48, 0);
-    bytes.extend(3u64.to_le_bytes());
-    *b = bytes;
+malformed!(unused_pair_descriptor, |b| {
+    // Key 5's PAIR takes the bytes above the 28-bit pairs.
+    assert_eq!(b[BODY + 3], 192);
+    b[BODY + 3] = 208;
 });
 malformed!(list_count_mismatch, |b| {
-    // Key 5's LIST of two ordinals claims three.
-    b[BODY + 3] = (3 << 2) as u8;
+    // Key 12's short LIST of three ordinals claims four.
+    let at = BODY + 13;
+    assert_eq!(b[at], 224);
+    b[at] = 225;
 });
 malformed!(list_length_mismatch, |b| {
-    b[BODY + 4] = 3;
-});
-malformed!(list_ordinal_at_universe, |b| {
-    *b = encode(64, 8, &Lists::from([(3, vec![1, 63])]));
-    let arena = b.len() - 2;
-    b[arena + 1] = 62;
-});
-malformed!(single_ordinal_at_universe, |b| {
-    *b = encode(65, 8, &Lists::from([(3, vec![64])]));
-    put32(b, 0, 64);
+    let at = BODY + 14;
+    assert_eq!(b[at], 3);
+    b[at] = 2;
 });
 malformed!(bitmap_popcount, |b| {
-    let bitmap = (BODY..b.len())
-        .find(|&i| b[i] == (60 << 2 | 1) as u8)
-        .unwrap();
-    b[bitmap] = (59 << 2 | 1) as u8;
+    let at = BODY + 8;
+    assert_eq!((b[at], b[at + 1]), (241, 60));
+    b[at + 1] = 59;
 });
 malformed!(bitmap_high_bits, |b| {
     *b = encode(60, 8, &Lists::from([(3, (0..20).collect())]));
     let last = b.len() - 1;
     b[last] |= 0x80;
 });
+malformed!(list_ordinal_at_universe, |b| {
+    *b = encode(64, 8, &Lists::from([(3, vec![1, 5, 63])]));
+    let arena = b.len() - 3;
+    b[arena + 2] = 58;
+});
+malformed!(single_ordinal_at_universe, |b| {
+    *b = encode(65, 8, &Lists::from([(3, vec![64])]));
+    put32(b, 0, 64);
+});
+malformed!(pair_ordinal_at_universe, |b| {
+    *b = encode(65, 8, &Lists::from([(3, vec![0, 64])]));
+    put32(b, 0, 64);
+});
 malformed!(posting_count_mismatch, |b| put32(b, 24, 1));
 malformed!(key_above_bound, |b| {
     *b = encode(64, 8, &Lists::from([(1 << 24, vec![1])]));
 });
+
+#[test]
+fn raw_indexes_are_admitted_only_in_canonical_form() {
+    // The canonical forms themselves.
+    assert!(!raw_rejected(64, 1, &[5], &[]));
+    assert!(!raw_rejected(200, 1, &[128, 150], &[]));
+    assert!(!raw_rejected(100_000, 1, &[242, 0xa0, 0x9c, 0x01], &[]));
+    assert!(!raw_rejected(64, 2, &[192, 0, 0, 1], &[]));
+    assert!(!raw_rejected(64, 3, &[224, 3], &[1, 1, 1]));
+    // A SINGLE below 128 in two bytes, below 16,384 in the long form, and a long ordinal's
+    // overlong varint.
+    assert!(raw_rejected(64, 1, &[128, 5], &[]));
+    assert!(raw_rejected(100_000, 1, &[242, 0xa0, 0x1f], &[]));
+    assert!(raw_rejected(
+        100_000,
+        1,
+        &[242, 0xa0, 0x9c, 0x81, 0x00],
+        &[]
+    ));
+    // Two ordinals that fit a pair, as a LIST and as a BITMAP.
+    assert!(raw_rejected(64, 2, &[240, 2, 2], &[1, 0]));
+    assert!(raw_rejected(64, 2, &[241, 2], &[3, 0, 0, 0, 0, 0, 0, 0]));
+    // A pair whose second ordinal reaches the universe.
+    assert!(raw_rejected(64, 2, &[192, 0, 0, 63], &[]));
+    // Three ordinals in the long LIST form, and as a BITMAP larger than their LIST.
+    assert!(raw_rejected(64, 3, &[240, 3, 3], &[1, 1, 1]));
+    assert!(raw_rejected(64, 3, &[241, 3], &[7, 0, 0, 0, 0, 0, 0, 0]));
+    // Nine one-byte ordinals over universe 64 take more than its 8-byte bitmap.
+    assert!(!raw_rejected(
+        64,
+        9,
+        &[241, 9],
+        &[0xff, 1, 0, 0, 0, 0, 0, 0]
+    ));
+    assert!(raw_rejected(64, 9, &[230, 9], &[0; 9]));
+    // A LIST whose varint overruns its length.
+    assert!(raw_rejected(64, 3, &[224, 3], &[1, 1, 0x81]));
+}
+
+#[test]
+fn every_index_stores_its_key_delta_bytes() {
+    let mut rng = Rng(0x51de_c0de);
+    for block_keys in [SHARD_BLOCK_KEYS, SEGMENT_BLOCK_KEYS] {
+        for keys in [0usize, 1, 31, 32, 33, 500] {
+            let lists = random_lists(&mut rng, keys, 40, 1 << 24);
+            let mut bytes = encode(40, block_keys, &lists);
+            let stored = index(&bytes, 40, block_keys);
+            stored.validate(1 << 24).unwrap();
+            let deltas: u64 = lists
+                .keys()
+                .collect::<Vec<_>>()
+                .windows(2)
+                .map(|w| (64 - u64::from(w[1] - w[0]).leading_zeros() as u64).div_ceil(7))
+                .sum();
+            assert_eq!(u64::from(stored.key_delta_bytes()), deltas);
+            assert_eq!(
+                stored.superindex_bound(),
+                superindex_bound(keys as u64, deltas)
+            );
+            // Any other value is rejected.
+            put32(&mut bytes, 12, deltas as u32 + 1);
+            assert!(index(&bytes, 40, block_keys).validate(1 << 24).is_err());
+        }
+    }
+}
 
 #[test]
 fn mutated_indexes_never_read_out_of_bounds() {
@@ -467,5 +571,113 @@ fn mutated_indexes_never_read_out_of_bounds() {
             }
         }
         for _ in index.range(keys[3], keys[30]) {}
+    }
+}
+
+/// Merges the key sets of `shards` into one segment family, shard `i` as ordinal `i`, and checks
+/// that the family takes at most what the shards declare for their keys
+/// ([`PostingIndex::superindex_bound`] of each shard's section).
+fn assert_merged_within_declared(name: &str, shards: &[Vec<u32>]) {
+    let declared: u64 = shards
+        .iter()
+        .map(|keys| {
+            let lists: Lists = keys.iter().map(|k| (*k, vec![0])).collect();
+            let bytes = encode(1, SHARD_BLOCK_KEYS, &lists);
+            index(&bytes, 1, SHARD_BLOCK_KEYS).superindex_bound()
+        })
+        .sum();
+    let mut merged = Lists::new();
+    for (ordinal, keys) in shards.iter().enumerate() {
+        for key in keys {
+            merged.entry(*key).or_default().push(ordinal as u32);
+        }
+    }
+    let universe = shards.len() as u32;
+    let bytes = encode(universe, SEGMENT_BLOCK_KEYS, &merged);
+    index(&bytes, universe, SEGMENT_BLOCK_KEYS)
+        .validate(1 << 32)
+        .unwrap();
+    assert!(
+        bytes.len() as u64 <= declared,
+        "{name}: merged {} > declared {declared}",
+        bytes.len()
+    );
+}
+
+#[test]
+fn identical_shards_merge_within_what_they_declare() {
+    let mut rng = Rng(0xa11);
+    let keys: Vec<u32> = random_lists(&mut rng, 600, 1, 1 << 32)
+        .into_keys()
+        .collect();
+    for n in [2, 33, 300] {
+        assert_merged_within_declared(&format!("{n} identical"), &vec![keys.clone(); n]);
+    }
+}
+
+#[test]
+fn interleaved_disjoint_shards_merge_within_what_they_declare() {
+    // Shard `i` of `n` holds every `n`th key from `i`: every merged key is a SINGLE, one
+    // byte below ordinal 128 and two from 128, and the merged keys are consecutive.
+    for n in [33u32, 127, 128, 129] {
+        let shards: Vec<Vec<u32>> = (0..n)
+            .map(|i| (0..64).map(|j| j * n + i).collect())
+            .collect();
+        assert_merged_within_declared(&format!("{n} interleaved"), &shards);
+    }
+    // Shard `i` holds a run of consecutive keys after shard `i - 1`'s: a merged key takes what
+    // its shard declares for it, a one-byte gap and, from ordinal 128, a two-byte SINGLE.
+    let shards: Vec<Vec<u32>> = (0..300)
+        .map(|i| (i * 4096..(i + 1) * 4096).collect())
+        .collect();
+    assert_merged_within_declared("300 consecutive runs", &shards);
+}
+
+#[test]
+fn alternating_pairs_and_their_rewrites_merge_within_what_they_declare() {
+    // Each segment block of 32 keys is a PAIR of neighbouring shards, the pairs alternating
+    // from block to block.
+    let n = 64u32;
+    let mut shards = vec![Vec::new(); n as usize];
+    for key in 0..32 * 4 * n {
+        let pair = 2 * ((key / SEGMENT_BLOCK_KEYS) % (n / 2));
+        shards[pair as usize].push(key);
+        shards[pair as usize + 1].push(key);
+    }
+    assert_merged_within_declared("alternating pairs", &shards);
+    // Removing every other shard and rewriting turns the PAIRs into SINGLEs.
+    let kept: Vec<Vec<u32>> = shards.iter().step_by(2).cloned().collect();
+    assert_merged_within_declared("alternating pairs rewritten", &kept);
+    let kept: Vec<Vec<u32>> = shards.iter().skip(1).step_by(3).cloned().collect();
+    assert_merged_within_declared("alternating pairs, a third kept", &kept);
+}
+
+#[test]
+fn sparse_shards_up_to_the_ordinal_limit_merge_within_what_they_declare() {
+    // 16,384 shards: shard `i` holds keys `5i` and `5i + 5`, which it shares with shard
+    // `i + 1`, so ordinals up to 16,383 form SINGLEs and PAIRs, and every shard holds one more
+    // key whose list is a BITMAP of every shard.
+    let n = SHORT_ORDINALS;
+    let shards: Vec<Vec<u32>> = (0..n).map(|i| vec![5 * i, 5 * i + 5, 1 << 31]).collect();
+    assert_merged_within_declared("sparse 16,384", &shards);
+    let kept: Vec<Vec<u32>> = shards.iter().step_by(2).cloned().collect();
+    assert_merged_within_declared("sparse 16,384, half kept", &kept);
+}
+
+#[test]
+fn random_overlapping_shards_merge_within_what_they_declare() {
+    let mut rng = Rng(0x0dd5);
+    for n in [3usize, 19, 140, 600] {
+        for space in [64u64, 4096, 1 << 20] {
+            let shards: Vec<Vec<u32>> = (0..n)
+                .map(|_| {
+                    let keys = rng.below(200) as usize;
+                    random_lists(&mut rng, keys.min(space as usize), 1, space)
+                        .into_keys()
+                        .collect()
+                })
+                .collect();
+            assert_merged_within_declared(&format!("{n} random over {space}"), &shards);
+        }
     }
 }

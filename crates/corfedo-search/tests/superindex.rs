@@ -483,7 +483,12 @@ fn unique_fixtures(n: u64) -> Vec<Fixture> {
     (0..n)
         .map(|i| {
             let text = format!("uniq{i:02}zz shared");
-            fixture(identity(i + 1, u128::from(i)), 0, 1, vec![file("a.rs", &text)])
+            fixture(
+                identity(i + 1, u128::from(i)),
+                0,
+                1,
+                vec![file("a.rs", &text)],
+            )
         })
         .collect()
 }
@@ -575,7 +580,9 @@ fn renumbering_keeps_payloads_and_old_snapshots_and_bounds_the_universe() {
     }
     let all = index.segments().to_vec();
     let merged = index.merge(&all[..60], u64::MAX, u64::MAX, 1).unwrap();
-    index = index.replace(&all[..60], merged.into_iter().collect()).unwrap();
+    index = index
+        .replace(&all[..60], merged.into_iter().collect())
+        .unwrap();
     let merged_payload = index.segments()[0].payload().clone();
     // Shards 0–39 sit in the merged segment, 60–79 in one-shard segments.
     for ordinal in (0..40).chain(60..80) {
@@ -614,7 +621,11 @@ fn renumbering_keeps_payloads_and_old_snapshots_and_bounds_the_universe() {
         .unwrap();
     assert!(std::sync::Arc::ptr_eq(segment.payload(), &merged_payload));
     assert_eq!(
-        segment.shard_ordinals().iter().filter(|o| **o == u32::MAX).count(),
+        segment
+            .shard_ordinals()
+            .iter()
+            .filter(|o| **o == u32::MAX)
+            .count(),
         40
     );
     // Removed shards match in no snapshot; live ones in every snapshot, under their ordinals.
@@ -655,7 +666,9 @@ fn a_merge_prepared_before_removals_and_a_renumbering_commits_exact_candidates()
     }
     let all = base.segments().to_vec();
     let merged = base.merge(&all[..100], u64::MAX, u64::MAX, 1).unwrap();
-    let base = base.replace(&all[..100], merged.into_iter().collect()).unwrap();
+    let base = base
+        .replace(&all[..100], merged.into_iter().collect())
+        .unwrap();
     // A merge of the merged segment and shards 100–109, prepared before the removals.
     let inputs = base.segments()[..11].to_vec();
     let prepared = base.merge(&inputs, u64::MAX, u64::MAX, 2).unwrap();
@@ -771,8 +784,9 @@ fn a_refused_rewrite_falls_back_to_one_shard_segments() {
         .filter(|s| (0..3).any(|i| s.shard_ordinals() == [ordinal(i)]))
         .cloned()
         .collect();
-    let merged =
-        ShardRegistry::prepare_compaction(&base, Compaction::Merge(inputs), u64::MAX, 1).unwrap();
+    let merged = ShardRegistry::prepare_compaction(&base, Compaction::Merge(inputs), u64::MAX, 1)
+        .unwrap()
+        .unwrap();
     assert!(registry.commit_compaction(tenant(), merged).unwrap());
     // Shard 0 leaves the merged segment; a reserve that the one-shard segments of shards 1 and 2
     // fit but the rewrite's scratch does not.
@@ -796,7 +810,9 @@ fn a_refused_rewrite_falls_back_to_one_shard_segments() {
             .max()
             .unwrap();
     let prepared =
-        ShardRegistry::prepare_compaction(&base, Compaction::Rewrite(partial), singles, 1).unwrap();
+        ShardRegistry::prepare_compaction(&base, Compaction::Rewrite(partial), singles, 1)
+            .unwrap()
+            .unwrap();
     assert!(prepared.fallback());
     assert!(registry.commit_compaction(tenant(), prepared).unwrap());
     let index = registry.snapshot(tenant()).superindex().clone();
@@ -970,8 +986,9 @@ fn removals_renumber_loaded_shards_and_a_prepared_merge_still_commits() {
         .cloned()
         .collect();
     assert_eq!(inputs.len(), 20);
-    let prepared =
-        ShardRegistry::prepare_compaction(&base, Compaction::Merge(inputs), u64::MAX, 2).unwrap();
+    let prepared = ShardRegistry::prepare_compaction(&base, Compaction::Merge(inputs), u64::MAX, 2)
+        .unwrap()
+        .unwrap();
     // Keeping 60 of 140 shards leaves more removed ordinals than live ones.
     engine
         .registry()
@@ -989,14 +1006,22 @@ fn removals_renumber_loaded_shards_and_a_prepared_merge_still_commits() {
         .unwrap();
     let renumbered = engine.registry().snapshot(tenant());
     assert_eq!(renumbered.superindex().ordinal_universe(), 60);
-    assert!(engine.registry().commit_compaction(tenant(), prepared).unwrap());
+    assert!(
+        engine
+            .registry()
+            .commit_compaction(tenant(), prepared)
+            .unwrap()
+    );
     let after = engine.registry().snapshot(tenant());
     let index = after.superindex();
     assert_eq!(index.segment_count(), 1 + 40);
     assert_eq!(index.ordinal_universe(), 60);
     for f in &fixtures[..60] {
         let loaded = after.loaded_shard(f.reference.id()).unwrap();
-        assert_eq!(index.slots()[loaded.ordinal as usize], Some(f.reference.id()));
+        assert_eq!(
+            index.slots()[loaded.ordinal as usize],
+            Some(f.reference.id())
+        );
     }
     for (i, f) in fixtures.iter().enumerate() {
         let expected: Vec<_> = if kept.contains(&f.reference.id()) {
@@ -1005,6 +1030,66 @@ fn removals_renumber_loaded_shards_and_a_prepared_merge_still_commits() {
             vec![]
         };
         assert_eq!(unique_candidates(index, i), expected, "{i}");
-        assert_eq!(unique_candidates(base.superindex(), i), vec![f.reference.id()], "base {i}");
+        assert_eq!(
+            unique_candidates(base.superindex(), i),
+            vec![f.reference.id()],
+            "base {i}"
+        );
+    }
+}
+
+#[test]
+fn a_selection_made_before_a_renumbering_merges_the_current_ordinals() {
+    use corfedo_search::registry::*;
+    let fixtures = unique_fixtures(140);
+    let engine = SearchEngine::new();
+    install(&engine, &fixtures, 1);
+    let old = engine.registry().snapshot(tenant());
+    // Shard 100's one-shard segment, selected with ordinal 100.
+    let selected = old
+        .superindex()
+        .segments()
+        .iter()
+        .find(|s| {
+            old.superindex().slots()[s.shard_ordinals()[0] as usize]
+                == Some(fixtures[100].reference.id())
+        })
+        .cloned()
+        .unwrap();
+    // Keeping shards 1 and 100 renumbers them to 0 and 1.
+    engine
+        .registry()
+        .set_desired(
+            tenant(),
+            PlacementSnapshotRevision::new(2).unwrap(),
+            [&fixtures[1], &fixtures[100]]
+                .iter()
+                .map(|f| Placement {
+                    artifact: f.reference.clone(),
+                    assignment_revision: AssignmentRevision::new(1).unwrap(),
+                })
+                .collect(),
+        )
+        .unwrap();
+    let base = engine.registry().snapshot(tenant());
+    assert_eq!(base.superindex().ordinal_universe(), 2);
+    let prepared =
+        ShardRegistry::prepare_compaction(&base, Compaction::Rewrite(selected), u64::MAX, 1)
+            .unwrap()
+            .unwrap();
+    assert!(
+        engine
+            .registry()
+            .commit_compaction(tenant(), prepared)
+            .unwrap()
+    );
+    let index = engine.registry().snapshot(tenant()).superindex().clone();
+    assert_eq!(index.segment_count(), 2);
+    for i in [1, 100] {
+        assert_eq!(
+            unique_candidates(&index, i),
+            vec![fixtures[i].reference.id()],
+            "{i}"
+        );
     }
 }

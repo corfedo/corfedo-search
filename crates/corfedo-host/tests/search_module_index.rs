@@ -342,6 +342,13 @@ async fn module_shares_stay_charged_until_no_index_holds_their_build() {
     let first = indexed(&f.node, &[pin_of(&a)]).await;
     assert_eq!(module_index_bytes(&f.node), ka + MODULE_INDEX_BASE_BYTES);
     covered(&[&first]);
+    // Its superindex share, what a merge may take for its keys, leaves the module share out.
+    let snapshot = f.node.search().registry().snapshot(tenant);
+    let shard = snapshot.loaded_shard(a.id()).unwrap();
+    assert_eq!(
+        snapshot.superindex().merge_bytes(),
+        a.resident_bytes() - ka - shard.reader.memory_charge_bytes().unwrap()
+    );
     let usage = f.node.memory_usage();
     assert_eq!(
         usage.used,

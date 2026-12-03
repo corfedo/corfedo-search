@@ -235,7 +235,7 @@ fn ordinal_tables_are_outside_the_budget_so_publications_and_removals_need_no_fr
 }
 
 #[test]
-fn a_shard_declares_its_reader_and_one_shard_segment() {
+fn a_shard_declares_its_reader_and_superindex_share() {
     use corfedo_search::superindex::{Segment, Superindex};
     for files in [
         vec![file("a.rs", "fn alpha() {}")],
@@ -259,14 +259,16 @@ fn a_shard_declares_its_reader_and_one_shard_segment() {
         let f = fixture(identity(1, 1), 0, 1, files);
         let reader = f.reader.memory_charge_bytes().unwrap();
         let declared = f.reference.resident_bytes();
-        // The segment that reads the shard's keys holds its owner and language keys.
+        // The segment that reads the shard's keys holds its owner and language keys, within the
+        // shard's superindex share.
         let single = Segment::single(f.reader.clone());
         assert!(
             single.memory_charge_bytes() + 2 * std::mem::size_of::<usize>() as u64
                 <= corfedo_shard::SEGMENT_FIXED_BYTES + f.reader.one_shard_key_list_bytes()
         );
-        // The shard declares its reader and its keys encoded as a segment of their own, which
-        // bounds its share of any segment they are merged into.
+        assert!(single.memory_charge_bytes() <= f.reader.superindex_bytes());
+        // The shard declares its reader and the bound of its keys in any segment, which covers
+        // them encoded as a segment of their own.
         let mut index = Superindex::default();
         index.insert(f.reference.id(), single).unwrap();
         let encoded = index
@@ -274,13 +276,8 @@ fn a_shard_declares_its_reader_and_one_shard_segment() {
             .unwrap()
             .unwrap();
         let encoded = encoded.segment();
-        assert_eq!(
-            f.reader.one_shard_segment_bytes(),
-            encoded.family_bytes().iter().sum::<usize>() as u64
-        );
-        let retained = reader + encoded.memory_charge_bytes();
-        assert!(retained <= declared);
-        assert!(declared - retained <= corfedo_shard::SEGMENT_FIXED_BYTES);
+        assert_eq!(declared, reader + f.reader.superindex_bytes());
+        assert!(reader + encoded.memory_charge_bytes() <= declared);
     }
 }
 
@@ -315,4 +312,71 @@ fn a_shard_load_holds_its_language_key_list_within_the_transient_allowance() {
     assert!(budget.usage().used <= resident);
     drop(prepared);
     assert_eq!(budget.usage().used, 0);
+}
+
+#[test]
+fn a_load_that_declares_less_than_its_superindex_share_fails() {
+    use corfedo_search::superindex::Segment;
+    use corfedo_shard::{ShardReader, encode_shard};
+    use sha2::{Digest, Sha256};
+    let files = || vec![file("a.rs", "alpha beta gamma delta")];
+    let f = fixture(identity(1, 1), 1, 2, files());
+    // Enough for the reader and the one-shard segment, less than the superindex share.
+    let reader = f.reader.memory_charge_bytes().unwrap();
+    let resident = reader + Segment::single(f.reader.clone()).memory_charge_bytes();
+    assert!(resident < reader + f.reader.superindex_bytes());
+    let bytes = encode_shard(f.reader.header(), files(), vec![]).unwrap();
+    let r = &f.reference;
+    let reference = ArtifactReference::new(
+        r.id(),
+        r.content().clone(),
+        ArtifactKind::Shard,
+        r.format(),
+        r.partition(),
+        Sha256::digest(&bytes).into(),
+        bytes.len() as u64,
+        r.location().clone(),
+        resident,
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("shard");
+    std::fs::write(&path, &bytes).unwrap();
+    let reader = ShardReader::admit(&path, &reference).unwrap();
+    let budget = MemoryBudget::new(resident);
+    let load = budget.reserve(resident, MemoryClass::Loading).unwrap();
+    assert!(matches!(
+        PreparedShard::with_memory_charge(reader, load),
+        Err(MemoryError::Underestimated)
+    ));
+}
+
+#[test]
+fn merged_segments_stay_within_what_their_shards_declare() {
+    use corfedo_search::SearchEngine;
+    let text = "fn alpha() { let beta = gamma(delta); }";
+    // Shards with the same keys, then shards with keys of their own.
+    let fixtures: Vec<Fixture> = (0..150u64)
+        .map(|i| {
+            let content = if i < 40 {
+                text.to_owned()
+            } else {
+                format!("fn f{i}() {{ let v{i} = w{i}; }}")
+            };
+            fixture(
+                identity(i + 1, u128::from(i)),
+                0,
+                1,
+                vec![file("a.rs", &content)],
+            )
+        })
+        .collect();
+    let engine = SearchEngine::new();
+    install(&engine, &fixtures, 1);
+    let declared: u64 = fixtures.iter().map(|f| f.reader.superindex_bytes()).sum();
+    // The registry refuses a merged segment above what its shards declare.
+    engine.registry().compact(tenant()).unwrap();
+    let index = engine.registry().snapshot(tenant()).superindex().clone();
+    assert_eq!(index.segment_count(), 1);
+    assert!(index.segment_bytes() <= declared);
 }

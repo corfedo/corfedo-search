@@ -479,14 +479,14 @@ fn an_ordinal_walk_spends_its_seed_and_seeks_and_ends_within_its_exact_work() {
 #[test]
 fn a_seek_reserves_a_chunk_not_the_rest_of_a_long_list() {
     use crate::plan::postings::{SEEK_CHUNK, conjunction_each};
-    // Symbols 0 and 1 are `retry`; every tenth later one is `metry` among `zzzzz`, so `etr` and
-    // `try` are lists of 1,002 varints over 10,002 symbols, and `ret`, the seed, holds two.
+    // Symbols 0, 1 and 2 are `retry`; every tenth later one is `metry` among `zzzzz`, so `etr`
+    // and `try` are lists of 1,003 varints over 10,002 symbols, and `ret`, the seed, holds three.
     let count = 10_002;
     let mut input = file("src/names.rs", &format!("{}\n", "x".repeat(count)));
     let end = input.content.len() as u32;
     for start in 0..count {
         let name = match start {
-            0 | 1 => "retry",
+            0..=2 => "retry",
             s if s % 10 == 0 => "metry",
             _ => "zzzzz",
         };
@@ -502,12 +502,12 @@ fn a_seek_reserves_a_chunk_not_the_rest_of_a_long_list() {
     };
     assert!(matches!(
         list(b"ret"),
-        corfedo_shard::PostingList::Varint { count: 2, .. }
+        corfedo_shard::PostingList::Varint { count: 3, .. }
     ));
     for gram in [b"etr", b"try"] {
         assert!(matches!(
             list(gram),
-            corfedo_shard::PostingList::Varint { count: 1002, .. }
+            corfedo_shard::PostingList::Varint { count: 1003, .. }
         ));
     }
     let mut keys: Vec<u32> = corfedo_shard::grams::trigram_keys(b"retry").collect();
@@ -520,15 +520,15 @@ fn a_seek_reserves_a_chunk_not_the_rest_of_a_long_list() {
         })
         .map(|()| found)
     };
-    // The cursors and lookups of three keys and their sort, two seed ordinals, and per seed
+    // The cursors and lookups of three keys and their sort, three seed ordinals, and per seed
     // ordinal one value decoded in each of the two long lists.
     let units = std::mem::size_of::<corfedo_shard::Cursor<'_>>() as u64 * 3
         + 3 * index.lookup_cost()
         + 3 * 2
-        + 2
-        + 2 * 2;
+        + 3
+        + 3 * 2;
     let mut work = meter();
-    assert_eq!(walk(&mut work), Some(2));
+    assert_eq!(walk(&mut work), Some(3));
     assert_eq!(work.summary().work_units, units);
     // A seek reserves at most a chunk, far less than the 1,000 values left in each long list, so
     // a budget less than a chunk above the work completes it and spends only the work.
@@ -541,7 +541,7 @@ fn a_seek_reserves_a_chunk_not_the_rest_of_a_long_list() {
     )
     .unwrap();
     const { assert!(SEEK_CHUNK < 1000) };
-    assert_eq!(walk(&mut work), Some(2));
+    assert_eq!(walk(&mut work), Some(3));
     assert_eq!(work.summary().work_units, units);
     assert!(work.summary().complete());
 }

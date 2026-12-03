@@ -28,7 +28,7 @@ pub(super) struct ModuleShare {
 }
 
 /// Splits from a partition 0's load charge what its artifact declares beyond its reader and
-/// one-shard segment; the load fails with `load-memory-estimate` when it declares less than
+/// superindex share; the load fails with `load-memory-estimate` when it declares less than
 /// those. The load does not decode the records: a rebuild checks their share against half of
 /// what is kept. Another partition keeps nothing.
 pub(super) fn module_share(
@@ -38,9 +38,7 @@ pub(super) fn module_share(
     if reader.header().partition.is_none_or(|p| p.ordinal() != 0) {
         return Ok(None);
     }
-    let shard = reader.memory_charge_bytes()?
-        + reader.one_shard_segment_bytes()
-        + corfedo_shard::SEGMENT_FIXED_BYTES;
+    let shard = reader.memory_charge_bytes()? + reader.superindex_bytes();
     let kept = reader
         .reference()
         .resident_bytes()

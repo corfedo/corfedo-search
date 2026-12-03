@@ -38,6 +38,8 @@ struct Scratch<'a> {
 /// [`Self::scratch_bytes`] is what [`Merger::new`] allocates.
 pub(super) struct Plan {
     threads: usize,
+    /// One thread's scratch.
+    thread_bytes: u64,
     pairs: usize,
     inputs: usize,
     universe: u32,
@@ -47,32 +49,40 @@ pub(super) struct Plan {
 
 impl Plan {
     /// The scratch of a merge of `segments` into `universe` shards on up to `threads` threads;
-    /// fewer when the scratch of `threads` would take more than half of `reserve`.
+    /// fewer when the scratch of `threads` would take more than half of `reserve`. A merge of
+    /// many segments sorts with a buffer of at most a family's postings, and merges with the
+    /// heap only when one thread's buffer would take more than half of `reserve`.
     pub(super) fn new(segments: &[Segment], universe: u32, threads: usize, reserve: u64) -> Self {
-        let sort = segments.len() > HEAP_INPUTS;
-        let pairs = if sort {
-            SORT_PAIRS.max(universe as usize)
-        } else {
-            0
-        };
-        let thread_bytes = (pairs * size_of::<u64>()
-            + segments.len()
-                * (size_of::<(FamilyRange<'_>, PostingList<'_>)>()
-                    + size_of::<Reverse<(u32, usize)>>())
-            + universe as usize * size_of::<u32>()) as u64;
-        let threads = threads
-            .min(
-                (reserve / 2 / thread_bytes.max(1))
-                    .try_into()
-                    .unwrap_or(usize::MAX),
-            )
-            .max(1);
         let postings = |family: usize| {
             segments
                 .iter()
                 .map(|s| s.index(family).posting_count())
                 .sum::<u64>()
         };
+        let heap = (size_of::<Scratch<'_>>()
+            + segments.len()
+                * (size_of::<(FamilyRange<'_>, PostingList<'_>)>()
+                    + size_of::<Reverse<(u32, usize)>>())
+            + universe as usize * size_of::<u32>()) as u64;
+        let pairs = if segments.len() > HEAP_INPUTS {
+            let most = (0..FAMILIES).map(postings).max().unwrap_or(0);
+            let pairs = SORT_PAIRS.max(universe as usize).min(most as usize);
+            if heap + (pairs * size_of::<u64>()) as u64 <= reserve / 2 {
+                pairs
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        let thread_bytes = heap + (pairs * size_of::<u64>()) as u64;
+        let threads = threads
+            .min(
+                (reserve / 2 / thread_bytes)
+                    .try_into()
+                    .unwrap_or(usize::MAX),
+            )
+            .max(1);
         // One range on one thread; otherwise enough ranges to balance the threads and to fit the
         // sort buffers.
         let ranges: [usize; FAMILIES] = std::array::from_fn(|family| {
@@ -91,6 +101,7 @@ impl Plan {
         };
         Self {
             threads,
+            thread_bytes,
             pairs,
             inputs: segments.len(),
             universe,
@@ -100,10 +111,6 @@ impl Plan {
     }
 
     pub(super) fn scratch_bytes(&self) -> u64 {
-        let thread = self.pairs * size_of::<u64>()
-            + self.inputs * size_of::<(FamilyRange<'_>, PostingList<'_>)>()
-            + self.inputs * size_of::<Reverse<(u32, usize)>>()
-            + self.universe as usize * size_of::<u32>();
         let ranges: usize = self
             .ranges
             .iter()
@@ -111,9 +118,7 @@ impl Plan {
                 r * (size_of::<(u32, u32)>() + size_of::<PartSizes>() + size_of::<PartStart>())
             })
             .sum();
-        (self.threads * (thread + size_of::<Scratch<'_>>())
-            + self.sample * size_of::<u32>()
-            + ranges) as u64
+        self.threads as u64 * self.thread_bytes + (self.sample * size_of::<u32>() + ranges) as u64
     }
 }
 
@@ -126,6 +131,8 @@ pub(super) struct Merger<'a> {
     universe: u32,
     scratch: Vec<Scratch<'a>>,
     sample: Vec<u32>,
+    /// The ranges each family is split into, at most.
+    targets: [usize; FAMILIES],
     ranges: [Vec<(u32, u32)>; FAMILIES],
     parts: [Vec<PartSizes>; FAMILIES],
     starts: [Vec<PartStart>; FAMILIES],
@@ -153,6 +160,7 @@ impl<'a> Merger<'a> {
             universe: plan.universe,
             scratch,
             sample: Vec::with_capacity(plan.sample),
+            targets: plan.ranges,
             ranges: plan.ranges.map(Vec::with_capacity),
             parts: plan.ranges.map(Vec::with_capacity),
             starts: plan.ranges.map(Vec::with_capacity),
@@ -173,10 +181,7 @@ impl<'a> Merger<'a> {
             starts,
             ..
         } = self;
-        let map = Map {
-            remap,
-            offsets,
-        };
+        let map = Map { remap, offsets };
         let (segments, universe) = (*segments, *universe);
         parts[family].clear();
         parts[family].resize(ranges[family].len(), PartSizes::default());
@@ -184,15 +189,9 @@ impl<'a> Merger<'a> {
         run(scratch, |scratch| {
             while let Some((&(first, last), part)) = next(&work) {
                 let mut measure = PartMeasure::new(universe, SEGMENT_BLOCK_KEYS);
-                merge_range(
-                    segments,
-                    map,
-                    family,
-                    first,
-                    last,
-                    scratch,
-                    |key, list| measure.push(key, list.iter().copied()),
-                );
+                merge_range(segments, map, family, first, last, scratch, |key, list| {
+                    measure.push(key, list.iter().copied())
+                });
                 *part = measure.finish();
             }
         });
@@ -211,10 +210,7 @@ impl<'a> Merger<'a> {
             starts,
             ..
         } = self;
-        let map = Map {
-            remap,
-            offsets,
-        };
+        let map = Map { remap, offsets };
         let (segments, universe) = (*segments, *universe);
         write_parts(
             universe,
@@ -225,15 +221,9 @@ impl<'a> Merger<'a> {
                 let work = Mutex::new(ranges[family].iter().zip(encoders));
                 run(scratch, |scratch| {
                     while let Some((&(first, last), mut encoder)) = next(&work) {
-                        merge_range(
-                            segments,
-                            map,
-                            family,
-                            first,
-                            last,
-                            scratch,
-                            |key, list| encoder.push(key, list.iter().copied()),
-                        );
+                        merge_range(segments, map, family, first, last, scratch, |key, list| {
+                            encoder.push(key, list.iter().copied())
+                        });
                         encoder.finish();
                     }
                 });
@@ -248,7 +238,7 @@ impl<'a> Merger<'a> {
     fn split(&mut self, family: usize) {
         let ranges = &mut self.ranges[family];
         ranges.clear();
-        let target = ranges.capacity();
+        let target = self.targets[family];
         let sample = &mut self.sample;
         sample.clear();
         if target > 1 {

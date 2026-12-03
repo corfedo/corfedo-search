@@ -4,7 +4,7 @@
 use super::Node;
 use corfedo_model::*;
 use corfedo_search::registry::{Compaction, ShardRegistry};
-use corfedo_search::superindex::{Payload, Segment, Superindex};
+use corfedo_search::superindex::{Ordinals, Payload, Segment, Superindex};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Weak, atomic::Ordering},
@@ -52,9 +52,9 @@ impl Node {
     /// are merged, so a shard is rewritten a few times instead of with every compaction. A full
     /// compaction merges every segment into one without the removed shards; it waits until the
     /// tenant's shard set has not changed for `QUIET_COMPACTION`, and runs only for a tenant
-    /// whose segments fit the compaction reserve. When a load waits
-    /// for memory, every segment that holds removed shards is rewritten first. Refused work is
-    /// not selected again until its inputs change.
+    /// whose merge fits the compaction reserve. When a load waits for memory, every segment that
+    /// holds removed shards is rewritten first. Refused work is not selected again until its
+    /// inputs change.
     fn compact(&self, state: &mut Compactor) {
         let reclaim = self.reclaim.swap(false, Ordering::AcqRel);
         let tenants: BTreeSet<_> = {
@@ -84,7 +84,7 @@ impl Node {
                     {
                         self.run_compaction(
                             tenant,
-                            "rewrite",
+                            Kind::Rewrite,
                             Compaction::Rewrite(segment.clone()),
                             refused,
                         );
@@ -94,11 +94,11 @@ impl Node {
             let base = self.registry().snapshot(tenant);
             let index = base.superindex();
             refused.retain(index);
-            let signature = (index.ordinal_universe(), index.len());
+            let shards = Arc::downgrade(index.ordinal_table());
             let since = match state.seen.get(&tenant) {
-                Some((s, at)) if *s == signature => *at,
+                Some((s, at)) if s.ptr_eq(&shards) => *at,
                 _ => {
-                    state.seen.insert(tenant, (signature, now));
+                    state.seen.insert(tenant, (shards.clone(), now));
                     now
                 }
             };
@@ -108,20 +108,23 @@ impl Node {
                 .iter()
                 .any(|s| index.live_shards(s) < s.shard_ordinals().len());
             let (kind, inputs) = if let Some(inputs) = tiered_merge(index, cap, refused) {
-                ("merge", inputs)
+                (Kind::Merge, inputs)
             } else if (index.segment_count() > 1 || removed)
                 && now.duration_since(since) >= QUIET_COMPACTION
-                && index.merge_bytes() <= cap
-                && state.refused_full.get(&tenant) != Some(&signature)
+                && index.merge_reservation_bytes(index.segments(), threads(), cap) <= cap
+                && !state
+                    .refused_full
+                    .get(&tenant)
+                    .is_some_and(|s| s.ptr_eq(&shards))
             {
-                ("full", index.segments().to_vec())
+                (Kind::Full, index.segments().to_vec())
             } else {
                 continue;
             };
             if !self.run_compaction(tenant, kind, Compaction::Merge(inputs), refused)
-                && kind == "full"
+                && kind == Kind::Full
             {
-                state.refused_full.insert(tenant, signature);
+                state.refused_full.insert(tenant, shards);
             }
         }
     }
@@ -131,23 +134,21 @@ impl Node {
     fn run_compaction(
         &self,
         tenant: TenantId,
-        kind: &'static str,
+        kind: Kind,
         compaction: Compaction,
         refused: &mut Refused,
     ) -> bool {
         let base = self.registry().snapshot(tenant);
         let index = base.superindex();
-        let inputs = match &compaction {
+        let selected = match &compaction {
             Compaction::Merge(inputs) => inputs.clone(),
             Compaction::Rewrite(segment) => vec![segment.clone()],
         };
-        // The selected segments may have been dropped or replaced since they were selected.
-        if inputs
-            .iter()
-            .any(|i| !index.segments().iter().any(|s| s.same_payload(i)))
-        {
+        // The selected segments may have been dropped or replaced since they were selected, and
+        // their shards renumbered.
+        let Some(inputs) = index.resolve(&selected) else {
             return true;
-        }
+        };
         let segments_in = inputs.len();
         let shards_in = inputs.iter().map(|s| index.live_shards(s)).sum::<usize>();
         let started = std::time::Instant::now();
@@ -155,15 +156,17 @@ impl Node {
             &base,
             compaction,
             self.config.compaction_reserve(),
-            std::thread::available_parallelism().map_or(1, usize::from),
+            threads(),
         ) {
-            Ok(prepared) => prepared,
+            Ok(Some(prepared)) => prepared,
+            Ok(None) => return true,
             Err(error) if error.refused() => {
-                tracing::info!(name: "corfedo_superindex_compaction_refused", %tenant, kind,
-                    segments_in, shards_in, universe_in = index.ordinal_universe(),
+                tracing::info!(name: "corfedo_superindex_compaction_refused", %tenant,
+                    kind = kind.name(), segments_in, shards_in,
+                    universe_in = index.ordinal_universe(),
                     segment_bytes_in = inputs.iter().map(|s| s.memory_charge_bytes()).sum::<u64>(),
                     error = %error, "superindex compaction refused; its inputs stay");
-                if kind != "full" {
+                if kind != Kind::Full {
                     refused.insert(&inputs);
                 }
                 return false;
@@ -185,7 +188,7 @@ impl Node {
         tracing::info!(
             name: "corfedo_superindex_compaction",
             %tenant,
-            kind,
+            kind = kind.name(),
             fallback,
             segments_in,
             shards_in,
@@ -210,15 +213,42 @@ impl Node {
     }
 }
 
-/// The compactor's memory between passes.
+/// Threads a compaction runs on.
+fn threads() -> usize {
+    std::thread::available_parallelism().map_or(1, usize::from)
+}
+
+/// What a compaction does, for selection and telemetry.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// A tier of segments merged.
+    Merge,
+    /// Every segment merged into one.
+    Full,
+    /// One segment rewritten without its removed shards.
+    Rewrite,
+}
+
+impl Kind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Merge => "merge",
+            Self::Full => "full",
+            Self::Rewrite => "rewrite",
+        }
+    }
+}
+
+/// The compactor's memory between passes. A tenant's shard set is identified by its ordinal
+/// table ([`Superindex::ordinal_table`]); a held `Weak` keeps the table's allocation, so a new
+/// table cannot take its address.
 #[derive(Default)]
 struct Compactor {
-    /// Each tenant's shard set signature (ordinal universe, live shards) and when it was first
-    /// seen.
-    seen: BTreeMap<TenantId, ((u32, usize), tokio::time::Instant)>,
+    /// Each tenant's shard set and when it was first seen.
+    seen: BTreeMap<TenantId, (Weak<Ordinals>, tokio::time::Instant)>,
     refused: BTreeMap<TenantId, Refused>,
-    /// The signature at which a tenant's full compaction was refused.
-    refused_full: BTreeMap<TenantId, (u32, usize)>,
+    /// The shard set at which a tenant's full compaction was refused.
+    refused_full: BTreeMap<TenantId, Weak<Ordinals>>,
 }
 
 /// Input sets of refused merges and rewrites, by payload. A set's payloads stay allocated while
@@ -260,8 +290,8 @@ const QUIET_COMPACTION: Duration = Duration::from_secs(5);
 /// Segments merge in tiers of this factor: a tier holds segments of up to `MERGE_FACTOR^k`
 /// live shards.
 const MERGE_FACTOR: usize = 8;
-/// The smallest segments, whose keys take up to `cap` bytes merged, of the lowest tier that holds
-/// `MERGE_FACTOR` of them, unless that set was refused.
+/// The smallest segments of the lowest tier that holds `MERGE_FACTOR` of them, as many as a
+/// merge of them reserves at most `cap` bytes for, unless that set was refused.
 fn tiered_merge(index: &Superindex, cap: u64, refused: &Refused) -> Option<Vec<Segment>> {
     let mut tiers: BTreeMap<u32, Vec<Segment>> = BTreeMap::new();
     for segment in index.segments() {
@@ -276,15 +306,20 @@ fn tiered_merge(index: &Superindex, cap: u64, refused: &Refused) -> Option<Vec<S
         .filter(|segments| segments.len() >= MERGE_FACTOR)
         .find_map(|mut segments| {
             segments.sort_by_key(|s| s.merge_bytes());
-            let mut bytes = 0u64;
-            let inputs: Vec<_> = segments
-                .into_iter()
-                .take_while(|s| {
-                    bytes = bytes.saturating_add(s.merge_bytes());
-                    bytes <= cap
-                })
-                .collect();
-            (inputs.len() >= 2 && !refused.contains(&inputs)).then_some(inputs)
+            // The longest prefix that fits; a merge's reservation grows with its inputs.
+            let fits =
+                |n: usize| index.merge_reservation_bytes(&segments[..n], threads(), cap) <= cap;
+            let (mut lo, mut hi) = (0, segments.len());
+            while lo < hi {
+                let mid = (lo + hi).div_ceil(2);
+                if fits(mid) {
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            segments.truncate(lo);
+            (segments.len() >= 2 && !refused.contains(&segments)).then_some(segments)
         })
 }
 

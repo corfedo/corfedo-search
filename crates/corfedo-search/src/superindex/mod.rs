@@ -10,7 +10,7 @@ use crate::plan::{
 use corfedo_model::{ArtifactId, MemoryCharge, MemoryClass, MemoryError, WorkMeter};
 use corfedo_shard::{
     KeyRange, PostingIndex, PostingLayout, PostingList, PostingSizes, SEGMENT_BLOCK_KEYS,
-    ShardReader,
+    SHORT_ORDINALS, ShardReader,
 };
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -101,6 +101,9 @@ const _: () = assert!(
     PAYLOAD_FIXED_BYTES + 2 * std::mem::size_of::<usize>() as u64
         <= corfedo_shard::SEGMENT_FIXED_BYTES
 );
+// A segment holds at most a tenant's placements, the most shards a shard's declared superindex
+// share covers.
+const _: () = assert!(corfedo_model::MAX_NODE_ASSIGNMENTS as u64 <= SHORT_ORDINALS as u64);
 
 impl Payload {
     pub fn memory_charge_bytes(&self) -> u64 {
@@ -188,14 +191,11 @@ impl Segment {
     }
 
     /// The bytes this segment's keys take in a segment they are merged into, at most: an encoded
-    /// segment's own bytes, or what a one-shard segment's shard declares beyond its reader, which
-    /// is the merge's bound for it.
+    /// segment's own bytes, or what a one-shard segment's shard declares for its keys
+    /// ([`ShardReader::superindex_bytes`]), which is the merge's bound for it.
     pub fn merge_bytes(&self) -> u64 {
         match &self.payload.keys {
-            Keys::Shard { reader, .. } => reader
-                .reference()
-                .resident_bytes()
-                .saturating_sub(reader.memory_charge_bytes().unwrap_or(0)),
+            Keys::Shard { reader, .. } => reader.superindex_bytes(),
             Keys::Encoded { .. } => self.memory_charge_bytes(),
         }
     }
@@ -431,9 +431,8 @@ impl Ordinals {
 /// Why a compaction was not prepared.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum CompactionError {
-    /// The merged segment would be larger than the one-shard segments of its live shards, which
-    /// is what the shards declare for it.
-    #[error("merged segment exceeds the one-shard segments of its shards")]
+    /// The merged segment would be larger than what its live shards declare for their keys.
+    #[error("merged segment exceeds what its shards declare for their keys")]
     OverBound,
     /// The new segments and the merge scratch would exceed the compaction reserve.
     #[error("compaction exceeds the compaction reserve")]
@@ -583,13 +582,7 @@ impl Superindex {
         for ordinal in 0..live as u32 {
             bits.set(ordinal, true);
         }
-        let renumber = |o: &u32| {
-            remap
-                .get(*o as usize)
-                .copied()
-                .flatten()
-                .unwrap_or(DEAD)
-        };
+        let renumber = |o: &u32| remap.get(*o as usize).copied().flatten().unwrap_or(DEAD);
         for segment in &mut self.segments {
             segment.globals = match &segment.globals {
                 Globals::Single(o) => Globals::Single(renumber(o)),
@@ -605,6 +598,22 @@ impl Superindex {
 
     pub fn slots(&self) -> &[Option<ArtifactId>] {
         &self.ordinals.slots
+    }
+
+    /// The ordinal table. Installs, removals and renumberings replace it; compactions keep it,
+    /// so it identifies the shard set.
+    pub fn ordinal_table(&self) -> &Arc<Ordinals> {
+        &self.ordinals
+    }
+
+    /// This superindex's segments that hold the payloads of `segments`, in their order, or none
+    /// when one of them is no longer present. A segment of another snapshot carries that
+    /// snapshot's ordinals; work on this superindex reads the segments it holds itself.
+    pub fn resolve(&self, segments: &[Segment]) -> Option<Vec<Segment>> {
+        segments
+            .iter()
+            .map(|s| self.segments.iter().find(|c| c.same_payload(s)).cloned())
+            .collect()
     }
 
     pub fn ordinal_bytes(&self) -> u64 {
@@ -750,13 +759,7 @@ impl Superindex {
             return Ok(None);
         }
         let locals: usize = inputs.iter().map(|s| s.globals.as_slice().len()).sum();
-        let plan = merge::Plan::new(inputs, live as u32, threads, reserve);
-        // The live ordinals, each local ordinal's new one, the inputs' offsets into those and
-        // the merger's scratch.
-        let scratch = (live * size_of::<u32>()
-            + locals * size_of::<u32>()
-            + inputs.len() * size_of::<usize>()) as u64
-            + plan.scratch_bytes();
+        let (plan, scratch) = self.merge_scratch(inputs, threads, reserve);
         if scratch > reserve {
             return Err(CompactionError::OverReserve);
         }
@@ -773,11 +776,13 @@ impl Superindex {
         let mut offsets: Vec<usize> = Vec::with_capacity(inputs.len());
         for segment in inputs {
             offsets.push(remap.len());
-            remap.extend(segment.globals.as_slice().iter().map(|o| {
-                ordinals
-                    .binary_search(o)
-                    .map_or(DEAD, |local| local as u32)
-            }));
+            remap.extend(
+                segment
+                    .globals
+                    .as_slice()
+                    .iter()
+                    .map(|o| ordinals.binary_search(o).map_or(DEAD, |local| local as u32)),
+            );
         }
         let mut merger = Merger::new(plan, inputs, &remap, &offsets);
         #[cfg(feature = "allocation-profile")]
@@ -825,6 +830,34 @@ impl Superindex {
         }))
     }
 
+    /// The merge plan of `inputs`, segments of this superindex, and the scratch [`Self::merge`]
+    /// reserves for it: the live ordinals, each local ordinal's new one, the inputs' offsets
+    /// into those and the merger's scratch.
+    fn merge_scratch(
+        &self,
+        inputs: &[Segment],
+        threads: usize,
+        reserve: u64,
+    ) -> (merge::Plan, u64) {
+        let live: usize = inputs.iter().map(|s| self.live_shards(s)).sum();
+        let locals: usize = inputs.iter().map(|s| s.globals.as_slice().len()).sum();
+        let plan = merge::Plan::new(inputs, live as u32, threads, reserve);
+        let scratch = (live * size_of::<u32>()
+            + locals * size_of::<u32>()
+            + inputs.len() * size_of::<usize>()) as u64
+            + plan.scratch_bytes();
+        (plan, scratch)
+    }
+
+    /// What [`Self::merge`] of `inputs`, segments of this superindex, on up to `threads`
+    /// threads within `reserve` reserves at most: its scratch and a new segment of the inputs'
+    /// [`Segment::merge_bytes`].
+    pub fn merge_reservation_bytes(&self, inputs: &[Segment], threads: usize, reserve: u64) -> u64 {
+        let (_, scratch) = self.merge_scratch(inputs, threads, reserve);
+        let keys: u64 = inputs.iter().map(Segment::merge_bytes).sum();
+        scratch + PAYLOAD_FIXED_BYTES + keys + 2 * size_of::<usize>() as u64
+    }
+
     /// The one-shard segments of `segment`'s live shards, reading their keys from their readers;
     /// `reader` gives the reader of every live ordinal. They replace the segment when a rewrite
     /// of it is refused. The reservation covers each segment's payload and language keys, at most
@@ -836,33 +869,30 @@ impl Superindex {
         reader: impl Fn(u32) -> Option<&'a Arc<ShardReader>>,
         reserve: u64,
     ) -> Result<Vec<Merged>, CompactionError> {
-        let readers: Vec<(u32, &Arc<ShardReader>)> = segment
-            .globals
-            .as_slice()
-            .iter()
-            .filter(|o| self.is_live(**o))
-            .map(|&o| (o, reader(o).expect("live shard reader")))
-            .collect();
-        let key_list = readers
-            .iter()
-            .map(|(_, r)| r.one_shard_key_list_bytes())
-            .max()
-            .unwrap_or(0);
-        let scratch = (readers.capacity() * std::mem::size_of::<(u32, &Arc<ShardReader>)>()
-            + readers.len() * std::mem::size_of::<Merged>()) as u64
-            + key_list;
+        let live = || {
+            segment
+                .globals
+                .as_slice()
+                .iter()
+                .copied()
+                .filter(|o| self.is_live(*o))
+                .map(|o| (o, reader(o).expect("live shard reader")))
+        };
+        let (count, key_list, keys) = live().fold((0usize, 0u64, 0u64), |(n, max, sum), (_, r)| {
+            let bytes = r.one_shard_key_list_bytes();
+            (n + 1, max.max(bytes), sum + bytes)
+        });
         let arc = 2 * std::mem::size_of::<usize>() as u64;
-        let reserved = readers
-            .iter()
-            .map(|(_, r)| PAYLOAD_FIXED_BYTES + arc + r.one_shard_key_list_bytes())
-            .sum::<u64>()
-            + scratch;
+        let reserved = (count * std::mem::size_of::<Merged>()) as u64
+            + key_list
+            + count as u64 * (PAYLOAD_FIXED_BYTES + arc)
+            + keys;
         if reserved > reserve {
             return Err(CompactionError::OverReserve);
         }
         let mut reservation = self.reserve(reserved, MemoryClass::Loading)?;
-        let mut singles = Vec::with_capacity(readers.len());
-        for (ordinal, reader) in readers {
+        let mut singles = Vec::with_capacity(count);
+        for (ordinal, reader) in live() {
             let mut single = Segment::single_with(reader.clone(), |bytes| {
                 reservation
                     .as_mut()
@@ -908,7 +938,9 @@ impl Superindex {
                 };
                 segment.globals = match &segment.globals {
                     Globals::Single(o) => Globals::Single(ordinal(o)),
-                    Globals::Many(ordinals) => Globals::Many(ordinals.iter().map(ordinal).collect()),
+                    Globals::Many(ordinals) => {
+                        Globals::Many(ordinals.iter().map(ordinal).collect())
+                    }
                 };
             }
             if self.live_shards(&segment) > 0 {

@@ -96,13 +96,14 @@ async fn merges_stay_within_the_cap_and_refused_inputs_are_not_selected_again() 
     assert_eq!(index.segment_count(), 12);
     let mut refused = Refused::default();
     assert_eq!(tiered_merge(&index, u64::MAX, &refused).unwrap().len(), 12);
-    // The cap applies to what the inputs' keys take merged.
-    let mut sizes: Vec<u64> = index.segments().iter().map(|s| s.merge_bytes()).collect();
-    sizes.sort();
-    let cap = sizes[..3].iter().sum::<u64>();
+    // The cap applies to what a merge of the inputs reserves: its scratch and what their keys
+    // take merged.
+    let mut sorted = index.segments().to_vec();
+    sorted.sort_by_key(|s| s.merge_bytes());
+    let cap = index.merge_reservation_bytes(&sorted[..3], threads(), u64::MAX);
     let inputs = tiered_merge(&index, cap, &refused).unwrap();
-    assert_eq!(inputs.len(), 3);
-    assert!(inputs.iter().map(|s| s.merge_bytes()).sum::<u64>() <= cap);
+    assert!((3..12).contains(&inputs.len()), "{}", inputs.len());
+    assert!(index.merge_reservation_bytes(&inputs, threads(), cap) <= cap);
     refused.insert(&inputs);
     assert!(tiered_merge(&index, cap, &refused).is_none());
     // A refused set is forgotten once one of its segments is gone.
