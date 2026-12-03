@@ -11,10 +11,10 @@ fn a_removed_shards_segment_is_dropped_and_old_snapshots_keep_their_ordinals() {
     let b = fixture(identity(2, 2), 0, 1, vec![file("b.rs", "beta")]);
     let mut index = Superindex::default();
     let ao = index
-        .insert(a.reference.id(), Segment::single(&a.reader))
+        .insert(a.reference.id(), Segment::single(a.reader.clone()))
         .unwrap();
     let bo = index
-        .insert(b.reference.id(), Segment::single(&b.reader))
+        .insert(b.reference.id(), Segment::single(b.reader.clone()))
         .unwrap();
     let old = index.clone();
     index.remove(ao).unwrap();
@@ -37,7 +37,7 @@ fn absent_keys_prune_and_reinstall_has_one_live_ordinal() {
     let f = fixture(identity(1, 1), 0, 1, vec![file("src/a.rs", "alpha")]);
     let mut index = Superindex::default();
     let first = index
-        .insert(f.reference.id(), Segment::single(&f.reader))
+        .insert(f.reference.id(), Segment::single(f.reader.clone()))
         .unwrap();
     let plan = QueryPlan::new(literal_query("unfindable")).unwrap();
     let mut meter =
@@ -50,7 +50,7 @@ fn absent_keys_prune_and_reinstall_has_one_live_ordinal() {
     );
     index.remove(first).unwrap();
     let next = index
-        .insert(f.reference.id(), Segment::single(&f.reader))
+        .insert(f.reference.id(), Segment::single(f.reader.clone()))
         .unwrap();
     assert!(next > first);
     assert_eq!(index.len(), 1);
@@ -167,7 +167,7 @@ fn regex_alternative_evidence_and_symbol_families_are_conservative() {
 #[test]
 fn segments_track_folded_bytes_without_tokenization() {
     let f = fixture(identity(1, 1), 0, 1, vec![file("a.rs", "café HTTPClient")]);
-    let segment = Segment::single(&f.reader);
+    let segment = Segment::single(f.reader.clone());
     assert!(segment.memory_charge_bytes() < 64 * 1024);
     let mut index = Superindex::default();
     let ordinal = index.insert(f.reference.id(), segment).unwrap();
@@ -303,7 +303,7 @@ fn every_list_is_stored_so_compacted_segments_prune_exactly() {
     let mut index = Superindex::default();
     for f in &fixtures {
         index
-            .insert(f.reference.id(), Segment::single(&f.reader))
+            .insert(f.reference.id(), Segment::single(f.reader.clone()))
             .unwrap();
     }
     let compact = index.compact(u64::MAX, u64::MAX, 1).unwrap();
@@ -477,7 +477,7 @@ fn merges_and_compactions_rebase_onto_shards_installed_and_removed_meanwhile() {
         .collect();
     let mut base = Superindex::default();
     for f in &fixtures[..9] {
-        base.insert(f.reference.id(), Segment::single(&f.reader))
+        base.insert(f.reference.id(), Segment::single(f.reader.clone()))
             .unwrap();
     }
     let inputs = base.segments()[..8].to_vec();
@@ -487,13 +487,13 @@ fn merges_and_compactions_rebase_onto_shards_installed_and_removed_meanwhile() {
     current
         .insert(
             fixtures[9].reference.id(),
-            Segment::single(&fixtures[9].reader),
+            Segment::single(fixtures[9].reader.clone()),
         )
         .unwrap();
     current
         .insert(
             fixtures[10].reference.id(),
-            Segment::single(&fixtures[10].reader),
+            Segment::single(fixtures[10].reader.clone()),
         )
         .unwrap();
     current.remove(2).unwrap();
@@ -548,7 +548,7 @@ fn a_merge_whose_input_another_compaction_replaced_is_not_applied() {
         .collect();
     let mut base = Superindex::default();
     for f in &fixtures {
-        base.insert(f.reference.id(), Segment::single(&f.reader))
+        base.insert(f.reference.id(), Segment::single(f.reader.clone()))
             .unwrap();
     }
     let (first, second) = (base.segments()[0].clone(), base.segments()[1].clone());
@@ -584,7 +584,7 @@ fn a_merge_is_refused_above_its_bound_or_the_reserve() {
     let mut index = Superindex::default();
     for f in &fixtures {
         index
-            .insert(f.reference.id(), Segment::single(&f.reader))
+            .insert(f.reference.id(), Segment::single(f.reader.clone()))
             .unwrap();
     }
     let inputs = index.segments().to_vec();
@@ -692,7 +692,7 @@ fn a_refused_rewrite_falls_back_to_one_shard_segments() {
     assert_eq!(index.live_shards(&partial), 2);
     let singles: u64 = [1, 2]
         .iter()
-        .map(|&i| Segment::single(&fixtures[i].reader).memory_charge_bytes() + 64)
+        .map(|&i| Segment::single(fixtures[i].reader.clone()).memory_charge_bytes() + 64)
         .sum::<u64>()
         + [1, 2]
             .iter()
@@ -808,7 +808,7 @@ fn compactions_and_merges_on_several_threads_equal_one_thread() {
     let mut index = Superindex::default();
     for f in &fixtures {
         index
-            .insert(f.reference.id(), Segment::single(&f.reader))
+            .insert(f.reference.id(), Segment::single(f.reader.clone()))
             .unwrap();
     }
     for ordinal in [3, 17, 40] {
@@ -834,7 +834,7 @@ fn compactions_and_merges_on_several_threads_equal_one_thread() {
     let mut grown = one.clone();
     for f in &fixtures[..5] {
         grown
-            .insert(f.reference.id(), Segment::single(&f.reader))
+            .insert(f.reference.id(), Segment::single(f.reader.clone()))
             .unwrap();
     }
     let segments = grown.segments().to_vec();

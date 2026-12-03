@@ -42,12 +42,18 @@ fn reader_and_retired_segments_are_charged_to_their_actual_owners() {
         .unwrap();
     drop((registry, old));
     assert!(budget.usage().used > reader_charge);
+    // The one-shard segment reads its keys from the shard, so the superindex that holds it
+    // keeps the reader, and the reader's charge and mapping, until it is dropped.
     drop(reader);
-    assert_eq!(budget.usage().classes[MemoryClass::Reader as usize], 0);
-    assert_eq!(budget.mapped_bytes(), 0);
+    assert_eq!(
+        budget.usage().classes[MemoryClass::Reader as usize],
+        reader_charge
+    );
+    assert_eq!(budget.mapped_bytes(), f.reference.size_bytes());
     assert!(budget.usage().classes[MemoryClass::Superindex as usize] > 0);
     assert!(evidence.slots().contains(&Some(f.reference.id())));
     drop(evidence);
+    assert_eq!(budget.mapped_bytes(), 0);
     assert_eq!(budget.usage().used, 0);
 }
 
@@ -230,6 +236,7 @@ fn ordinal_tables_are_outside_the_budget_so_publications_and_removals_need_no_fr
 
 #[test]
 fn a_shard_declares_its_reader_and_one_shard_segment() {
+    use corfedo_search::superindex::{Segment, Superindex};
     for files in [
         vec![file("a.rs", "fn alpha() {}")],
         (0..40)
@@ -250,18 +257,27 @@ fn a_shard_declares_its_reader_and_one_shard_segment() {
         )],
     ] {
         let f = fixture(identity(1, 1), 0, 1, files);
-        let retained = f.reader.memory_charge_bytes().unwrap()
-            + corfedo_search::superindex::Segment::single(&f.reader).memory_charge_bytes();
+        let reader = f.reader.memory_charge_bytes().unwrap();
         let declared = f.reference.resident_bytes();
-        assert!(retained <= declared);
-        assert!(declared - retained <= corfedo_shard::SEGMENT_FIXED_BYTES);
+        // The segment that reads the shard's keys holds its owner and language keys.
+        let single = Segment::single(f.reader.clone());
+        assert!(
+            single.memory_charge_bytes() + 2 * std::mem::size_of::<usize>() as u64
+                <= corfedo_shard::SEGMENT_FIXED_BYTES + f.reader.one_shard_key_list_bytes()
+        );
+        // The shard declares its reader and its keys encoded as a segment of their own, which
+        // bounds its share of any segment they are merged into.
+        let mut index = Superindex::default();
+        index.insert(f.reference.id(), single).unwrap();
+        let encoded = index.compact(u64::MAX, u64::MAX, 1).unwrap();
+        let encoded = &encoded.segments()[0];
         assert_eq!(
             f.reader.one_shard_segment_bytes(),
-            corfedo_search::superindex::Segment::single(&f.reader)
-                .family_bytes()
-                .iter()
-                .sum::<usize>() as u64
+            encoded.family_bytes().iter().sum::<usize>() as u64
         );
+        let retained = reader + encoded.memory_charge_bytes();
+        assert!(retained <= declared);
+        assert!(declared - retained <= corfedo_shard::SEGMENT_FIXED_BYTES);
     }
 }
 

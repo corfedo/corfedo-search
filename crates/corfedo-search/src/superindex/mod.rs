@@ -9,7 +9,8 @@ use crate::plan::{
 };
 use corfedo_model::{ArtifactId, MemoryCharge, MemoryClass, MemoryError, WorkMeter};
 use corfedo_shard::{
-    PostingIndex, PostingLayout, PostingSizes, SEGMENT_BLOCK_KEYS, ShardReader, encode_postings,
+    KeyRange, PostingIndex, PostingLayout, PostingList, PostingSizes, SEGMENT_BLOCK_KEYS,
+    ShardReader,
 };
 use std::{collections::BTreeSet, sync::Arc};
 
@@ -28,32 +29,66 @@ const FAMILIES: usize = 4;
 #[derive(Debug)]
 pub struct Segment {
     shards: Box<[u32]>,
-    families: [Box<[u8]>; FAMILIES],
-    layouts: [PostingLayout; FAMILIES],
+    keys: Keys,
     charge: Option<MemoryCharge>,
 }
-// What a shard declares for its one-shard segment besides the families is the segment's charge
-// besides them and the counts of the `Arc` that keeps it.
+
+// The encoded variant stays inline: a shard declares a segment owner of this size for either
+// kind, and boxing would add an allocation to every encoded segment.
+#[allow(clippy::large_enum_variant)]
+enum Keys {
+    /// One shard's keys, read from its own content, tail and symbol posting sections, and its
+    /// language keys, ascending. Every key stands for the list `{0}`.
+    Shard {
+        reader: Arc<ShardReader>,
+        languages: Box<[u32]>,
+    },
+    /// Encoded families whose lists hold the segment's local ordinals.
+    Encoded {
+        families: [Box<[u8]>; FAMILIES],
+        layouts: [PostingLayout; FAMILIES],
+    },
+}
+
+impl std::fmt::Debug for Keys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Shard { reader, languages } => f
+                .debug_struct("Shard")
+                .field("artifact", &reader.reference().id())
+                .field("languages", languages)
+                .finish(),
+            Self::Encoded { layouts, .. } => {
+                f.debug_struct("Encoded").field("layouts", layouts).finish()
+            }
+        }
+    }
+}
+
+// A one-shard segment's owner, ordinal and `Arc` counts stay within what a shard declares for
+// it besides its families.
 const _: () = assert!(
     SINGLE_FIXED_BYTES + 2 * std::mem::size_of::<usize>() as u64
-        == corfedo_shard::SEGMENT_FIXED_BYTES
+        <= corfedo_shard::SEGMENT_FIXED_BYTES
 );
+
 impl Segment {
     /// The one-shard segment of `reader` under its global `ordinal`.
-    fn single_at(reader: &ShardReader, ordinal: u32) -> Self {
+    fn single_at(reader: Arc<ShardReader>, ordinal: u32) -> Self {
         let mut segment = Self::single(reader);
         segment.shards[0] = ordinal;
         segment
     }
 
-    /// Every key of the shard's content, tail, symbol and language families with the list `{0}`.
-    pub fn single(reader: &ShardReader) -> Self {
-        let content = reader.content_postings();
-        let [quad, tail, symbols] = [content.quad, content.tail, reader.symbol_postings()]
-            .map(|index| one_shard_family(|| index.entries().map(|(key, _)| key)));
-        let languages = reader.language_keys();
-        let languages = one_shard_family(|| languages.iter().copied());
-        Self::new(Box::new([0]), [quad, tail, symbols, languages])
+    /// The one-shard segment of `reader`: its content, tail, symbol and language keys, each with
+    /// the list `{0}`. It reads the keys from the shard and copies only its language keys.
+    pub fn single(reader: Arc<ShardReader>) -> Self {
+        let languages = reader.language_keys().into_boxed_slice();
+        Self {
+            shards: Box::new([0]),
+            keys: Keys::Shard { reader, languages },
+            charge: None,
+        }
     }
 
     fn new(shards: Box<[u32]>, families: [Box<[u8]>; FAMILIES]) -> Self {
@@ -66,16 +101,17 @@ impl Segment {
         });
         Self {
             shards,
-            families,
-            layouts,
+            keys: Keys::Encoded { families, layouts },
             charge: None,
         }
     }
 
     pub fn memory_charge_bytes(&self) -> u64 {
-        (std::mem::size_of::<Self>()
-            + std::mem::size_of_val(&*self.shards)
-            + self.families.iter().map(|f| f.len()).sum::<usize>()) as u64
+        let keys = match &self.keys {
+            Keys::Shard { languages, .. } => std::mem::size_of_val(&**languages),
+            Keys::Encoded { families, .. } => families.iter().map(|f| f.len()).sum(),
+        };
+        (std::mem::size_of::<Self>() + std::mem::size_of_val(&*self.shards) + keys) as u64
     }
 
     pub(crate) fn with_charge(mut self, mut charge: MemoryCharge) -> Result<Self, MemoryError> {
@@ -84,36 +120,189 @@ impl Segment {
         Ok(self)
     }
 
-    fn index(&self, family: usize) -> PostingIndex<'_> {
-        self.layouts[family].view(&self.families[family])
+    /// Whether the segment reads one shard's keys from the shard.
+    pub fn is_single(&self) -> bool {
+        matches!(self.keys, Keys::Shard { .. })
     }
 
-    pub(crate) fn postings(&self, family: Family) -> Postings<'_> {
-        match family {
-            Family::Content => Postings {
-                keys: self.index(0),
-                tail: Some(self.index(1)),
-                units: None,
+    fn index(&self, family: usize) -> FamilyIndex<'_> {
+        match &self.keys {
+            Keys::Encoded { families, layouts } => {
+                FamilyIndex::Encoded(layouts[family].view(&families[family]))
+            }
+            Keys::Shard { reader, languages } => match family {
+                0 => FamilyIndex::Shard(reader.content_postings().quad),
+                1 => FamilyIndex::Shard(reader.content_postings().tail),
+                2 => FamilyIndex::Shard(reader.symbol_postings()),
+                _ => FamilyIndex::Languages(languages),
             },
-            Family::Symbols => Postings::trigrams(self.index(2)),
-            Family::Languages => Postings::trigrams(self.index(3)),
         }
     }
 
-    /// Encoded bytes of the content, tail, symbol and language families.
+    /// Encoded bytes of the content, tail, symbol and language families; zero for a segment
+    /// that reads its keys from its shard.
     pub fn family_bytes(&self) -> [usize; FAMILIES] {
-        self.families.each_ref().map(|f| f.len())
+        match &self.keys {
+            Keys::Encoded { families, .. } => families.each_ref().map(|f| f.len()),
+            Keys::Shard { .. } => [0; FAMILIES],
+        }
     }
 
     pub fn shard_ordinals(&self) -> &[u32] {
         &self.shards
     }
+
+    /// Whether this one-shard segment's shard may satisfy `requirement` over `family`.
+    fn shard_matches(
+        &self,
+        family: Family,
+        requirement: &Requirement,
+        meter: &mut WorkMeter,
+    ) -> Option<bool> {
+        let (keys, tail) = match family {
+            Family::Content => (self.index(0), Some(self.index(1))),
+            Family::Symbols => (self.index(2), None),
+            Family::Languages => (self.index(3), None),
+        };
+        match requirement {
+            Requirement::Keys(wanted) => {
+                for key in wanted {
+                    if !meter.spend(keys.lookup_cost()) {
+                        return None;
+                    }
+                    if !keys.contains(*key) {
+                        return Some(false);
+                    }
+                }
+                Some(true)
+            }
+            Requirement::Prefix(prefix) => {
+                let (first, last) = corfedo_shard::grams::prefix_range(*prefix);
+                let cost = keys.lookup_cost() + tail.map_or(0, |t| t.lookup_cost()) + 1;
+                if !meter.spend(cost) {
+                    return None;
+                }
+                Some(
+                    keys.range(first, last).next().is_some()
+                        || tail.is_some_and(|t| t.contains(*prefix)),
+                )
+            }
+            _ => unreachable!("leaf requirement"),
+        }
+    }
 }
 
-/// Segments are equal when they hold the same shards and families; their charges are not compared.
+/// Segments are equal when they hold the same shards and keys; their charges are not compared.
 impl PartialEq for Segment {
     fn eq(&self, other: &Self) -> bool {
-        self.shards == other.shards && self.families == other.families
+        self.shards == other.shards
+            && match (&self.keys, &other.keys) {
+                (Keys::Encoded { families: a, .. }, Keys::Encoded { families: b, .. }) => a == b,
+                (
+                    Keys::Shard {
+                        reader: a,
+                        languages: x,
+                    },
+                    Keys::Shard {
+                        reader: b,
+                        languages: y,
+                    },
+                ) => Arc::ptr_eq(a, b) && x == y,
+                _ => false,
+            }
+    }
+}
+
+/// One family of a segment.
+#[derive(Clone, Copy)]
+enum FamilyIndex<'a> {
+    /// Lists over the segment's local ordinals.
+    Encoded(PostingIndex<'a>),
+    /// A shard's posting section: its keys, each standing for the list `{0}`.
+    Shard(PostingIndex<'a>),
+    /// A shard's ascending language keys, each standing for the list `{0}`.
+    Languages(&'a [u32]),
+}
+
+impl<'a> FamilyIndex<'a> {
+    fn postings(self) -> Postings<'a> {
+        match self {
+            Self::Encoded(index) => Postings::trigrams(index),
+            _ => unreachable!("encoded family"),
+        }
+    }
+
+    /// Work units of one lookup.
+    fn lookup_cost(self) -> u64 {
+        match self {
+            Self::Encoded(index) | Self::Shard(index) => index.lookup_cost(),
+            Self::Languages(keys) => 1 + u64::from(keys.len().max(1).ilog2()),
+        }
+    }
+
+    fn contains(self, key: u32) -> bool {
+        match self {
+            Self::Encoded(index) | Self::Shard(index) => index.lookup(key).is_some(),
+            Self::Languages(keys) => keys.binary_search(&key).is_ok(),
+        }
+    }
+
+    /// The postings the family's lists hold.
+    fn posting_count(self) -> u64 {
+        match self {
+            Self::Encoded(index) => index.posting_count(),
+            Self::Shard(index) => u64::from(index.key_count()),
+            Self::Languages(keys) => keys.len() as u64,
+        }
+    }
+
+    /// Blocks of the family; a language key is a block of its own.
+    fn block_count(self) -> u32 {
+        match self {
+            Self::Encoded(index) | Self::Shard(index) => index.block_count(),
+            Self::Languages(keys) => keys.len() as u32,
+        }
+    }
+
+    fn block_first_key(self, block: u32) -> u32 {
+        match self {
+            Self::Encoded(index) | Self::Shard(index) => index.block_first_key(block),
+            Self::Languages(keys) => keys[block as usize],
+        }
+    }
+
+    /// Every `(key, list)` with `first ≤ key ≤ last`, in key order, with lists over the
+    /// segment's local ordinals.
+    fn range(self, first: u32, last: u32) -> FamilyRange<'a> {
+        match self {
+            Self::Encoded(index) => FamilyRange::Encoded(index.range(first, last)),
+            Self::Shard(index) => FamilyRange::Shard(index.range(first, last)),
+            Self::Languages(keys) => {
+                let from = keys.partition_point(|k| *k < first);
+                let to = keys.partition_point(|k| *k <= last).max(from);
+                FamilyRange::Languages(keys[from..to].iter())
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+enum FamilyRange<'a> {
+    Encoded(KeyRange<'a>),
+    Shard(KeyRange<'a>),
+    Languages(std::slice::Iter<'a, u32>),
+}
+
+impl<'a> Iterator for FamilyRange<'a> {
+    type Item = (u32, PostingList<'a>);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Encoded(range) => range.next(),
+            Self::Shard(range) => range.next().map(|(key, _)| (key, PostingList::Single(0))),
+            Self::Languages(keys) => keys.next().map(|key| (*key, PostingList::Single(0))),
+        }
     }
 }
 
@@ -353,7 +542,21 @@ impl Superindex {
     ) -> Option<()> {
         let mut cursors = Vec::new();
         for segment in &self.segments {
-            let postings = segment.postings(family);
+            if segment.is_single() {
+                if segment.shard_matches(family, requirement, meter)? {
+                    out.set(segment.shards[0], true);
+                }
+                continue;
+            }
+            let postings = match family {
+                Family::Content => Postings {
+                    keys: segment.index(0).postings().keys,
+                    tail: Some(segment.index(1).postings().keys),
+                    units: None,
+                },
+                Family::Symbols => segment.index(2).postings(),
+                Family::Languages => segment.index(3).postings(),
+            };
             match requirement {
                 Requirement::Keys(keys) => {
                     let local = conjunction(postings.keys, keys, &mut cursors, meter)?;
@@ -528,33 +731,34 @@ impl Superindex {
         Ok(Some(Arc::new(segment)))
     }
 
-    /// The one-shard segments of `segment`'s live shards, each under its global ordinal, rebuilt
-    /// from their readers; `reader` gives the reader of every live ordinal. They replace the segment
-    /// when a rewrite of it is refused, and stay within what the shards declare. The reservation
-    /// covers them and the scratch of building them one at a time, whose largest part is the
-    /// largest sorted language key list of one shard; it must stay within `reserve`.
+    /// The one-shard segments of `segment`'s live shards, each under its global ordinal, reading
+    /// their keys from their readers; `reader` gives the reader of every live ordinal. They
+    /// replace the segment when a rewrite of it is refused. The reservation covers each segment's
+    /// owner and language keys, at most its language table, and the language key list of one
+    /// shard while it is sorted; it must stay within `reserve`.
     pub fn singles<'a>(
         &self,
         segment: &Segment,
-        reader: impl Fn(u32) -> Option<&'a ShardReader>,
+        reader: impl Fn(u32) -> Option<&'a Arc<ShardReader>>,
         reserve: u64,
     ) -> Result<Vec<Arc<Segment>>, CompactionError> {
-        let readers: Vec<(u32, &ShardReader)> = segment
+        let readers: Vec<(u32, &Arc<ShardReader>)> = segment
             .shards
             .iter()
             .filter(|o| self.ordinals.live.contains(**o))
             .map(|&o| (o, reader(o).expect("live shard reader")))
             .collect();
-        let bytes = |r: &ShardReader| r.one_shard_segment_bytes() + SINGLE_FIXED_BYTES;
-        // The segments are built one at a time, each from its sorted language key list.
         let key_list = readers
             .iter()
             .map(|(_, r)| r.one_shard_key_list_bytes())
             .max()
             .unwrap_or(0);
-        let scratch =
-            (readers.capacity() * std::mem::size_of::<(u32, &ShardReader)>()) as u64 + key_list;
-        let reserved = readers.iter().map(|(_, r)| bytes(r)).sum::<u64>()
+        let scratch = (readers.capacity() * std::mem::size_of::<(u32, &Arc<ShardReader>)>()) as u64
+            + key_list;
+        let reserved = readers
+            .iter()
+            .map(|(_, r)| SINGLE_FIXED_BYTES + r.one_shard_key_list_bytes())
+            .sum::<u64>()
             + (readers.len()
                 * (std::mem::size_of::<Arc<Segment>>() + 2 * std::mem::size_of::<usize>()))
                 as u64
@@ -565,7 +769,7 @@ impl Superindex {
         let mut reservation = self.reserve(reserved, MemoryClass::Loading)?;
         let mut singles = Vec::with_capacity(readers.len());
         for (ordinal, reader) in readers {
-            let mut single = Segment::single_at(reader, ordinal);
+            let mut single = Segment::single_at(reader.clone(), ordinal);
             if let Some(charge) = &mut reservation {
                 let bytes = single.memory_charge_bytes();
                 single = single.with_charge(charge.split(bytes, MemoryClass::Superindex)?)?;
@@ -674,18 +878,7 @@ impl Superindex {
     }
 }
 
-/// One-shard family of ascending `keys`, each with the list `{0}`.
-fn one_shard_family<I: Iterator<Item = u32>>(keys: impl Fn() -> I) -> Box<[u8]> {
-    encode_postings(1, SEGMENT_BLOCK_KEYS, |encoder| {
-        for key in keys() {
-            encoder.push(key, std::iter::once(0));
-        }
-    })
-    .expect("one-shard segment")
-    .into_boxed_slice()
-}
-
-/// Bytes of a one-shard segment besides its families: the segment and its ordinal.
+/// Bytes of a one-shard segment besides its language keys: the segment and its ordinal.
 const SINGLE_FIXED_BYTES: u64 = std::mem::size_of::<Segment>() as u64 + 4;
 /// Refuses a new segment of `segment_bytes` above `bound`, or a reservation above `reserve`.
 fn check(

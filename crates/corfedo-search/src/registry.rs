@@ -31,7 +31,7 @@ pub struct PreparedShard {
 
 impl PreparedShard {
     pub fn new(reader: Arc<ShardReader>) -> Self {
-        let segment = Segment::single(&reader);
+        let segment = Segment::single(reader.clone());
         Self { reader, segment }
     }
 
@@ -43,14 +43,15 @@ impl PreparedShard {
         charge: MemoryCharge,
     ) -> Result<Self, MemoryError> {
         let mut charge = charge;
-        let segment = Segment::single(&reader);
         let reader_bytes = reader.memory_charge_bytes()?;
-        let segment_bytes = segment.memory_charge_bytes();
-        if reader_bytes + segment_bytes > reader.reference().resident_bytes() {
-            return Err(MemoryError::Underestimated);
-        }
+        let resident = reader.reference().resident_bytes();
         let reader =
             Arc::new(reader.with_memory_charge(charge.split(reader_bytes, MemoryClass::Reader)?)?);
+        let segment = Segment::single(reader.clone());
+        let segment_bytes = segment.memory_charge_bytes();
+        if reader_bytes + segment_bytes > resident {
+            return Err(MemoryError::Underestimated);
+        }
         let segment = segment.with_charge(charge.split(segment_bytes, MemoryClass::Superindex)?)?;
         Ok(Self { reader, segment })
     }
@@ -415,11 +416,8 @@ impl ShardRegistry {
                     ),
                     Err(e) if e.refused() => {
                         let readers = base.readers();
-                        let singles = index.singles(
-                            &inputs[0],
-                            |o| readers.get(&o).map(|r| &***r),
-                            reserve,
-                        )?;
+                        let singles =
+                            index.singles(&inputs[0], |o| readers.get(&o).copied(), reserve)?;
                         (PreparedWork::Merge(inputs, singles), true)
                     }
                     Err(e) => return Err(e),

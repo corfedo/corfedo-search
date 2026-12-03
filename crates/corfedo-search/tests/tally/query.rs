@@ -315,7 +315,7 @@ fn a_step_reports_the_skip_of_a_file_only_when_it_counts_up_to_it() {
     // candidate after `next`, so it reports no skip; the step from `next` does.
     let mut request = tally_request(&engine, query.clone());
     request.after = Some(position(1, 1, 39));
-    request.budget = budget(4_474);
+    request.budget = budget(2_530);
     let step = tally(&engine, &request, None).unwrap();
     check_step(&request, &step, &all);
     assert_eq!(step.next, Some(position(1, 1, u32::MAX)));

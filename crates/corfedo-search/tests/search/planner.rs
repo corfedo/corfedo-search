@@ -297,7 +297,7 @@ fn a_text_leaf_admits_every_shard() {
             .iter()
             .map(|f| {
                 index
-                    .insert(f.reference.id(), Segment::single(&f.reader))
+                    .insert(f.reference.id(), Segment::single(f.reader.clone()))
                     .unwrap()
             })
             .collect();

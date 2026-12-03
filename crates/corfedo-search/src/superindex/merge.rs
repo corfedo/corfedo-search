@@ -7,10 +7,10 @@
 //! sorts them; a range of few segments, or one whose pairs exceed the buffer, is merged with a
 //! heap of the segments' next keys. All scratch is allocated before the first pass, so a merge
 //! never grows a buffer and its scratch is known before the new families are reserved.
-use super::{FAMILIES, Segment};
+use super::{FAMILIES, FamilyRange, Segment};
 use corfedo_shard::{
-    KeyRange, PartMeasure, PartSizes, PartStart, PostingList, PostingSizes, SEGMENT_BLOCK_KEYS,
-    plan_parts, write_parts,
+    PartMeasure, PartSizes, PartStart, PostingList, PostingSizes, SEGMENT_BLOCK_KEYS, plan_parts,
+    write_parts,
 };
 use std::{cmp::Reverse, collections::BinaryHeap, sync::Arc, sync::Mutex};
 
@@ -29,7 +29,7 @@ const SAMPLE_KEYS: usize = 1 << 16;
 /// One thread's scratch.
 struct Scratch<'a> {
     pairs: Vec<u64>,
-    inputs: Vec<(KeyRange<'a>, PostingList<'a>)>,
+    inputs: Vec<(FamilyRange<'a>, PostingList<'a>)>,
     heap: BinaryHeap<Reverse<(u32, usize)>>,
     list: Vec<u32>,
 }
@@ -37,7 +37,7 @@ struct Scratch<'a> {
 impl Scratch<'_> {
     fn bytes(&self) -> u64 {
         (self.pairs.capacity() * size_of::<u64>()
-            + self.inputs.capacity() * size_of::<(KeyRange<'_>, PostingList<'_>)>()
+            + self.inputs.capacity() * size_of::<(FamilyRange<'_>, PostingList<'_>)>()
             + self.heap.capacity() * size_of::<Reverse<(u32, usize)>>()
             + self.list.capacity() * size_of::<u32>()) as u64
     }
@@ -74,7 +74,7 @@ impl<'a> Merger<'a> {
         };
         let thread_bytes = (pairs * size_of::<u64>()
             + segments.len()
-                * (size_of::<(KeyRange<'_>, PostingList<'_>)>()
+                * (size_of::<(FamilyRange<'_>, PostingList<'_>)>()
                     + size_of::<Reverse<(u32, usize)>>())
             + universe as usize * size_of::<u32>()) as u64;
         let threads = threads
