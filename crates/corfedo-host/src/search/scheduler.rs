@@ -452,7 +452,6 @@ impl Node {
         for event in events {
             event.emit(&self.identity);
         }
-        self.notify.notify_one();
         self.changed();
         Ok(())
     }
