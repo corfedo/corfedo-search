@@ -9,7 +9,7 @@ pub mod measurements;
 #[path = "../src/plan/mod.rs"]
 mod plan;
 #[allow(dead_code)]
-#[path = "../src/superindex.rs"]
+#[path = "../src/superindex/mod.rs"]
 mod superindex;
 use common::*;
 use corfedo_model::*;

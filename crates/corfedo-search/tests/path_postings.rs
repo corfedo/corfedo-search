@@ -9,7 +9,7 @@ use common::reference::substring_oracle as oracle;
 #[path = "../src/plan/mod.rs"]
 mod plan;
 #[allow(dead_code, unused_imports)]
-#[path = "../src/superindex.rs"]
+#[path = "../src/superindex/mod.rs"]
 mod superindex;
 use common::*;
 use corfedo_model::*;

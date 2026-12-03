@@ -250,6 +250,16 @@ impl<'a> PostingIndex<'a> {
         self.layout.block_keys
     }
 
+    pub fn block_count(self) -> u32 {
+        self.layout.blocks
+    }
+
+    /// The first key of `block`, read from the block table.
+    pub fn block_first_key(self, block: u32) -> u32 {
+        assert!(block < self.layout.blocks, "posting block");
+        self.block(block).0
+    }
+
     pub fn posting_count(self) -> u64 {
         self.layout.posting_count
     }
@@ -750,6 +760,129 @@ impl PostingSizes {
                 + self.arena_len as usize,
         )
     }
+
+    fn body_at(&self, block_keys: u32) -> usize {
+        POSTING_HEADER + self.key_count.div_ceil(block_keys) as usize * BLOCK_HEADER
+    }
+}
+
+/// How one list is encoded: its descriptor, the LIST byte length, and its arena bytes.
+#[derive(Clone, Copy)]
+struct ListEncoding {
+    descriptor: u64,
+    list_len: Option<usize>,
+    arena: usize,
+}
+
+impl ListEncoding {
+    /// The unique encoding of `list`, a non-empty list of strictly increasing ordinals below
+    /// `universe`.
+    #[inline]
+    fn of<I>(universe: u32, list: &I) -> Self
+    where
+        I: ExactSizeIterator<Item = u32> + Clone,
+    {
+        let count = list.len();
+        assert!(count > 0, "empty posting list");
+        if count == 1 {
+            let ordinal = list.clone().next().expect("one ordinal");
+            debug_assert!(ordinal < universe);
+            return Self {
+                descriptor: (u64::from(ordinal) << 2) | TAG_SINGLE,
+                list_len: None,
+                arena: 0,
+            };
+        }
+        let mut list_len = 0usize;
+        let mut prior: Option<u32> = None;
+        for v in list.clone() {
+            debug_assert!(v < universe && prior.is_none_or(|p| p < v));
+            list_len += varint_len(u64::from(prior.map_or(v, |p| v - p - 1)));
+            prior = Some(v);
+        }
+        let words = bitmap_bytes(universe);
+        if words < list_len {
+            Self {
+                descriptor: ((count as u64) << 2) | TAG_BITMAP,
+                list_len: None,
+                arena: words,
+            }
+        } else {
+            Self {
+                descriptor: ((count as u64) << 2) | TAG_LIST,
+                list_len: Some(list_len),
+                arena: list_len,
+            }
+        }
+    }
+
+    /// Body bytes of the descriptor and the LIST length.
+    fn body(self) -> usize {
+        varint_len(self.descriptor) + self.list_len.map_or(0, |len| varint_len(len as u64))
+    }
+
+    /// Writes the descriptor and LIST length at `body[*body_at..]` and the list at
+    /// `arena[*arena_at..]`, whose bitmap bytes must be zero.
+    #[inline]
+    fn write<I>(
+        self,
+        list: I,
+        body: &mut [u8],
+        body_at: &mut usize,
+        arena: &mut [u8],
+        arena_at: &mut usize,
+    ) where
+        I: Iterator<Item = u32>,
+    {
+        put_varint(body, body_at, self.descriptor);
+        match self.list_len {
+            Some(len) => {
+                put_varint(body, body_at, len as u64);
+                let mut prior: Option<u32> = None;
+                for v in list {
+                    put_varint(arena, arena_at, u64::from(prior.map_or(v, |p| v - p - 1)));
+                    prior = Some(v);
+                }
+            }
+            None if self.descriptor & 3 == TAG_BITMAP => {
+                for v in list {
+                    arena[*arena_at + v as usize / 8] |= 1 << (v % 8);
+                }
+                *arena_at += self.arena;
+            }
+            None => {}
+        }
+    }
+}
+
+#[inline]
+fn put_varint(bytes: &mut [u8], at: &mut usize, mut value: u64) {
+    while value >= 0x80 {
+        bytes[*at] = value as u8 | 0x80;
+        *at += 1;
+        value >>= 7;
+    }
+    bytes[*at] = value as u8;
+    *at += 1;
+}
+
+/// A zeroed section of `sizes` with its header written.
+fn section(universe: u32, block_keys: u32, sizes: PostingSizes) -> Result<Vec<u8>> {
+    let len = sizes
+        .section_len(block_keys)
+        .context("posting section offsets exceed u32")?;
+    let mut bytes = vec![0u8; len];
+    for (at, value) in [
+        (0, universe),
+        (4, sizes.key_count),
+        (8, block_keys),
+        (16, sizes.body_len as u32),
+        (20, sizes.arena_len as u32),
+    ] {
+        bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    bytes[24..32].copy_from_slice(&sizes.posting_count.to_le_bytes());
+    Ok(bytes)
 }
 
 enum Output {
@@ -787,21 +920,8 @@ impl PostingEncoder {
 
     /// Allocates the section for lists whose measured sizes are `sizes`.
     pub fn write(universe: u32, block_keys: u32, sizes: PostingSizes) -> Result<Self> {
-        let len = sizes
-            .section_len(block_keys)
-            .context("posting section offsets exceed u32")?;
-        let mut bytes = vec![0u8; len];
-        for (at, value) in [
-            (0, universe),
-            (4, sizes.key_count),
-            (8, block_keys),
-            (16, sizes.body_len as u32),
-            (20, sizes.arena_len as u32),
-        ] {
-            bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
-        }
-        bytes[24..32].copy_from_slice(&sizes.posting_count.to_le_bytes());
-        let body_at = POSTING_HEADER + sizes.key_count.div_ceil(block_keys) as usize * BLOCK_HEADER;
+        let bytes = section(universe, block_keys, sizes)?;
+        let body_at = sizes.body_at(block_keys);
         Ok(Self {
             out: Output::Write {
                 blocks_at: POSTING_HEADER,
@@ -819,16 +939,10 @@ impl PostingEncoder {
     }
 
     #[inline]
-    fn body_varint(&mut self, mut value: u64) {
+    fn body_varint(&mut self, value: u64) {
         self.sizes.body_len += varint_len(value) as u64;
         if let Output::Write { bytes, body_at, .. } = &mut self.out {
-            while value >= 0x80 {
-                bytes[*body_at] = value as u8 | 0x80;
-                *body_at += 1;
-                value >>= 7;
-            }
-            bytes[*body_at] = value as u8;
-            *body_at += 1;
+            put_varint(bytes, body_at, value);
         }
     }
 
@@ -838,8 +952,7 @@ impl PostingEncoder {
     where
         I: ExactSizeIterator<Item = u32> + Clone,
     {
-        let count = list.len();
-        assert!(count > 0, "empty posting list");
+        let encoding = ListEncoding::of(self.universe, &list);
         assert!(
             self.sizes.key_count == 0 || key > self.previous,
             "posting key order"
@@ -862,54 +975,23 @@ impl PostingEncoder {
         }
         self.previous = key;
         self.sizes.key_count += 1;
-        self.sizes.posting_count += count as u64;
-        if count == 1 {
-            let ordinal = list.clone().next().expect("one ordinal");
-            debug_assert!(ordinal < self.universe);
-            self.body_varint((u64::from(ordinal) << 2) | TAG_SINGLE);
-            return;
-        }
-        let mut list_len = 0usize;
-        let mut prior: Option<u32> = None;
-        for v in list.clone() {
-            debug_assert!(v < self.universe && prior.is_none_or(|p| p < v));
-            list_len += varint_len(u64::from(prior.map_or(v, |p| v - p - 1)));
-            prior = Some(v);
-        }
-        let words = bitmap_bytes(self.universe);
-        if words < list_len {
-            self.body_varint(((count as u64) << 2) | TAG_BITMAP);
-            if let Output::Write {
-                bytes, arena_at, ..
-            } = &mut self.out
-            {
-                for v in list {
-                    bytes[*arena_at + v as usize / 8] |= 1 << (v % 8);
-                }
-                *arena_at += words;
-            }
-            self.sizes.arena_len += words as u64;
-        } else {
-            self.body_varint(((count as u64) << 2) | TAG_LIST);
-            self.body_varint(list_len as u64);
-            if let Output::Write {
-                bytes, arena_at, ..
-            } = &mut self.out
-            {
-                let mut prior: Option<u32> = None;
-                for v in list {
-                    let mut value = prior.map_or(v, |p| v - p - 1);
-                    prior = Some(v);
-                    while value >= 0x80 {
-                        bytes[*arena_at] = value as u8 | 0x80;
-                        *arena_at += 1;
-                        value >>= 7;
-                    }
-                    bytes[*arena_at] = value as u8;
-                    *arena_at += 1;
-                }
-            }
-            self.sizes.arena_len += list_len as u64;
+        self.sizes.posting_count += list.len() as u64;
+        self.sizes.body_len += encoding.body() as u64;
+        self.sizes.arena_len += encoding.arena as u64;
+        if let Output::Write {
+            bytes,
+            body_at,
+            arena_at,
+            body_end,
+            ..
+        } = &mut self.out
+        {
+            // The arena follows the body, so one split serves both.
+            let arena_start = align_up(*body_end);
+            let (body, arena) = bytes.split_at_mut(arena_start);
+            let mut arena_local = *arena_at - arena_start;
+            encoding.write(list, body, body_at, arena, &mut arena_local);
+            *arena_at = arena_start + arena_local;
         }
     }
 
@@ -948,4 +1030,253 @@ pub fn encode_postings(
     let mut write = PostingEncoder::write(universe, block_keys, sizes)?;
     push_all(&mut write);
     Ok(write.finish(sizes))
+}
+
+/// The largest block size a part can be measured for.
+pub const MAX_PART_BLOCK_KEYS: u32 = 16;
+
+/// Sizes of one part of an index, a run of consecutive keys, measured without knowing where
+/// the part starts. Only a key that starts a block depends on it: its delta is the one-byte 0
+/// and it opens a block table entry. So the part records the delta bytes of its keys after the
+/// first and, per key position modulo the block size, the bytes those keys save when they start
+/// blocks; [`plan_parts`] places the parts and derives their exact sizes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PartSizes {
+    pub key_count: u32,
+    pub posting_count: u64,
+    pub arena_len: u64,
+    /// Body bytes of every descriptor and LIST length and of every key delta after the first.
+    body_len: u64,
+    first_key: u32,
+    last_key: u32,
+    block_savings: [u64; MAX_PART_BLOCK_KEYS as usize],
+}
+
+/// Measures one part; see [`PartSizes`].
+pub struct PartMeasure {
+    universe: u32,
+    block_keys: u32,
+    sizes: PartSizes,
+}
+
+impl PartMeasure {
+    pub fn new(universe: u32, block_keys: u32) -> Self {
+        assert!(
+            block_keys > 0 && block_keys <= MAX_PART_BLOCK_KEYS,
+            "posting part block size"
+        );
+        Self {
+            universe,
+            block_keys,
+            sizes: PartSizes::default(),
+        }
+    }
+
+    /// Adds the list of `key`; keys must increase.
+    #[inline]
+    pub fn push<I>(&mut self, key: u32, list: I)
+    where
+        I: ExactSizeIterator<Item = u32> + Clone,
+    {
+        let encoding = ListEncoding::of(self.universe, &list);
+        let s = &mut self.sizes;
+        if s.key_count == 0 {
+            s.first_key = key;
+        } else {
+            assert!(key > s.last_key, "posting key order");
+            let delta = varint_len(u64::from(key - s.last_key)) as u64;
+            s.body_len += delta;
+            s.block_savings[(s.key_count % self.block_keys) as usize] += delta - 1;
+        }
+        s.last_key = key;
+        s.key_count += 1;
+        s.posting_count += list.len() as u64;
+        s.body_len += encoding.body() as u64;
+        s.arena_len += encoding.arena as u64;
+    }
+
+    pub fn finish(self) -> PartSizes {
+        self.sizes
+    }
+}
+
+/// Where a part starts in its index and the exact bytes it writes there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PartStart {
+    key_index: u32,
+    previous: u32,
+    body_offset: u64,
+    arena_offset: u64,
+    body_len: u64,
+    arena_len: u64,
+    blocks: u32,
+    sizes: PartSizes,
+}
+
+/// Places `parts`, consecutive in key order, in one index: the index's sizes and each part's
+/// start. Empty parts write nothing.
+pub fn plan_parts(
+    block_keys: u32,
+    parts: &[PartSizes],
+    starts: &mut Vec<PartStart>,
+) -> PostingSizes {
+    assert!(
+        block_keys > 0 && block_keys <= MAX_PART_BLOCK_KEYS,
+        "posting part block size"
+    );
+    starts.clear();
+    let mut sizes = PostingSizes::default();
+    let mut previous: Option<u32> = None;
+    for part in parts {
+        let at = sizes.key_count;
+        // The local index of the part's first key that starts a block.
+        let first_block = (block_keys - at % block_keys) % block_keys;
+        let first_delta = match previous {
+            Some(p) if first_block != 0 && part.key_count > 0 => {
+                assert!(part.first_key > p, "posting part order");
+                varint_len(u64::from(part.first_key - p)) as u64
+            }
+            _ => u64::from(part.key_count > 0),
+        };
+        let body_len = if part.key_count == 0 {
+            0
+        } else {
+            part.body_len + first_delta - part.block_savings[first_block as usize]
+        };
+        let blocks = if first_block < part.key_count {
+            (part.key_count - 1 - first_block) / block_keys + 1
+        } else {
+            0
+        };
+        starts.push(PartStart {
+            key_index: at,
+            previous: previous.unwrap_or(0),
+            body_offset: sizes.body_len,
+            arena_offset: sizes.arena_len,
+            body_len,
+            arena_len: part.arena_len,
+            blocks,
+            sizes: *part,
+        });
+        if part.key_count > 0 {
+            previous = Some(part.last_key);
+        }
+        sizes.key_count = sizes
+            .key_count
+            .checked_add(part.key_count)
+            .expect("posting key count");
+        sizes.body_len += body_len;
+        sizes.arena_len += part.arena_len;
+        sizes.posting_count += part.posting_count;
+    }
+    sizes
+}
+
+/// Allocates the section of `sizes`, splits it at the parts' `starts` and passes one encoder per
+/// part, in order, to `write`, which must push every part's lists exactly as they were measured.
+/// Returns the section, byte for byte what one [`PostingEncoder`] writes for the same lists.
+pub fn write_parts(
+    universe: u32,
+    block_keys: u32,
+    sizes: PostingSizes,
+    starts: &[PartStart],
+    write: impl FnOnce(&mut (dyn Iterator<Item = PartEncoder<'_>> + Send)),
+) -> Result<Vec<u8>> {
+    let mut bytes = section(universe, block_keys, sizes)?;
+    let body_at = sizes.body_at(block_keys);
+    let arena_at = align_up(body_at + sizes.body_len as usize);
+    let (head, arena) = bytes.split_at_mut(arena_at);
+    let (blocks, body) = head[POSTING_HEADER..].split_at_mut(body_at - POSTING_HEADER);
+    let body = &mut body[..sizes.body_len as usize];
+    let (mut blocks, mut body, mut arena) = (blocks, body, arena);
+    let mut encoders = starts.iter().map(move |start| {
+        let (b, rest) =
+            std::mem::take(&mut blocks).split_at_mut(start.blocks as usize * BLOCK_HEADER);
+        blocks = rest;
+        let (d, rest) = std::mem::take(&mut body).split_at_mut(start.body_len as usize);
+        body = rest;
+        let (a, rest) = std::mem::take(&mut arena).split_at_mut(start.arena_len as usize);
+        arena = rest;
+        PartEncoder {
+            universe,
+            block_keys,
+            start: *start,
+            key_index: start.key_index,
+            previous: start.previous,
+            pushed: 0,
+            blocks: b,
+            blocks_at: 0,
+            body: d,
+            body_at: 0,
+            arena: a,
+            arena_at: 0,
+        }
+    });
+    write(&mut encoders);
+    assert!(encoders.next().is_none(), "posting parts written");
+    Ok(bytes)
+}
+
+/// Writes one part into its slices of the section; see [`write_parts`].
+pub struct PartEncoder<'a> {
+    universe: u32,
+    block_keys: u32,
+    start: PartStart,
+    key_index: u32,
+    previous: u32,
+    /// Keys pushed, checked against the measured part.
+    pushed: u32,
+    blocks: &'a mut [u8],
+    blocks_at: usize,
+    body: &'a mut [u8],
+    body_at: usize,
+    arena: &'a mut [u8],
+    arena_at: usize,
+}
+
+impl PartEncoder<'_> {
+    /// Writes the list of `key`; the part's keys and lists in the order they were measured.
+    #[inline]
+    pub fn push<I>(&mut self, key: u32, list: I)
+    where
+        I: ExactSizeIterator<Item = u32> + Clone,
+    {
+        let encoding = ListEncoding::of(self.universe, &list);
+        if self.key_index.is_multiple_of(self.block_keys) {
+            let offsets = [
+                key,
+                (self.start.body_offset + self.body_at as u64) as u32,
+                (self.start.arena_offset + self.arena_at as u64) as u32,
+            ];
+            for value in offsets {
+                self.blocks[self.blocks_at..self.blocks_at + 4]
+                    .copy_from_slice(&value.to_le_bytes());
+                self.blocks_at += 4;
+            }
+            put_varint(self.body, &mut self.body_at, 0);
+        } else {
+            put_varint(self.body, &mut self.body_at, u64::from(key - self.previous));
+        }
+        self.previous = key;
+        self.key_index += 1;
+        self.pushed += 1;
+        encoding.write(
+            list,
+            self.body,
+            &mut self.body_at,
+            self.arena,
+            &mut self.arena_at,
+        );
+    }
+
+    /// Checks that the part was written exactly as measured.
+    pub fn finish(self) {
+        assert!(
+            self.pushed == self.start.sizes.key_count
+                && self.blocks_at == self.blocks.len()
+                && self.body_at == self.body.len()
+                && self.arena_at == self.arena.len(),
+            "posting part disagrees with its measurement"
+        );
+    }
 }

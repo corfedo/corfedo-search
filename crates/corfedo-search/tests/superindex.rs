@@ -21,12 +21,12 @@ fn a_removed_shards_segment_is_dropped_and_old_snapshots_keep_their_ordinals() {
     assert_eq!(index.segment_count(), 1);
     assert_eq!(old.segment_count(), 2);
     assert!(index.has_removed_ordinals());
-    let mut compact = index.compact(u64::MAX, u64::MAX).unwrap();
+    let mut compact = index.compact(u64::MAX, u64::MAX, 1).unwrap();
     assert!(!compact.has_removed_ordinals());
     assert_eq!(compact.slots(), [Some(b.reference.id())]);
     compact.remove(0).unwrap();
     assert!(compact.is_empty());
-    compact = compact.compact(u64::MAX, u64::MAX).unwrap();
+    compact = compact.compact(u64::MAX, u64::MAX, 1).unwrap();
     assert_eq!(compact.segment_count(), 0);
     assert_eq!(old.slots()[ao as usize], Some(a.reference.id()));
     assert_eq!(old.slots()[bo as usize], Some(b.reference.id()));
@@ -61,7 +61,7 @@ fn absent_keys_prune_and_reinstall_has_one_live_ordinal() {
             .unwrap()
             .contains(next)
     );
-    let compact = index.compact(u64::MAX, u64::MAX).unwrap();
+    let compact = index.compact(u64::MAX, u64::MAX, 1).unwrap();
     assert_eq!(compact.segment_count(), 1);
     assert!(
         !plan
@@ -306,7 +306,7 @@ fn every_list_is_stored_so_compacted_segments_prune_exactly() {
             .insert(f.reference.id(), Segment::single(&f.reader))
             .unwrap();
     }
-    let compact = index.compact(u64::MAX, u64::MAX).unwrap();
+    let compact = index.compact(u64::MAX, u64::MAX, 1).unwrap();
     assert_eq!(compact.segment_count(), 1);
     let shards = |text: &str| {
         let mut meter =
@@ -481,8 +481,8 @@ fn merges_and_compactions_rebase_onto_shards_installed_and_removed_meanwhile() {
             .unwrap();
     }
     let inputs = base.segments()[..8].to_vec();
-    let merged = base.merge(&inputs, u64::MAX, u64::MAX).unwrap();
-    let compacted = base.compact(u64::MAX, u64::MAX).unwrap();
+    let merged = base.merge(&inputs, u64::MAX, u64::MAX, 1).unwrap();
+    let compacted = base.compact(u64::MAX, u64::MAX, 1).unwrap();
     let mut current = base.clone();
     current
         .insert(
@@ -552,7 +552,7 @@ fn a_merge_whose_input_another_compaction_replaced_is_not_applied() {
             .unwrap();
     }
     let (first, second) = (base.segments()[0].clone(), base.segments()[1].clone());
-    let rewritten = base.merge(std::slice::from_ref(&first), u64::MAX, u64::MAX);
+    let rewritten = base.merge(std::slice::from_ref(&first), u64::MAX, u64::MAX, 1);
     let current = base
         .replace_segments(
             std::slice::from_ref(&first),
@@ -561,7 +561,7 @@ fn a_merge_whose_input_another_compaction_replaced_is_not_applied() {
         .unwrap();
     // A merge prepared from `base` would hold the first shard twice in `current`.
     let inputs = vec![first, second];
-    let merged = base.merge(&inputs, u64::MAX, u64::MAX).unwrap();
+    let merged = base.merge(&inputs, u64::MAX, u64::MAX, 1).unwrap();
     assert!(
         current
             .replace_segments(&inputs, merged.into_iter().collect())
@@ -588,25 +588,28 @@ fn a_merge_is_refused_above_its_bound_or_the_reserve() {
             .unwrap();
     }
     let inputs = index.segments().to_vec();
-    let merged = index.merge(&inputs, u64::MAX, u64::MAX).unwrap().unwrap();
+    let merged = index
+        .merge(&inputs, u64::MAX, u64::MAX, 1)
+        .unwrap()
+        .unwrap();
     let bytes = merged.memory_charge_bytes();
     assert_eq!(
-        index.merge(&inputs, bytes - 1, u64::MAX).unwrap_err(),
+        index.merge(&inputs, bytes - 1, u64::MAX, 1).unwrap_err(),
         CompactionError::OverBound
     );
     assert_eq!(
-        index.merge(&inputs, bytes, bytes).unwrap_err(),
+        index.merge(&inputs, bytes, bytes, 1).unwrap_err(),
         CompactionError::OverReserve
     );
-    assert!(index.merge(&inputs, bytes, u64::MAX).is_ok());
-    let compacted = index.compact(u64::MAX, u64::MAX).unwrap();
+    assert!(index.merge(&inputs, bytes, u64::MAX, 1).is_ok());
+    let compacted = index.compact(u64::MAX, u64::MAX, 1).unwrap();
     let bytes = compacted.segment_bytes();
     assert_eq!(
-        index.compact(bytes - 1, u64::MAX).unwrap_err(),
+        index.compact(bytes - 1, u64::MAX, 1).unwrap_err(),
         CompactionError::OverBound
     );
     assert_eq!(
-        index.compact(bytes, bytes).unwrap_err(),
+        index.compact(bytes, bytes, 1).unwrap_err(),
         CompactionError::OverReserve
     );
 }
@@ -668,7 +671,7 @@ fn a_refused_rewrite_falls_back_to_one_shard_segments() {
         .cloned()
         .collect();
     let merged =
-        ShardRegistry::prepare_compaction(&base, Compaction::Merge(inputs), u64::MAX).unwrap();
+        ShardRegistry::prepare_compaction(&base, Compaction::Merge(inputs), u64::MAX, 1).unwrap();
     assert!(registry.commit_compaction(tenant(), merged).unwrap());
     // Shard 0 leaves the merged segment; shard 3 is reloaded until the merge scratch, which maps
     // every ordinal, needs more than the one-shard segments of shards 1 and 2.
@@ -697,7 +700,7 @@ fn a_refused_rewrite_falls_back_to_one_shard_segments() {
             .max()
             .unwrap();
     let prepared =
-        ShardRegistry::prepare_compaction(&base, Compaction::Rewrite(partial), singles).unwrap();
+        ShardRegistry::prepare_compaction(&base, Compaction::Rewrite(partial), singles, 1).unwrap();
     assert!(prepared.fallback());
     assert!(registry.commit_compaction(tenant(), prepared).unwrap());
     let index = registry.snapshot(tenant()).superindex().clone();
@@ -774,4 +777,74 @@ fn language_filters_prune_shards_without_the_language() {
     engine.registry().compact(tenant()).unwrap();
     let p = run(&engine, SearchAst::And(vec![language("go"), shared()]));
     assert_eq!((p.shards_pruned, p.matched()), (1, 1));
+}
+
+#[test]
+fn compactions_and_merges_on_several_threads_equal_one_thread() {
+    // More segments than a heap merge takes, so ranges sort their pairs; words shared by
+    // some shards give lists of every representation.
+    let words = [
+        "alpha", "beta", "gamma", "delta", "epsilon", "zeta", "theta", "kappa",
+    ];
+    let fixtures: Vec<_> = (0..48u64)
+        .map(|i| {
+            let mut text = format!("uniq{i:03}zz ");
+            for (w, word) in words.iter().enumerate() {
+                if i % (w as u64 + 1) == 0 {
+                    text.push_str(&format!("{word}{} ", i % 7));
+                }
+            }
+            let mut f = file("src/a.rs", &text);
+            f.symbols.push(symbol(
+                &f,
+                &format!("Sym{i}"),
+                corfedo_extract::SymbolType::Function,
+                0,
+                1,
+            ));
+            fixture(identity(i + 1, u128::from(i)), 0, 1, vec![f])
+        })
+        .collect();
+    let mut index = Superindex::default();
+    for f in &fixtures {
+        index
+            .insert(f.reference.id(), Segment::single(&f.reader))
+            .unwrap();
+    }
+    for ordinal in [3, 17, 40] {
+        index.remove(ordinal).unwrap();
+    }
+    let one = index.compact(u64::MAX, u64::MAX, 1).unwrap();
+    for threads in [2, 3, 8, 64] {
+        let many = index.compact(u64::MAX, u64::MAX, threads).unwrap();
+        assert_eq!(many.slots(), one.slots());
+        assert_eq!(*many.segments()[0], *one.segments()[0], "{threads} threads");
+    }
+    for inputs in [&index.segments()[..40], &index.segments()[5..12]] {
+        let one = index.merge(inputs, u64::MAX, u64::MAX, 1).unwrap().unwrap();
+        for threads in [2, 5, 16] {
+            let many = index
+                .merge(inputs, u64::MAX, u64::MAX, threads)
+                .unwrap()
+                .unwrap();
+            assert_eq!(*many, *one, "{} inputs, {threads} threads", inputs.len());
+        }
+    }
+    // A compacted segment merged with new one-shard segments takes the heap path per range.
+    let mut grown = one.clone();
+    for f in &fixtures[..5] {
+        grown
+            .insert(f.reference.id(), Segment::single(&f.reader))
+            .unwrap();
+    }
+    let segments = grown.segments().to_vec();
+    let one = grown
+        .merge(&segments, u64::MAX, u64::MAX, 1)
+        .unwrap()
+        .unwrap();
+    let many = grown
+        .merge(&segments, u64::MAX, u64::MAX, 6)
+        .unwrap()
+        .unwrap();
+    assert_eq!(*many, *one);
 }

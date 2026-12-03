@@ -9,14 +9,12 @@ use crate::plan::{
 };
 use corfedo_model::{ArtifactId, MemoryCharge, MemoryClass, MemoryError, WorkMeter};
 use corfedo_shard::{
-    KeyRange, PostingEncoder, PostingIndex, PostingLayout, PostingList, PostingSizes,
-    SEGMENT_BLOCK_KEYS, ShardReader, encode_postings,
+    PostingIndex, PostingLayout, PostingSizes, SEGMENT_BLOCK_KEYS, ShardReader, encode_postings,
 };
-use std::{
-    cmp::Reverse,
-    collections::{BTreeSet, BinaryHeap},
-    sync::Arc,
-};
+use std::{collections::BTreeSet, sync::Arc};
+
+mod merge;
+use merge::Merger;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Family {
@@ -109,6 +107,13 @@ impl Segment {
 
     pub fn shard_ordinals(&self) -> &[u32] {
         &self.shards
+    }
+}
+
+/// Segments are equal when they hold the same shards and families; their charges are not compared.
+impl PartialEq for Segment {
+    fn eq(&self, other: &Self) -> bool {
+        self.shards == other.shards && self.families == other.families
     }
 }
 
@@ -371,12 +376,17 @@ impl Superindex {
     }
 
     /// Merges every segment into one, dropping removed shards and renumbering live
-    /// shards densely in artifact-id order. A sizing pass computes the exact encoded
-    /// sizes; the reservation covers the new segment and the merge scratch, while the old
-    /// segments stay charged to their owners; the writing pass fills buffers of exactly the
-    /// measured sizes. The new segment must stay within `bound` bytes, and the reservation
-    /// within `reserve`.
-    pub fn compact(&self, bound: u64, reserve: u64) -> Result<Self, CompactionError> {
+    /// shards densely in artifact-id order, on up to `threads` threads. A sizing pass computes
+    /// the exact encoded sizes; the reservation covers the new segment and the merge scratch,
+    /// while the old segments stay charged to their owners; the writing pass fills buffers of
+    /// exactly the measured sizes. The new segment must stay within `bound` bytes, and the
+    /// reservation within `reserve`.
+    pub fn compact(
+        &self,
+        bound: u64,
+        reserve: u64,
+        threads: usize,
+    ) -> Result<Self, CompactionError> {
         if self.is_empty() {
             return Ok(Self::default());
         }
@@ -390,14 +400,10 @@ impl Superindex {
             .map(|id| id.map(|id| ids.binary_search(&id).expect("live shard") as u32))
             .collect();
         let live = ids.len() as u32;
-        let mut merge = Merge::new(&self.segments, &remap, live as usize);
+        let mut merger = Merger::new(&self.segments, &remap, live, threads, reserve);
         #[cfg(feature = "allocation-profile")]
         let started = std::time::Instant::now();
-        let sizes: [PostingSizes; FAMILIES] = std::array::from_fn(|family| {
-            let mut encoder = PostingEncoder::measure(live, SEGMENT_BLOCK_KEYS);
-            merge.run(family, &mut encoder);
-            encoder.sizes()
-        });
+        let sizes: [PostingSizes; FAMILIES] = std::array::from_fn(|family| merger.measure(family));
         #[cfg(feature = "allocation-profile")]
         crate::measurements::update(|c| {
             c.compaction_sizing_ns += started.elapsed().as_nanos() as u64
@@ -414,7 +420,7 @@ impl Superindex {
             std::mem::size_of::<Segment>() as u64 + family_bytes + u64::from(live) * 4;
         let scratch = (ids.capacity() * std::mem::size_of::<ArtifactId>()
             + remap.capacity() * std::mem::size_of::<Option<u32>>()) as u64
-            + merge.scratch_bytes();
+            + merger.scratch_bytes();
         // The segment owner, its `Arc` header and the segment vector; the new ordinal table is
         // outside the budget.
         let reserved = segment_bytes + arc + std::mem::size_of::<Arc<Segment>>() as u64 + scratch;
@@ -422,12 +428,8 @@ impl Superindex {
         let mut reservation = self.reserve(reserved, MemoryClass::Loading)?;
         #[cfg(feature = "allocation-profile")]
         let started = std::time::Instant::now();
-        let families: [Box<[u8]>; FAMILIES] = std::array::from_fn(|family| {
-            let mut encoder = PostingEncoder::write(live, SEGMENT_BLOCK_KEYS, sizes[family])
-                .expect("measured segment sizes");
-            merge.run(family, &mut encoder);
-            encoder.finish(sizes[family]).into_boxed_slice()
-        });
+        let families: [Box<[u8]>; FAMILIES] =
+            std::array::from_fn(|family| merger.write(family, sizes[family]));
         #[cfg(feature = "allocation-profile")]
         crate::measurements::update(|c| {
             c.compaction_writing_ns += started.elapsed().as_nanos() as u64
@@ -449,7 +451,7 @@ impl Superindex {
             segments: vec![Arc::new(segment)],
         };
         // The scratch is released before the remaining reservation.
-        drop(merge);
+        drop(merger);
         drop((ids, remap));
         drop(reservation);
         Ok(compacted)
@@ -469,15 +471,17 @@ impl Superindex {
             .count()
     }
 
-    /// Merges `inputs`, segments of this superindex, into one segment over their live shards,
-    /// or none when no shard is live. Global ordinals are kept, so the result can replace the
-    /// inputs in a later state of the superindex (`replace_segments`). The merged segment must
-    /// stay within `bound` bytes, and the reservation within `reserve`.
+    /// Merges `inputs`, segments of this superindex, into one segment over their live shards
+    /// on up to `threads` threads, or none when no shard is live. Global ordinals are kept, so
+    /// the result can replace the inputs in a later state of the superindex
+    /// (`replace_segments`). The merged segment must stay within `bound` bytes, and the
+    /// reservation within `reserve`.
     pub fn merge(
         &self,
         inputs: &[Arc<Segment>],
         bound: u64,
         reserve: u64,
+        threads: usize,
     ) -> Result<Option<Arc<Segment>>, CompactionError> {
         let mut ordinals: Vec<u32> = inputs
             .iter()
@@ -493,12 +497,8 @@ impl Superindex {
             remap[*ordinal as usize] = Some(local as u32);
         }
         let live = ordinals.len() as u32;
-        let mut merge = Merge::new(inputs, &remap, live as usize);
-        let sizes: [PostingSizes; FAMILIES] = std::array::from_fn(|family| {
-            let mut encoder = PostingEncoder::measure(live, SEGMENT_BLOCK_KEYS);
-            merge.run(family, &mut encoder);
-            encoder.sizes()
-        });
+        let mut merger = Merger::new(inputs, &remap, live, threads, reserve);
+        let sizes: [PostingSizes; FAMILIES] = std::array::from_fn(|family| merger.measure(family));
         let mut family_bytes = 0u64;
         for sizes in &sizes {
             family_bytes += sizes
@@ -509,20 +509,16 @@ impl Superindex {
             std::mem::size_of::<Segment>() as u64 + family_bytes + u64::from(live) * 4;
         let scratch = (remap.capacity() * std::mem::size_of::<Option<u32>>()
             + ordinals.capacity() * std::mem::size_of::<u32>()) as u64
-            + merge.scratch_bytes();
+            + merger.scratch_bytes();
         let reserved = segment_bytes
             + 2 * std::mem::size_of::<usize>() as u64
             + std::mem::size_of::<Arc<Segment>>() as u64
             + scratch;
         check(segment_bytes, bound, reserved, reserve)?;
         let mut reservation = self.reserve(reserved, MemoryClass::Loading)?;
-        let families: [Box<[u8]>; FAMILIES] = std::array::from_fn(|family| {
-            let mut encoder = PostingEncoder::write(live, SEGMENT_BLOCK_KEYS, sizes[family])
-                .expect("measured segment sizes");
-            merge.run(family, &mut encoder);
-            encoder.finish(sizes[family]).into_boxed_slice()
-        });
-        drop(merge);
+        let families: [Box<[u8]>; FAMILIES] =
+            std::array::from_fn(|family| merger.write(family, sizes[family]));
+        drop(merger);
         drop(remap);
         let mut segment = Segment::new(ordinals.into_boxed_slice(), families);
         if let Some(charge) = &mut reservation {
@@ -705,77 +701,4 @@ fn check(
         return Err(CompactionError::OverReserve);
     }
     Ok(())
-}
-
-/// K-way merge of the segments' lists of one family, in key order: one key range per
-/// input segment, a heap of their next keys and one reused list buffer.
-struct Merge<'a> {
-    segments: &'a [Arc<Segment>],
-    remap: &'a [Option<u32>],
-    inputs: Vec<(KeyRange<'a>, PostingList<'a>)>,
-    heap: BinaryHeap<Reverse<(u32, usize)>>,
-    list: Vec<u32>,
-}
-
-impl<'a> Merge<'a> {
-    fn new(segments: &'a [Arc<Segment>], remap: &'a [Option<u32>], live: usize) -> Self {
-        Self {
-            segments,
-            remap,
-            inputs: Vec::with_capacity(segments.len()),
-            heap: BinaryHeap::with_capacity(segments.len()),
-            list: Vec::with_capacity(live),
-        }
-    }
-
-    fn scratch_bytes(&self) -> u64 {
-        (self.inputs.capacity() * std::mem::size_of::<(KeyRange<'a>, PostingList<'a>)>()
-            + self.heap.capacity() * std::mem::size_of::<Reverse<(u32, usize)>>()
-            + self.list.capacity() * std::mem::size_of::<u32>()) as u64
-    }
-
-    fn run(&mut self, family: usize, encoder: &mut PostingEncoder) {
-        self.inputs.clear();
-        self.heap.clear();
-        for (i, segment) in self.segments.iter().enumerate() {
-            let mut range = segment.index(family).entries();
-            let head = range.next();
-            if let Some((key, list)) = head {
-                self.heap.push(Reverse((key, i)));
-                self.inputs.push((range, list));
-            } else {
-                self.inputs.push((range, PostingList::Single(0)));
-            }
-        }
-        while let Some(Reverse((key, i))) = self.heap.pop() {
-            self.list.clear();
-            self.take(i);
-            while let Some(&Reverse((next, j))) = self.heap.peek()
-                && next == key
-            {
-                self.heap.pop();
-                self.take(j);
-            }
-            self.list.sort_unstable();
-            self.list.dedup();
-            if !self.list.is_empty() {
-                encoder.push(key, self.list.iter().copied());
-            }
-        }
-    }
-
-    /// Appends the new ordinals of input `i`'s current list and advances the input.
-    fn take(&mut self, i: usize) {
-        let shards = &self.segments[i].shards;
-        let (range, list) = &mut self.inputs[i];
-        for local in list.iter() {
-            if let Some(new) = self.remap[shards[local as usize] as usize] {
-                self.list.push(new);
-            }
-        }
-        if let Some((key, next)) = range.next() {
-            *list = next;
-            self.heap.push(Reverse((key, i)));
-        }
-    }
 }

@@ -12,7 +12,7 @@ pub mod measurements;
 mod plan;
 use common::reference;
 #[allow(dead_code, unused_imports)]
-#[path = "../../src/superindex.rs"]
+#[path = "../../src/superindex/mod.rs"]
 mod superindex;
 pub use corfedo_search::{SearchError, content};
 

@@ -93,7 +93,7 @@ fn reservation(budget: &MemoryBudget, index: &Superindex) -> u64 {
                 MemoryClass::Building,
             )
             .unwrap();
-        if index.compact(u64::MAX, u64::MAX).is_ok() {
+        if index.compact(u64::MAX, u64::MAX, 1).is_ok() {
             high = free;
         } else {
             low = free + 1;
@@ -177,7 +177,7 @@ fn compaction_allocates_its_exact_reservation_and_retains_the_charged_owners() {
     let base = LIVE.load(Relaxed);
     PEAK.store(base, Relaxed);
     let grown = GROWN.load(Relaxed);
-    let compacted = index.compact(u64::MAX, u64::MAX).unwrap();
+    let compacted = index.compact(u64::MAX, u64::MAX, 1).unwrap();
     let peak = PEAK.load(Relaxed) - base;
     let retained = LIVE.load(Relaxed) - base;
     assert_eq!(GROWN.load(Relaxed), grown, "compaction grew a buffer");

@@ -212,6 +212,82 @@ fn varints_of_one_to_five_bytes_round_trip() {
     check_against_oracle(u32::MAX, 8, &wide);
 }
 
+/// Encodes `lists` as consecutive parts split at `cuts` (key positions, ascending).
+fn encode_in_parts(universe: u32, block_keys: u32, lists: &Lists, cuts: &[usize]) -> Vec<u8> {
+    let entries: Vec<_> = lists.iter().collect();
+    let mut bounds = vec![0];
+    bounds.extend(cuts.iter().copied().filter(|c| *c <= entries.len()));
+    bounds.push(entries.len());
+    let parts: Vec<_> = bounds.windows(2).map(|w| &entries[w[0]..w[1]]).collect();
+    let sizes: Vec<PartSizes> = parts
+        .iter()
+        .map(|part| {
+            let mut m = PartMeasure::new(universe, block_keys);
+            for (key, list) in *part {
+                m.push(**key, list.iter().copied());
+            }
+            m.finish()
+        })
+        .collect();
+    let mut starts = Vec::new();
+    let total = plan_parts(block_keys, &sizes, &mut starts);
+    // Parts are written in reverse to show they do not depend on each other.
+    write_parts(universe, block_keys, total, &starts, |encoders| {
+        let mut encoders: Vec<_> = encoders.collect();
+        for (part, mut encoder) in parts.iter().zip(encoders.drain(..)).rev() {
+            for (key, list) in *part {
+                encoder.push(**key, list.iter().copied());
+            }
+            encoder.finish();
+        }
+    })
+    .unwrap()
+}
+
+#[test]
+fn parts_encode_byte_for_byte_like_one_encoder() {
+    let mut rng = Rng(0x9a27_5e1f);
+    for round in 0..60 {
+        let block_keys = [1, 2, 8, 16][round % 4];
+        let universe = [1, 3, 64, 200, 3000][round % 5];
+        let keys = rng.below(300) as usize;
+        let key_space = [400, 1 << 20, u64::from(u32::MAX) + 1][round % 3];
+        let lists = random_lists(&mut rng, keys, universe, key_space);
+        let mut cuts: Vec<usize> = (0..rng.below(12))
+            .map(|_| rng.below(keys as u64 + 1) as usize)
+            .collect();
+        cuts.sort_unstable();
+        let expected = encode(universe, block_keys, &lists);
+        assert_eq!(
+            encode_in_parts(universe, block_keys, &lists, &cuts),
+            expected,
+            "round {round}"
+        );
+    }
+    // Delta varints of one to five bytes across part and block boundaries.
+    let lists: Lists = [
+        0u32,
+        127,
+        128,
+        16_511,
+        16_512,
+        2_113_663,
+        270_549_119,
+        u32::MAX,
+    ]
+    .into_iter()
+    .map(|k| (k, vec![0, 1]))
+    .collect();
+    for cuts in [vec![], vec![1], vec![1, 2, 3, 4, 5, 6, 7], vec![3, 3, 5]] {
+        for block_keys in [1, 2, 3, 16] {
+            assert_eq!(
+                encode_in_parts(2, block_keys, &lists, &cuts),
+                encode(2, block_keys, &lists)
+            );
+        }
+    }
+}
+
 // Byte-level mutations of a small index, one admission rule each.
 fn fixture() -> (Vec<u8>, u32) {
     let lists = Lists::from([

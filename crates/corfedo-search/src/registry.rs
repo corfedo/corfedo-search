@@ -377,26 +377,30 @@ impl ShardRegistry {
             .insert(tenant, Arc::new(next));
     }
 
-    /// Compacts every segment of the tenant's superindex into one, with no reserve.
+    /// Compacts every segment of the tenant's superindex into one, with no reserve, on every
+    /// available core.
     pub fn compact(&self, tenant: TenantId) -> Result<(), CompactionError> {
         let base = self.snapshot(tenant);
-        let prepared = Self::prepare_compaction(&base, Compaction::Full, u64::MAX)?;
+        let threads = std::thread::available_parallelism().map_or(1, usize::from);
+        let prepared = Self::prepare_compaction(&base, Compaction::Full, u64::MAX, threads)?;
         self.commit_compaction(tenant, prepared).map(|_| ())
     }
 
-    /// Computes a compaction of `base` without holding any registry lock. Its new segments stay
-    /// within the one-shard segments of their live shards, and its reservation within `reserve`.
-    /// A refused rewrite falls back to the live shards' one-shard segments.
+    /// Computes a compaction of `base` on up to `threads` threads without holding any registry
+    /// lock. Its new segments stay within the one-shard segments of their live shards, and its
+    /// reservation within `reserve`. A refused rewrite falls back to the live shards' one-shard
+    /// segments.
     pub fn prepare_compaction(
         base: &Arc<SearchSnapshot>,
         compaction: Compaction,
         reserve: u64,
+        threads: usize,
     ) -> Result<PreparedCompaction, CompactionError> {
         let index = &base.superindex;
         let (work, fallback) = match compaction {
             Compaction::Merge(inputs) => {
                 let bound = base.one_shard_bytes(&inputs);
-                let merged = index.merge(&inputs, bound, reserve)?;
+                let merged = index.merge(&inputs, bound, reserve, threads)?;
                 (
                     PreparedWork::Merge(inputs, merged.into_iter().collect()),
                     false,
@@ -404,7 +408,7 @@ impl ShardRegistry {
             }
             Compaction::Rewrite(segment) => {
                 let inputs = vec![segment];
-                match index.merge(&inputs, base.one_shard_bytes(&inputs), reserve) {
+                match index.merge(&inputs, base.one_shard_bytes(&inputs), reserve, threads) {
                     Ok(merged) => (
                         PreparedWork::Merge(inputs, merged.into_iter().collect()),
                         false,
@@ -423,7 +427,10 @@ impl ShardRegistry {
             }
             Compaction::Full => {
                 let bound = base.one_shard_bytes(index.segments());
-                (PreparedWork::Full(index.compact(bound, reserve)?), false)
+                (
+                    PreparedWork::Full(index.compact(bound, reserve, threads)?),
+                    false,
+                )
             }
         };
         Ok(PreparedCompaction {

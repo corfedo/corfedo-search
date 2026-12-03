@@ -150,6 +150,7 @@ impl Node {
             &base,
             compaction,
             self.config.compaction_reserve(),
+            std::thread::available_parallelism().map_or(1, usize::from),
         ) {
             Ok(prepared) => prepared,
             Err(error) if error.refused() => {
