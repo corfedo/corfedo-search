@@ -14,7 +14,7 @@ mod superindex;
 use common::*;
 use corfedo_model::*;
 use corfedo_query::*;
-pub use corfedo_search::{Cancellation, SearchEngine, SearchError, content};
+pub use corfedo_search::{Cancellation, PermitSource, SearchEngine, SearchError, content};
 use std::collections::BTreeSet;
 
 #[test]

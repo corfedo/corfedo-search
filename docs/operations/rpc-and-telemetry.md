@@ -20,10 +20,11 @@ its request thread. An extra worker holds a compute slot, taken without waiting,
 `CORFEDO_COMPUTE_SLOTS` bound and a busy node runs queries on fewer threads with identical results.
 `CORFEDO_TENANT_WORKERS` bounds the extra workers one tenant's running calls hold together.
 
-Superindex compaction shares the compute slots. A compaction starts only on a free slot, except a rewrite that
-frees memory a waiting load needs, which waits in line with calls. It adds workers on free slots, up to every slot
-until the node first reports it is loaded and half of them afterwards, and those workers give their slots back
-while calls wait.
+Superindex compaction shares the compute slots but takes no admission permits. A compaction starts only on a free
+slot, except a rewrite that frees memory a waiting load needs, which waits in line with calls. A compaction adds
+workers on free slots: up to every slot until the node is first [loaded](readiness-and-shutdown.md#loaded), and up
+to half of them afterwards. Its workers give their slots back while calls wait, but a call can wait for the slot a
+compaction started on until that compaction ends; `queue_us` includes that wait.
 
 Calls never take the node's state lock. Each reads a serving view (whether assignments are confirmed, whether the
 node is stopping, the search engine and the module indexes in service) through its own lock, held only to clone

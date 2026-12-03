@@ -8,13 +8,13 @@ pub mod measurements;
 #[allow(dead_code)]
 #[path = "../src/plan/mod.rs"]
 mod plan;
-#[allow(dead_code)]
+#[allow(dead_code, unused_imports)]
 #[path = "../src/superindex/mod.rs"]
 mod superindex;
 use common::*;
 use corfedo_model::*;
 use corfedo_query::*;
-pub use corfedo_search::{SearchError, content};
+pub use corfedo_search::{PermitSource, SearchError, content};
 
 /// The engine's rendering, for its scan of the ranking terms' occurrences.
 #[allow(dead_code)]

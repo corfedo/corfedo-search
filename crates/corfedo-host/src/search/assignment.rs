@@ -121,10 +121,19 @@ impl Node {
         s.authority = authority;
         s.refusal = None;
         s.tasks = tasks;
-        // The node state lock orders this commit with installs and compaction commits, so the
-        // staged snapshots are still current.
-        serving.search.registry().commit_desired(desired)?;
+        // The registry's writers all run under the node state lock: this commit, installs
+        // (`scheduler`) and compaction commits (`compaction`). The staged snapshots are so still
+        // current and the commit applies them.
+        serving
+            .search
+            .registry()
+            .commit_desired(desired)
+            .expect("desired sets staged under the node state lock");
         modules::reconcile(&mut s, serving.search.registry());
+        let State {
+            tasks, first_loads, ..
+        } = &mut *s;
+        first_loads.reconcile(tasks);
         self.publish_serving(&s, |v| {
             v.confirmed = true;
             v.modules.retain(|tenant, _| s.modules.contains_key(tenant));

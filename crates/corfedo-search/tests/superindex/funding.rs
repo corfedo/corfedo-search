@@ -1,14 +1,13 @@
 //! Superindex funding: loads charge each shard's declared bytes in managed memory, the registry
 //! keeps the declared superindex share beyond the segments' bytes as the tenant's slack, and
 //! compactions run in a separate overlap pool and leave the replaced segments there.
-mod common;
-use common::*;
+use crate::common::*;
 use corfedo_model::*;
 use corfedo_search::registry::{
-    Compaction, InstallToken, Placement, PreparedShard, RegistryError, SearchSnapshot,
+    Committed, Compaction, InstallToken, Placement, PreparedShard, RegistryError, SearchSnapshot,
     ShardRegistry,
 };
-use corfedo_search::superindex::{Overlap, Segment, Superindex};
+use corfedo_search::superindex::{CompactionError, Overlap, Segment, Superindex};
 use std::sync::Arc;
 
 /// A tenant's registry whose loads are charged to `managed` and whose compactions run in `pool`.
@@ -77,18 +76,16 @@ impl Node {
             .unwrap()
     }
 
-    /// Places and loads the shards `keep`, publishing the loads in one batch.
+    /// Places and loads the shards `keep`, publishing the loads in one batch in that order, so
+    /// they take ascending ordinals.
     fn load(&self, keep: &[usize]) {
         let tokens = self.place(keep);
-        let batch: Vec<_> = tokens
+        let batch: Vec<_> = keep
             .iter()
-            .map(|t| {
-                let i = self
-                    .shards
-                    .iter()
-                    .position(|(r, _)| r.id() == t.artifact.id())
-                    .unwrap();
-                (t.clone(), self.prepare(i))
+            .map(|&i| {
+                let id = self.shards[i].0.id();
+                let token = tokens.iter().find(|t| t.artifact.id() == id).unwrap();
+                (token.clone(), self.prepare(i))
             })
             .collect();
         let results = self.registry.install_batch(tenant(), batch);
@@ -100,14 +97,11 @@ impl Node {
     }
 
     fn overlap(&self) -> Overlap {
-        Overlap {
-            budget: Some(self.pool.clone()),
-            limit: self.pool.usage().capacity,
-        }
+        Overlap::new(self.pool.clone(), u64::MAX)
     }
 
     /// Prepares `compaction` of the current snapshot and commits it.
-    fn compact(&self, compaction: Compaction) -> bool {
+    fn compact(&self, compaction: Compaction) -> Committed {
         let base = self.snapshot();
         let prepared = ShardRegistry::prepare_compaction(&base, compaction, &self.overlap(), 2)
             .unwrap()
@@ -119,7 +113,10 @@ impl Node {
     /// Merges every segment into one.
     fn compact_all(&self) {
         let segments = self.snapshot().superindex().segments().to_vec();
-        assert!(self.compact(Compaction::Merge(segments)));
+        assert_eq!(
+            self.compact(Compaction::Merge(segments)),
+            Committed::Applied
+        );
     }
 
     fn superindex_charge(&self) -> u64 {
@@ -245,7 +242,10 @@ fn a_rewrite_that_shrinks_commits_and_a_pinned_replaced_segment_holds_only_overl
     // The removed shards' postings outweigh what the remaining shards declare.
     assert!(replaced.memory_charge_bytes() > pinned.superindex().live_declared(&replaced));
     let managed = node.managed.usage().used;
-    assert!(node.compact(Compaction::Rewrite(replaced.clone())));
+    assert_eq!(
+        node.compact(Compaction::Rewrite(replaced.clone())),
+        Committed::Applied
+    );
     let index = node.snapshot().superindex().clone();
     let rewritten = &index.segments()[0];
     assert_eq!(rewritten.shard_ordinals().len(), 1);
@@ -289,7 +289,10 @@ fn removals_between_prepare_and_commit_abort_cleanly() {
     node.place(&[0, 1, 2, 3, 4]);
     let current = node.snapshot();
     let used = node.managed.usage().used;
-    assert!(!node.registry.commit_compaction(tenant(), prepared).unwrap());
+    assert_eq!(
+        node.registry.commit_compaction(tenant(), prepared).unwrap(),
+        Committed::Stale
+    );
     assert!(Arc::ptr_eq(&node.snapshot(), &current));
     assert_eq!(node.managed.usage().used, used - pinned);
     assert_eq!(node.pool.usage().used, 0);
@@ -321,7 +324,7 @@ fn a_shard_removed_from_a_merged_input_after_prepare_commits_masked() {
         })
         .collect();
     drop(snapshot);
-    assert!(node.compact(Compaction::Merge(first)));
+    assert_eq!(node.compact(Compaction::Merge(first)), Committed::Applied);
     let base = node.snapshot();
     let all = base.superindex().segments().to_vec();
     assert_eq!(all.len(), 3);
@@ -331,7 +334,10 @@ fn a_shard_removed_from_a_merged_input_after_prepare_commits_masked() {
             .unwrap();
     drop(base);
     node.place(&[1, 2, 3, 4]);
-    assert!(node.registry.commit_compaction(tenant(), prepared).unwrap());
+    assert_eq!(
+        node.registry.commit_compaction(tenant(), prepared).unwrap(),
+        Committed::Applied
+    );
     let index = node.snapshot().superindex().clone();
     assert_eq!(index.segment_count(), 1);
     assert_eq!(index.len(), 4);
@@ -392,8 +398,14 @@ fn slack_follows_installs_reloads_removals_renumbering_and_compactions() {
     node.assert_funded();
     // Merges of some segments.
     let segments = node.snapshot().superindex().segments().to_vec();
-    assert!(node.compact(Compaction::Merge(segments[..64].to_vec())));
-    assert!(node.compact(Compaction::Merge(segments[64..72].to_vec())));
+    assert_eq!(
+        node.compact(Compaction::Merge(segments[..64].to_vec())),
+        Committed::Applied
+    );
+    assert_eq!(
+        node.compact(Compaction::Merge(segments[64..72].to_vec())),
+        Committed::Applied
+    );
     drop(segments);
     node.assert_funded();
     // A reload replaces a shard's one-shard segment and its slack.
@@ -417,4 +429,306 @@ fn slack_follows_installs_reloads_removals_renumbering_and_compactions() {
     node.compact_all();
     node.assert_funded();
     assert_eq!(node.managed.usage().used, node.declared(&kept));
+}
+
+#[test]
+fn a_compaction_on_a_full_node_runs_in_the_overlap_pool_and_keeps_the_declared_share_charged() {
+    let budget = MemoryBudget::new(16 * 1024 * 1024);
+    let registry = ShardRegistry::new();
+    let fixtures: Vec<_> = (1..=3)
+        .map(|i| {
+            fixture(
+                identity(i, i as u128),
+                0,
+                1,
+                vec![file("a.rs", "alpha beta gamma")],
+            )
+        })
+        .collect();
+    let tokens = registry
+        .set_desired(
+            tenant(),
+            PlacementSnapshotRevision::new(1).unwrap(),
+            fixtures
+                .iter()
+                .map(|f| Placement {
+                    artifact: f.reference.clone(),
+                    assignment_revision: AssignmentRevision::new(1).unwrap(),
+                })
+                .collect(),
+        )
+        .unwrap();
+    for (token, f) in tokens.iter().map(|t| {
+        (
+            t,
+            fixtures
+                .iter()
+                .find(|f| f.reference.id() == t.artifact.id())
+                .unwrap(),
+        )
+    }) {
+        // The fixture reader is shared, so prepare a second owner through encoded bytes.
+        let input = fixture_with_id(
+            f.reference.content().clone(),
+            0,
+            1,
+            vec![file("a.rs", "alpha beta gamma")],
+            f.reference.id(),
+        );
+        let prepared = PreparedShard::with_memory_charge(
+            Arc::try_unwrap(input.reader).ok().unwrap(),
+            budget.reserve(1024 * 1024, MemoryClass::Loading).unwrap(),
+        )
+        .unwrap();
+        registry.install_prepared(token, prepared).unwrap();
+    }
+    let old = registry.snapshot(tenant());
+    let index = old.superindex();
+    let declared: u64 = old
+        .active()
+        .flat_map(|(_, shards)| shards)
+        .map(|s| s.reader.superindex_bytes())
+        .sum();
+    // Each shard's declared superindex share is charged: its one-shard segment and its slack.
+    let superindex = || budget.usage().classes[MemoryClass::Superindex as usize];
+    assert!(index.slack_bytes() > 0);
+    assert_eq!(superindex(), index.segment_bytes() + index.slack_bytes());
+    assert_eq!(superindex(), declared);
+    // Managed memory is full; the compaction uses only the overlap pool.
+    let blocker = budget
+        .reserve(
+            budget.usage().capacity - budget.usage().used,
+            MemoryClass::Building,
+        )
+        .unwrap();
+    let pool = MemoryBudget::new(1024 * 1024);
+    let overlap = Overlap::new(pool.clone(), u64::MAX);
+    let compaction = || Compaction::Merge(index.segments().to_vec());
+    // Overlap that other owners hold defers it.
+    let held = pool
+        .reserve(pool.usage().capacity, MemoryClass::Building)
+        .unwrap();
+    assert!(matches!(
+        ShardRegistry::prepare_compaction(&old, compaction(), &overlap, 1),
+        Err(CompactionError::Memory(MemoryError::Busy))
+    ));
+    assert_eq!(pool.usage().used, pool.usage().capacity);
+    drop(held);
+    let prepared = ShardRegistry::prepare_compaction(&old, compaction(), &overlap, 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        registry.commit_compaction(tenant(), prepared).unwrap(),
+        Committed::Applied
+    );
+    let next = registry.snapshot(tenant());
+    assert_eq!(next.superindex().segment_count(), 1);
+    // The new segment and the slack of its shards take the inputs' managed charges; the
+    // replaced segments, which the old snapshot still holds, moved to the overlap pool.
+    assert_eq!(budget.usage().used, budget.usage().capacity);
+    assert_eq!(
+        superindex(),
+        next.superindex().segment_bytes() + next.superindex().slack_bytes()
+    );
+    assert_eq!(superindex(), declared);
+    assert_eq!(pool.usage().used, index.segment_bytes());
+    drop(old);
+    assert_eq!(pool.usage().used, 0);
+    drop((blocker, next, registry));
+    assert_eq!(budget.usage().used, 0);
+}
+
+#[test]
+fn an_uncharged_compaction_of_charged_segments_is_refused_and_moves_no_charge() {
+    let node = Node::new(4, distinct);
+    node.load(&[0, 1, 2, 3]);
+    let before = node.snapshot();
+    assert_eq!(
+        node.registry.compact(tenant()),
+        Err(CompactionError::Memory(MemoryError::Unaccounted))
+    );
+    assert!(Arc::ptr_eq(&node.snapshot(), &before));
+    drop(before);
+    node.assert_funded();
+}
+
+#[test]
+fn slack_of_another_budget_fails_its_batch_and_moves_no_charge() {
+    let node = Node::new(3, distinct);
+    node.load(&[0]);
+    let tokens = node.place(&[0, 1, 2]);
+    let token = |i: usize| {
+        tokens
+            .iter()
+            .find(|t| t.artifact.id() == node.shards[i].0.id())
+            .unwrap()
+            .clone()
+    };
+    // Shard 2's load is charged to another budget.
+    let other = MemoryBudget::new(64 * 1024 * 1024);
+    let (reference, files) = &node.shards[2];
+    let input = fixture_with_id(
+        reference.content().clone(),
+        0,
+        1,
+        files.clone(),
+        reference.id(),
+    );
+    let charge = other
+        .reserve(reference.resident_bytes(), MemoryClass::Loading)
+        .unwrap();
+    let foreign =
+        PreparedShard::with_memory_charge(Arc::try_unwrap(input.reader).ok().unwrap(), charge)
+            .unwrap();
+    let results = node.registry.install_batch(
+        tenant(),
+        vec![(token(1), node.prepare(1)), (token(2), foreign)],
+    );
+    assert_eq!(
+        results,
+        vec![Err(RegistryError::Memory(MemoryError::Unaccounted)); 2]
+    );
+    assert_eq!(node.snapshot().superindex().len(), 1);
+    assert_eq!(other.usage().used, 0);
+    node.assert_funded();
+}
+
+#[test]
+fn an_uncharged_shard_cannot_join_a_charged_tenant() {
+    let node = Node::new(2, distinct);
+    node.load(&[0]);
+    let tokens = node.place(&[0, 1]);
+    let token = tokens
+        .iter()
+        .find(|t| t.artifact.id() == node.shards[1].0.id())
+        .unwrap();
+    let (reference, files) = &node.shards[1];
+    let input = fixture_with_id(
+        reference.content().clone(),
+        0,
+        1,
+        files.clone(),
+        reference.id(),
+    );
+    assert_eq!(
+        node.registry.install(token, input.reader),
+        Err(RegistryError::Memory(MemoryError::Unaccounted))
+    );
+    assert_eq!(node.snapshot().superindex().len(), 1);
+    node.assert_funded();
+}
+
+#[test]
+fn a_split_rewrite_commits_funded_and_moves_the_replaced_segment_to_its_pool() {
+    // Shards small enough that a part's scratch shrinks with its shards.
+    let all: Vec<usize> = (0..256).collect();
+    let node = Node::new(all.len(), |i| {
+        vec![file("a.rs", &format!("uniq{i:03}zz shared"))]
+    });
+    node.load(&all);
+    node.compact_all();
+    // Shard 0 is removed from the one segment.
+    node.place(&all[1..]);
+    let base = node.snapshot();
+    let index = base.superindex();
+    let segment = index.segments()[0].clone();
+    // A pool just below what a rewrite of the whole segment reserves.
+    let fits = |limit: u64| {
+        let overlap = Overlap::limited(limit, u64::MAX);
+        (index.merge(std::slice::from_ref(&segment), u64::MAX, &overlap, 1)).is_ok()
+    };
+    let (mut low, mut high) = (0, 1 << 30);
+    while low < high {
+        let mid = (low + high) / 2;
+        if fits(mid) {
+            high = mid;
+        } else {
+            low = mid + 1;
+        }
+    }
+    let pool = MemoryBudget::new(low - 1);
+    let compaction = Compaction::Rewrite(segment.clone());
+    let overlap = Overlap::new(pool.clone(), u64::MAX);
+    let prepared = ShardRegistry::prepare_compaction(&base, compaction, &overlap, 1)
+        .unwrap()
+        .unwrap();
+    let parts = prepared.outputs();
+    assert!(parts >= 2, "{parts}");
+    assert_eq!(
+        node.registry.commit_compaction(tenant(), prepared).unwrap(),
+        Committed::Applied
+    );
+    assert_eq!(node.snapshot().superindex().segment_count(), parts);
+    // The old snapshot holds the replaced segment, charged to the pool.
+    assert_eq!(pool.usage().used, segment.memory_charge_bytes());
+    drop((base, segment));
+    assert_eq!(pool.usage().used, 0);
+    node.assert_funded();
+}
+
+#[test]
+fn a_merge_rebased_onto_removals_may_be_unfunded_and_a_fresh_one_commits() {
+    // 128 shards of one key in one segment, and a shard with many keys and another shard in a
+    // second: once merged, the shard with many keys takes a local ordinal of 128, whose postings
+    // take more bytes than in its own segment.
+    let mut seed = Seed(67213);
+    let text: String = (0..35_000)
+        .map(|_| (b'a' + seed.next(26) as u8) as char)
+        .collect();
+    let node = Node::new(130, |i| match i {
+        128 => vec![file("a.rs", &text)],
+        129 => vec![file("a.rs", "bbbb")],
+        _ => vec![file("a.rs", "aaaa")],
+    });
+    let all: Vec<usize> = (0..130).collect();
+    node.load(&all);
+    // The segments holding the shards `shards`.
+    let holding = |shards: std::ops::Range<usize>| {
+        let snapshot = node.snapshot();
+        let ordinals: Vec<u32> = shards
+            .map(|i| {
+                snapshot
+                    .loaded_shard(node.shards[i].0.id())
+                    .unwrap()
+                    .ordinal
+            })
+            .collect();
+        let segments = snapshot.superindex().segments();
+        (segments.iter())
+            .filter(|s| s.shard_ordinals().iter().any(|o| ordinals.contains(o)))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let merge = |inputs: &[Segment]| Compaction::Merge(inputs.to_vec());
+    assert_eq!(node.compact(merge(&holding(0..128))), Committed::Applied);
+    assert_eq!(node.compact(merge(&holding(128..130))), Committed::Applied);
+    let base = node.snapshot();
+    let inputs = base.superindex().segments().to_vec();
+    assert_eq!(inputs.len(), 2);
+    let prepare = |base: &Arc<SearchSnapshot>| {
+        ShardRegistry::prepare_compaction(base, merge(&inputs), &node.overlap(), 1)
+            .unwrap()
+            .unwrap()
+    };
+    let prepared = prepare(&base);
+    drop(base);
+    // Removals leave both inputs in place with fewer live shards; the prepared segment still
+    // holds the removed shards' postings, beyond what the inputs and their slack fund.
+    node.place(&[0, 129]);
+    let current = node.snapshot();
+    let ids = |segments: &[Segment]| segments.iter().map(Segment::id).collect::<Vec<_>>();
+    assert_eq!(ids(current.superindex().segments()), ids(&inputs));
+    assert_eq!(
+        node.registry.commit_compaction(tenant(), prepared).unwrap(),
+        Committed::Unfunded
+    );
+    assert_eq!(node.pool.usage().used, 0);
+    assert_eq!(
+        node.registry
+            .commit_compaction(tenant(), prepare(&current))
+            .unwrap(),
+        Committed::Applied
+    );
+    drop((current, inputs));
+    node.assert_funded();
 }

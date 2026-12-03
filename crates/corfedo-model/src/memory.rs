@@ -190,10 +190,15 @@ impl MemoryCharge {
         })
     }
 
+    /// Whether `other` belongs to the same budget.
+    pub fn same_budget(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.budget.0, &other.budget.0)
+    }
+
     /// Moves `other`'s bytes into this charge, in this charge's class; the budget's use does not
     /// change. Both charges must belong to the same budget.
     pub fn absorb(&mut self, mut other: MemoryCharge) -> Result<(), MemoryError> {
-        if !Arc::ptr_eq(&self.budget.0, &other.budget.0) {
+        if !self.same_budget(&other) {
             return Err(MemoryError::Unaccounted);
         }
         let mut state = self.budget.0.0.lock().expect("memory budget");

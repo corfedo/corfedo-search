@@ -78,9 +78,6 @@ pub(super) struct Modules {
     /// Whether a partition 0 was installed or withdrawn after the running rebuild took its
     /// inputs.
     pub stale: bool,
-    /// The shard loads of the tenant's first assignment snapshot that have not ended; none once
-    /// they all have. No rebuild starts before.
-    pub first_loads: Option<BTreeSet<ArtifactId>>,
     /// Why the last rebuild was refused or failed while no index is in service.
     pub first_failure: Option<super::LoadFailure>,
     /// Whether the last rebuild was refused for memory capacity; cleared when a rebuild succeeds.
@@ -177,20 +174,11 @@ pub(super) fn installed(
 }
 
 /// After a set is applied: keeps the state of the tenants that have a module index task,
-/// starting it for new ones from the shard loads of this set, and invalidates an index whose
-/// loaded partition 0s were withdrawn or placed at another assignment revision.
+/// starting it for new ones, and invalidates an index whose loaded partition 0s were withdrawn or
+/// placed at another assignment revision.
 pub(super) fn reconcile(s: &mut State, registry: &ShardRegistry) {
     let State { tasks, modules, .. } = s;
     modules.retain(|tenant, _| tasks.contains_key(&Key::Modules(*tenant)));
-    let mut loads: BTreeMap<TenantId, BTreeSet<ArtifactId>> = BTreeMap::new();
-    for (key, task) in tasks.iter() {
-        if let Key::Shard(id) = key {
-            loads
-                .entry(task.references[0].content().tenant_id)
-                .or_default()
-                .insert(*id);
-        }
-    }
     let tenants: Vec<TenantId> = tasks
         .keys()
         .filter_map(|key| match key {
@@ -203,7 +191,6 @@ pub(super) fn reconcile(s: &mut State, registry: &ShardRegistry) {
             shares: BTreeMap::new(),
             excluded: BTreeMap::new(),
             stale: false,
-            first_loads: Some(loads.remove(&tenant).unwrap_or_default()),
             first_failure: None,
             refused: false,
             replaced: Weak::new(),
@@ -234,22 +221,21 @@ pub(super) fn reconcile(s: &mut State, registry: &ShardRegistry) {
 }
 
 /// Gives each queued rebuild that may start its inputs, from the loaded shards now: once the
-/// loads of the tenant's first assignment snapshot have ended and the index the one in service
+/// tenant's first loads have ended ([`super::first_loads`]) and the index the one in service
 /// replaced is dropped. The others have none and wait.
 pub(super) fn prepare_rebuilds(s: &mut State, serving: &Serving) {
-    let State { tasks, modules, .. } = s;
+    let State {
+        tasks,
+        modules,
+        first_loads,
+        ..
+    } = s;
     for (tenant, m) in modules.iter_mut() {
-        if let Some(loads) = &mut m.first_loads {
-            loads.retain(|id| tasks.get(&Key::Shard(*id)).is_some_and(Task::pending));
-            if loads.is_empty() {
-                m.first_loads = None;
-            }
-        }
         let Some(task) = tasks.get_mut(&Key::Modules(*tenant)) else {
             continue;
         };
         task.modules = (matches!(task.state, LoadState::Queued | LoadState::Retrying)
-            && m.first_loads.is_none()
+            && !first_loads.running(*tenant)
             && m.replaced.strong_count() == 0)
             .then(|| Arc::new(inputs(&serving.search.registry().snapshot(*tenant), m)));
         // The inputs are the loaded shards current when a rebuild starts in this pass.

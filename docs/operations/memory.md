@@ -40,7 +40,7 @@ return to the system.
 | Module index build | What the build retains as it adds each build's records: compact module records, build pins, repository names and terms, and the index files, counting files still being written at twice their length and map entries at the B-tree's minimum node occupancy. The finished index is charged its records and pins, names, index space usage and ordinal map. |
 | Superindex segment | Its struct and encoded posting arrays; a one-shard segment reads its keys from the shard and holds only its struct and language keys. It is charged to managed memory while the tenant's current superindex holds it, and to the overlap pool after a compaction replaced it. |
 | Superindex slack | Per tenant, what each segment's live shards declare beyond the segment's bytes. A segment and its slack are charged the larger of two amounts: its live shards' superindex shares, or the segment's bytes. |
-| Compaction | In the overlap pool, before writing: the merge scratch, then the larger of two amounts: the new segment (struct and the four posting arrays, sized by a first merge pass) with its `Arc` header and scratch, or the segments it replaces. |
+| Compaction | In the overlap pool, before writing: the merge scratch, then the larger of two amounts: the new segment (struct and the four posting arrays, sized by a first merge pass) with its `Arc` header and scratch, or the segments it replaces. A rewrite done in parts holds each part beside the parts built before it, and at the end the larger of its new segments and the segment it replaces. |
 
 A shard whose reader and superindex share exceed its declaration fails with `load-memory-estimate`: the declaration needs
 correcting. A rebuild leaves out, as `FAILED` with `load-memory-estimate`, a partition 0 whose module share
@@ -62,8 +62,8 @@ A load that does not fit consumes no attempts and is checked again on every sche
 - `load-memory-capacity` (`FAILED`): the installed loads' declared bytes, each index's base slack and its charge
   exceed managed memory. It loads once removals free room.
 - `load-memory-wait`: transient owners hold the memory (running loads and rebuilds, old requests, removed shards'
-  postings in merged segments). Its transfers do not restart, and the compactor rewrites the segments that hold
-  removed shards.
+  postings in merged segments). Its transfers do not restart, and the compactor rewrites segments to free
+  memory; see [compaction](#compaction).
 
 A new assignment does not enlarge the budget. Publication and removal reserve nothing, so a removal applies at
 once on a full node, and a failed admission leaves the published snapshot intact. A removed shard's superindex share
@@ -75,18 +75,22 @@ keep theirs.
 
 ## Compaction
 
-Compaction runs in its own task, checking every `CORFEDO_COMPACTION_MS`, so loads continue while it builds. While
-a tenant's shards change it merges only similar sizes: segments form tiers of up to 8^k live shards, and the
-smallest segments of a tier holding 8 are merged, as many as fit the overlap pool. A full compaction, which also
-drops removed shards' postings, waits until the shard set has been unchanged for 5 seconds and runs only when the
-tenant's segments fit the overlap pool.
+Compaction runs in its own task, checking every `CORFEDO_COMPACTION_MS`, so loads continue while it builds. It
+runs on the node's compute slots; see [RPC execution](rpc-and-telemetry.md). Each segment compaction builds is at
+most the segment cap, half the overlap pool, and compaction keeps a tenant in as few segments as that allows. A
+tenant's segments are not merged until its first loads, those of the first assignment that places it on the node,
+finish; then they are merged right away.
+Later, while its shards change, only segments of similar size are merged. Once its shard set has been unchanged
+for 5 seconds, its smallest segments are merged up to the cap and segments holding removed shards are rewritten.
 
-Work whose new segment exceeds what its live shards declare, or whose reservation exceeds the overlap pool, is
-refused before it allocates; work that finds the pool held by other compactions or old requests waits for a later
-check. A refused merge or rewrite is not selected again until its input segments change, and a refused full
-compaction not until the tenant's shard set changes. A segment left without live shards is dropped when its last
-shard is removed. When a load waits for memory, the compactor rewrites every segment holding removed shards, or
-replaces it with one-shard segments of its live shards when the rewrite is refused.
+Work whose new segment exceeds what its live shards declare or the segment cap, or whose reservation exceeds the
+overlap pool, is refused before it allocates the segment, except that such a rewrite is done in smaller parts that
+fit. Work whose commit its charges do not fund is refused too. Work that finds the pool or every compute slot in
+use waits for a later check. Refused work is not selected again until one of its input segments is gone or loses
+shards; a merge of fewer of the same segments may be. A segment left without live shards is dropped when its last
+shard is removed. When a load waits for memory, the segments whose bytes exceed what their live shards declare are
+rewritten, and their removed shards' postings are released. These rewrites wait in line with calls for a compute
+slot.
 
 ## Sizing
 
@@ -96,10 +100,10 @@ On one tenant of 900 repositories in 3,656 shards (31.8 GiB of shards), the shar
 share for a compacted superindex of 305 MiB, which one full compaction builds in under 3 seconds on 16 threads of a
 Ryzen 7700X.
 
-A tenant whose compacted superindex and merge scratch do not fit the overlap pool is not compacted into one
-segment: it keeps several segments, each search looks up its keys in every one of them, and removed shards'
-postings stay charged until their segment is rewritten. Size the envelope so that a tenth of it holds the largest
-tenant's compacted superindex with room for scratch.
+A tenant whose compacted superindex is larger than the segment cap, a twentieth of the envelope, keeps several
+segments, and its searches take longer, since each looks up its keys in every segment. To keep the largest tenant
+in one segment, size the envelope at least 20 times its compacted superindex: about 0.3 to 0.5 GB per GB of its
+indexed source, or about 6 GiB for the 900-repository tenant above.
 
 The `runtime capacity` log line reports managed charges, the overlap pool's charge and peak, and mapped bytes; see
 [telemetry](rpc-and-telemetry.md#telemetry).

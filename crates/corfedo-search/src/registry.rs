@@ -1,6 +1,6 @@
 //! Serialized authority checks and publication of complete build snapshots. Builds are keyed by
 //! their pin, so a tenant may hold several builds of one repository.
-use crate::superindex::{CompactionError, Merged, Overlap, Payload, Segment, Superindex, Workers};
+use crate::superindex::{CompactionError, Merged, Overlap, Refusal, Segment, Superindex, Workers};
 use corfedo_model::*;
 use corfedo_shard::ShardReader;
 use std::{
@@ -192,35 +192,36 @@ pub struct ShardRegistry {
 /// What publication owns besides the snapshots: each tenant's slack, the declared superindex
 /// share of its live shards beyond the bytes of their segments ([`Superindex::slack_bytes`] of
 /// its current snapshot), in managed memory. A tenant without slack has no entry. Only loads add
-/// to it; removals, renumberings and compactions shrink it.
+/// to it; removals and compactions shrink it.
 #[derive(Default)]
 struct Publication {
     slack: BTreeMap<TenantId, MemoryCharge>,
 }
 
 impl Publication {
-    /// Adds pending slack to the tenant's.
-    fn absorb(&mut self, tenant: TenantId, charge: MemoryCharge) -> Result<(), MemoryError> {
-        match self.slack.get_mut(&tenant) {
-            Some(slack) => slack.absorb(charge),
-            None => {
-                self.slack.insert(tenant, charge);
-                Ok(())
+    /// Adds pending slack to the tenant's; [`Superindex::admits`] checked that it belongs to the
+    /// slack's budget.
+    fn absorb(&mut self, tenant: TenantId, charges: Vec<MemoryCharge>) {
+        for charge in charges {
+            match self.slack.get_mut(&tenant) {
+                Some(slack) => slack.absorb(charge).expect("one managed budget"),
+                None => {
+                    self.slack.insert(tenant, charge);
+                }
             }
         }
     }
 
     /// Shrinks the tenant's slack to its snapshot's.
-    fn settle(&mut self, tenant: TenantId, snapshot: &SearchSnapshot) -> Result<(), MemoryError> {
+    fn settle(&mut self, tenant: TenantId, snapshot: &SearchSnapshot) {
         let target = snapshot.superindex.slack_bytes();
         if let Some(slack) = self.slack.get_mut(&tenant) {
             if target == 0 {
                 self.slack.remove(&tenant);
             } else if target < slack.bytes() {
-                slack.shrink(target)?;
+                slack.shrink(target).expect("a smaller charge");
             }
         }
-        Ok(())
     }
 }
 
@@ -259,7 +260,7 @@ impl ShardRegistry {
     ) -> Result<Vec<InstallToken>, RegistryError> {
         let mut publication = self.publication.lock().expect("publication lock");
         let (next, tokens) = desired(&self.snapshot(tenant), tenant, revision, placements)?;
-        publication.settle(tenant, &next)?;
+        publication.settle(tenant, &next);
         self.replace(tenant, next);
         Ok(tokens)
     }
@@ -290,7 +291,7 @@ impl ShardRegistry {
             return Err(RegistryError::StaleRevision);
         }
         for (tenant, next) in staged.next {
-            publication.settle(tenant, &next)?;
+            publication.settle(tenant, &next);
             tenants.insert(tenant, next);
         }
         Ok(())
@@ -318,7 +319,9 @@ impl ShardRegistry {
     /// Publish several prepared shards of one tenant in a single snapshot. The snapshot
     /// replaces only the builds the batch changes and shares the others, so its cost follows
     /// the batch, not the tenant. Each shard is checked as by `install_prepared`; results follow
-    /// input order. A failed publication fails every shard that passed its checks.
+    /// input order. A failed publication fails every shard that passed its checks. A batch whose
+    /// shards are charged while the tenant's are not, or the other way round, or whose charges
+    /// belong to another budget, fails with `Unaccounted`.
     pub fn install_batch(
         &self,
         tenant: TenantId,
@@ -352,16 +355,21 @@ impl ShardRegistry {
             .iter_mut()
             .filter_map(|(_, _, prepared)| prepared.slack.take())
             .collect();
-        let published = publish(&current, staged).and_then(|next| {
-            for charge in slack {
-                publication.absorb(tenant, charge)?;
-            }
-            // A reloaded shard's earlier segment and its slack go.
-            publication.settle(tenant, &next)?;
-            Ok(next)
-        });
+        let segments: Vec<&Segment> = staged.iter().map(|(_, _, p)| &p.segment).collect();
+        let admitted =
+            (current.superindex).admits(&segments, &slack, publication.slack.get(&tenant));
+        let published = if admitted {
+            publish(&current, staged)
+        } else {
+            Err(RegistryError::Memory(MemoryError::Unaccounted))
+        };
         match published {
-            Ok(next) => self.replace(tenant, next),
+            Ok(next) => {
+                publication.absorb(tenant, slack);
+                // A reloaded shard's earlier segment and its slack go.
+                publication.settle(tenant, &next);
+                self.replace(tenant, next);
+            }
             Err(error) => {
                 for result in results.iter_mut().filter(|r| r.is_ok()) {
                     *result = Err(error);
@@ -379,7 +387,7 @@ impl ShardRegistry {
     }
 
     /// Merges every segment of the tenant's superindex into one, uncharged and without limit, on
-    /// every available core.
+    /// every available core. A registry whose shards are charged refuses it with `Unaccounted`.
     pub fn compact(&self, tenant: TenantId) -> Result<(), CompactionError> {
         let base = self.snapshot(tenant);
         let threads = std::thread::available_parallelism().map_or(1, usize::from);
@@ -394,12 +402,12 @@ impl ShardRegistry {
         self.commit_compaction(tenant, prepared).map(|_| ())
     }
 
-    /// Computes a compaction of `base` on `workers` without holding any registry
-    /// lock, or none when an input segment is not in `base`. The inputs may come from another
-    /// snapshot: the compaction reads `base`'s segments that hold their payloads. Its new
-    /// segments stay within what their live shards declare for their keys; they and what the
-    /// replaced inputs take once replaced are charged to `overlap`. A refused rewrite falls back
-    /// to the live shards' one-shard segments.
+    /// Computes a compaction of `base` on `workers` without holding any registry lock, or none
+    /// when an input segment is not in `base`. The inputs may come from another snapshot: the
+    /// compaction reads `base`'s segments that hold their payloads. Its new segments stay within
+    /// what their live shards declare for their keys and the overlap pool's segment cap; they and
+    /// what the replaced inputs take once replaced are charged to `overlap`. A rewrite that does
+    /// not fit is split ([`Superindex::rewrite`]).
     pub fn prepare_compaction(
         base: &Arc<SearchSnapshot>,
         compaction: Compaction,
@@ -414,122 +422,52 @@ impl ShardRegistry {
         let Some(inputs) = index.resolve(&inputs) else {
             return Ok(None);
         };
-        let merged = index.merge(&inputs, base.superindex_bytes(&inputs), overlap, workers);
-        let (outputs, fallback) = match merged {
-            Ok(merged) => (merged.into_iter().collect(), false),
-            Err(e) if rewrite && e.refused() => {
-                let readers = base.readers();
-                let singles = index.singles(&inputs[0], |o| readers.get(&o).copied(), overlap)?;
-                (singles, true)
-            }
-            Err(e) => return Err(e),
+        let outputs = if rewrite {
+            index.rewrite(&inputs[0], overlap, workers)?
+        } else {
+            let bound = inputs.iter().map(|s| index.live_declared(s)).sum();
+            index
+                .merge(&inputs, bound, overlap, workers)?
+                .into_iter()
+                .collect()
         };
-        Ok(Some(PreparedCompaction {
-            inputs,
-            outputs,
-            fallback,
-        }))
+        Ok(Some(PreparedCompaction { inputs, outputs }))
     }
 
     /// Applies a prepared compaction to the tenant's current snapshot, which may have changed
     /// since the compaction's base: shards installed or removed meanwhile are kept, and shards
-    /// renumbered meanwhile are found by their artifacts. Returns whether it was applied; it is
-    /// not when an input segment is no longer in the current superindex, or when the new
-    /// segments' bytes and slack exceed the inputs'.
+    /// renumbered meanwhile are found by their artifacts. It is `Stale` when an input segment is
+    /// no longer in the current superindex, and `Unfunded` when the new segments' bytes and
+    /// slack exceed the inputs' or the charges the compaction holds do not fund it.
     ///
     /// When the inputs and the new segments are charged, the new segments move to managed
     /// memory, funded by the inputs' charges and the tenant's slack, and the inputs move to the
     /// overlap pool the compaction reserved for them, so old snapshots that still hold them use
-    /// no managed memory; it is not applied when that funding falls short, and no charge moves
-    /// before every check passes. No charge grows. A compaction without new segments leaves its
-    /// inputs on their charges until old snapshots drop them.
+    /// no managed memory. Every check runs before a charge moves, and no charge grows. A
+    /// compaction without new segments leaves its inputs on their charges until old snapshots
+    /// drop them. A compaction whose inputs and new segments are not all charged or all
+    /// uncharged fails with `Unaccounted`.
     pub fn commit_compaction(
         &self,
         tenant: TenantId,
         prepared: PreparedCompaction,
-    ) -> Result<bool, CompactionError> {
+    ) -> Result<Committed, CompactionError> {
         let mut publication = self.publication.lock().expect("publication lock");
         let current = self.snapshot(tenant);
-        let PreparedCompaction {
-            inputs,
-            mut outputs,
-            ..
-        } = prepared;
-        let Some(inputs) = current.superindex.resolve(&inputs) else {
-            return Ok(false);
-        };
-        let payloads: Vec<Arc<Payload>> = outputs
-            .iter()
-            .map(|m| m.segment().payload().clone())
-            .collect();
-        let mut overlap: Vec<MemoryCharge> = outputs
-            .iter_mut()
-            .filter_map(|m| m.overlap.take())
-            .collect();
-        let Some(superindex) = current.superindex.replace(&inputs, outputs) else {
-            return Ok(false);
-        };
-        let placed: Vec<Segment> = superindex
-            .segments()
-            .iter()
-            .filter(|s| payloads.iter().any(|p| Arc::ptr_eq(p, s.payload())))
-            .cloned()
-            .collect();
-        let funded = |index: &Superindex, segments: &[Segment]| -> u64 {
-            segments
-                .iter()
-                .map(|s| s.memory_charge_bytes() + index.slack(s))
-                .sum()
-        };
-        if funded(&superindex, &placed) > funded(&current.superindex, &inputs) {
-            return Ok(false);
-        }
-        let charged = !payloads.is_empty()
-            && payloads.iter().all(|p| p.is_charged())
-            && inputs.iter().all(|s| s.payload().is_charged());
-        if charged {
-            // Every check runs before a charge moves: the overlap the compaction holds takes the
-            // inputs, and their managed charges and the slack fund the new segments.
-            let replaced: u64 = inputs.iter().map(Segment::memory_charge_bytes).sum();
-            let pooled = payloads
-                .iter()
-                .map(|p| p.memory_charge_bytes())
-                .sum::<u64>()
-                + overlap.iter().map(MemoryCharge::bytes).sum::<u64>();
-            let slack = publication
-                .slack
-                .get(&tenant)
-                .map_or(0, MemoryCharge::bytes);
-            let needed: u64 = placed.iter().map(Segment::memory_charge_bytes).sum();
-            if pooled < replaced || needed > replaced + slack {
-                return Ok(false);
-            }
-            overlap.extend(payloads.iter().filter_map(|p| p.take_charge()));
-            let mut overlap = merge_charges(overlap)?.ok_or(MemoryError::Unaccounted)?;
-            let mut managed = publication
-                .slack
-                .remove(&tenant)
-                .into_iter()
-                .collect::<Vec<_>>();
-            for input in &inputs {
-                let moved = overlap.split(input.memory_charge_bytes(), MemoryClass::Superindex)?;
-                managed.extend(input.payload().swap_charge(moved));
-            }
-            drop(overlap);
-            let mut managed = merge_charges(managed)?.ok_or(MemoryError::Unaccounted)?;
-            for segment in &placed {
-                let funded =
-                    managed.split(segment.memory_charge_bytes(), MemoryClass::Superindex)?;
-                segment.payload().swap_charge(funded);
-            }
-            publication.slack.insert(tenant, managed);
-        } else {
-            // Uncharged new segments, or uncharged inputs: no funding moves, and the new
-            // segments keep no charge. Charged inputs stay charged until they are dropped.
-            for payload in &payloads {
-                drop(payload.take_charge());
-            }
-        }
+        let slack = publication.slack.get(&tenant);
+        let replacement =
+            match current
+                .superindex
+                .replacement(&prepared.inputs, prepared.outputs, slack)
+            {
+                Ok(replacement) => replacement,
+                Err(Refusal::Stale) => return Ok(Committed::Stale),
+                Err(Refusal::Unfunded) => return Ok(Committed::Unfunded),
+                Err(Refusal::Unaccounted) => return Err(MemoryError::Unaccounted.into()),
+            };
+        let slack = publication.slack.remove(&tenant);
+        let (superindex, slack) = replacement.fund(slack);
+        publication.slack.extend(slack.map(|slack| (tenant, slack)));
         let next = SearchSnapshot {
             desired: current.desired.clone(),
             builds: current.builds.clone(),
@@ -538,39 +476,13 @@ impl ShardRegistry {
             symbols: current.symbols,
             bytes: current.bytes,
         };
-        publication.settle(tenant, &next)?;
+        publication.settle(tenant, &next);
         self.replace(tenant, next);
-        Ok(true)
+        Ok(Committed::Applied)
     }
 }
 
 impl SearchSnapshot {
-    /// The loaded shards' readers by ordinal.
-    fn readers(&self) -> BTreeMap<u32, &Arc<ShardReader>> {
-        self.builds
-            .values()
-            .flat_map(|b| b.parts.iter().flatten())
-            .map(|s| (s.ordinal, &s.reader))
-            .collect()
-    }
-
-    /// What the live shards of `segments` declare for their keys in the superindex
-    /// ([`ShardReader::superindex_bytes`]).
-    fn superindex_bytes(&self, segments: &[Segment]) -> u64 {
-        let index = &self.superindex;
-        let live: BTreeSet<u32> = segments
-            .iter()
-            .flat_map(|s| s.shard_ordinals().iter().copied())
-            .filter(|o| index.is_live(*o))
-            .collect();
-        self.builds
-            .values()
-            .flat_map(|b| b.parts.iter().flatten())
-            .filter(|s| live.contains(&s.ordinal))
-            .map(|s| s.reader.superindex_bytes())
-            .sum()
-    }
-
     fn new(
         desired: Arc<Desired>,
         builds: BTreeMap<BuildPin, Arc<Build>>,
@@ -727,18 +639,6 @@ fn desired(
     Ok((next, tokens))
 }
 
-/// One charge holding the bytes of `charges`, which belong to one budget; none for none.
-fn merge_charges(charges: Vec<MemoryCharge>) -> Result<Option<MemoryCharge>, MemoryError> {
-    let mut charges = charges.into_iter();
-    let Some(mut first) = charges.next() else {
-        return Ok(None);
-    };
-    for charge in charges {
-        first.absorb(charge)?;
-    }
-    Ok(Some(first))
-}
-
 /// A superindex compaction: a merge of some segments, or a rewrite of one segment without its
 /// removed shards.
 pub enum Compaction {
@@ -750,14 +650,25 @@ pub enum Compaction {
 pub struct PreparedCompaction {
     inputs: Vec<Segment>,
     outputs: Vec<Merged>,
-    fallback: bool,
 }
 
 impl PreparedCompaction {
-    /// Whether a refused rewrite fell back to one-shard segments.
-    pub fn fallback(&self) -> bool {
-        self.fallback
+    /// The new segments: more than one when a rewrite was split.
+    pub fn outputs(&self) -> usize {
+        self.outputs.len()
     }
+}
+
+/// What a compaction's commit did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Committed {
+    /// The new segments replaced the inputs.
+    Applied,
+    /// An input is no longer in the tenant's superindex.
+    Stale,
+    /// The new segments and their slack exceed the inputs' and theirs, or the charges the
+    /// compaction holds do not fund the move.
+    Unfunded,
 }
 
 /// A shard's place in its build: the build and its partition ordinal and count.

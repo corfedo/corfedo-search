@@ -293,7 +293,7 @@ fn prepared_segments_are_shared_across_activation_and_staged_desired_sets() {
         .iter()
         .zip(next.superindex().segments())
     {
-        assert!(a.same_payload(b));
+        assert_eq!(a.id(), b.id());
     }
 }
 

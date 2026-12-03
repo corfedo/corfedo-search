@@ -11,7 +11,11 @@
 //! The calling thread merges every pass to its end. Each pass adds the extra workers its
 //! [`Workers`] grant permits for, and an extra worker returns its permit between ranges while
 //! queries wait for compute.
-use super::{FAMILIES, FamilyRange, Segment, Workers};
+use super::Workers;
+use crate::superindex::{
+    FAMILIES,
+    segment::{FamilyRange, Segment},
+};
 use corfedo_shard::{
     PartMeasure, PartSizes, PartStart, PostingList, PostingSizes, SEGMENT_BLOCK_KEYS, plan_parts,
     write_parts,

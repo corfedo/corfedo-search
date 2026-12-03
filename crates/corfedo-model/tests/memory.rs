@@ -132,7 +132,7 @@ fn an_absorbed_charge_keeps_the_budget_use_and_takes_the_class_of_its_owner() {
     assert_eq!((usage.used, slack.bytes()), (40, 40));
     assert_eq!(usage.classes[Superindex as usize], 40);
     assert_eq!(usage.classes[Loading as usize], 0);
-    // A charge of another budget is refused and stays charged there.
+    // A charge of another budget is refused and released.
     let other = MemoryBudget::new(100);
     assert_eq!(
         slack.absorb(other.reserve(5, Loading).unwrap()),

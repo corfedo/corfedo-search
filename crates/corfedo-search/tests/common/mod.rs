@@ -3,7 +3,13 @@ use corfedo_extract::*;
 use corfedo_model::*;
 use corfedo_search::{registry::Placement, *};
 use corfedo_shard::*;
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::BTreeSet,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+};
 #[path = "../support/reference.rs"]
 pub mod reference;
 pub fn tenant() -> TenantId {
@@ -454,4 +460,35 @@ pub fn compacted(index: &superindex::Superindex, threads: usize) -> superindex::
     index
         .replace(index.segments(), merged.into_iter().collect())
         .unwrap()
+}
+
+/// Compute permits that count how many were granted and how many are held; `deny` refuses them.
+#[derive(Default)]
+pub struct Permits {
+    pub granted: AtomicUsize,
+    pub held: AtomicUsize,
+    pub max_held: AtomicUsize,
+    pub deny: AtomicBool,
+}
+
+struct Permit(Arc<Permits>);
+impl Drop for Permit {
+    fn drop(&mut self) {
+        self.0.held.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl Permits {
+    pub fn source(self: &Arc<Self>) -> PermitSource {
+        let permits = self.clone();
+        Box::new(move || {
+            if permits.deny.load(Ordering::Acquire) {
+                return None;
+            }
+            permits.granted.fetch_add(1, Ordering::AcqRel);
+            let held = permits.held.fetch_add(1, Ordering::AcqRel) + 1;
+            permits.max_held.fetch_max(held, Ordering::AcqRel);
+            Some(Box::new(Permit(permits.clone())) as Box<dyn Send>)
+        })
+    }
 }

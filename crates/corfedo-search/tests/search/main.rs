@@ -14,7 +14,7 @@ use common::reference;
 #[allow(dead_code, unused_imports)]
 #[path = "../../src/superindex/mod.rs"]
 mod superindex;
-pub use corfedo_search::{SearchError, content};
+pub use corfedo_search::{PermitSource, SearchError, content};
 
 mod support;
 

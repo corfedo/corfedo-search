@@ -1,8 +1,8 @@
 mod common;
 use common::*;
 use corfedo_model::*;
-use corfedo_search::registry::{Compaction, InstallToken, Placement, PreparedShard, ShardRegistry};
-use corfedo_search::superindex::{CompactionError, Overlap};
+use corfedo_search::registry::{InstallToken, Placement, PreparedShard, ShardRegistry};
+use corfedo_search::superindex::Overlap;
 use std::sync::Arc;
 
 #[test]
@@ -54,113 +54,6 @@ fn reader_and_retired_segments_are_charged_to_their_actual_owners() {
     assert!(evidence.slots().contains(&Some(f.reference.id())));
     drop(evidence);
     assert_eq!(budget.mapped_bytes(), 0);
-    assert_eq!(budget.usage().used, 0);
-}
-
-#[test]
-fn a_compaction_on_a_full_node_runs_in_the_overlap_pool_and_keeps_the_declared_share_charged() {
-    let budget = MemoryBudget::new(16 * 1024 * 1024);
-    let registry = ShardRegistry::new();
-    let fixtures: Vec<_> = (1..=3)
-        .map(|i| {
-            fixture(
-                identity(i, i as u128),
-                0,
-                1,
-                vec![file("a.rs", "alpha beta gamma")],
-            )
-        })
-        .collect();
-    let tokens = registry
-        .set_desired(
-            tenant(),
-            PlacementSnapshotRevision::new(1).unwrap(),
-            fixtures
-                .iter()
-                .map(|f| Placement {
-                    artifact: f.reference.clone(),
-                    assignment_revision: AssignmentRevision::new(1).unwrap(),
-                })
-                .collect(),
-        )
-        .unwrap();
-    for (token, f) in tokens.iter().map(|t| {
-        (
-            t,
-            fixtures
-                .iter()
-                .find(|f| f.reference.id() == t.artifact.id())
-                .unwrap(),
-        )
-    }) {
-        // The fixture reader is shared, so prepare a second owner through encoded bytes.
-        let input = fixture_with_id(
-            f.reference.content().clone(),
-            0,
-            1,
-            vec![file("a.rs", "alpha beta gamma")],
-            f.reference.id(),
-        );
-        let prepared = PreparedShard::with_memory_charge(
-            Arc::try_unwrap(input.reader).ok().unwrap(),
-            budget.reserve(1024 * 1024, MemoryClass::Loading).unwrap(),
-        )
-        .unwrap();
-        registry.install_prepared(token, prepared).unwrap();
-    }
-    let old = registry.snapshot(tenant());
-    let index = old.superindex();
-    let declared: u64 = old
-        .active()
-        .flat_map(|(_, shards)| shards)
-        .map(|s| s.reader.superindex_bytes())
-        .sum();
-    // Each shard's declared superindex share is charged: its one-shard segment and its slack.
-    let superindex = || budget.usage().classes[MemoryClass::Superindex as usize];
-    assert!(index.slack_bytes() > 0);
-    assert_eq!(superindex(), index.segment_bytes() + index.slack_bytes());
-    assert_eq!(superindex(), declared);
-    // Managed memory is full; the compaction uses only the overlap pool.
-    let blocker = budget
-        .reserve(
-            budget.usage().capacity - budget.usage().used,
-            MemoryClass::Building,
-        )
-        .unwrap();
-    let pool = MemoryBudget::new(1024 * 1024);
-    let overlap = Overlap {
-        budget: Some(pool.clone()),
-        limit: pool.usage().capacity,
-    };
-    let compaction = || Compaction::Merge(index.segments().to_vec());
-    // Overlap that other owners hold defers it.
-    let held = pool
-        .reserve(pool.usage().capacity, MemoryClass::Building)
-        .unwrap();
-    assert!(matches!(
-        ShardRegistry::prepare_compaction(&old, compaction(), &overlap, 1),
-        Err(CompactionError::Memory(MemoryError::Busy))
-    ));
-    assert_eq!(pool.usage().used, pool.usage().capacity);
-    drop(held);
-    let prepared = ShardRegistry::prepare_compaction(&old, compaction(), &overlap, 1)
-        .unwrap()
-        .unwrap();
-    assert!(registry.commit_compaction(tenant(), prepared).unwrap());
-    let next = registry.snapshot(tenant());
-    assert_eq!(next.superindex().segment_count(), 1);
-    // The new segment and the slack of its shards take the inputs' managed charges; the
-    // replaced segments, which the old snapshot still holds, moved to the overlap pool.
-    assert_eq!(budget.usage().used, budget.usage().capacity);
-    assert_eq!(
-        superindex(),
-        next.superindex().segment_bytes() + next.superindex().slack_bytes()
-    );
-    assert_eq!(superindex(), declared);
-    assert_eq!(pool.usage().used, index.segment_bytes());
-    drop(old);
-    assert_eq!(pool.usage().used, 0);
-    drop((blocker, next, registry));
     assert_eq!(budget.usage().used, 0);
 }
 

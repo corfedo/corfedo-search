@@ -79,6 +79,13 @@ impl Node {
                     let mut disk_reservation = downloading;
                     let mut s = this.state.lock().expect("node state");
                     let serving = this.serving();
+                    let State {
+                        tasks, first_loads, ..
+                    } = &mut *s;
+                    if first_loads.prune(tasks) {
+                        // A tenant whose first loads ended is compacted at once.
+                        this.compaction.notify_one();
+                    }
                     modules::prepare_rebuilds(&mut s, &serving);
                     let disk = s.cache_bytes();
                     let cached: BTreeSet<_> = s.cache.keys().copied().collect();

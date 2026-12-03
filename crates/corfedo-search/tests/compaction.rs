@@ -82,12 +82,9 @@ fn text(seed: &mut Seed, len: usize) -> String {
         .collect()
 }
 
-/// A merge's overlap pool: `budget`, without a limit of its own.
+/// A merge's overlap pool: `budget`, without a segment cap.
 fn pool(budget: &MemoryBudget) -> Overlap {
-    Overlap {
-        budget: Some(budget.clone()),
-        limit: u64::MAX,
-    }
+    Overlap::new(budget.clone(), u64::MAX)
 }
 
 /// The smallest free budget at which `index` compacts.

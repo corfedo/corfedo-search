@@ -1,18 +1,19 @@
 //! Platform-authorized artifact loading, durable fencing and internal engine services.
 //!
 //! [`Node`] owns the search node's state. The node state lock guards the accepted assignment, the
-//! load tasks, the module index states and the cache bookkeeping, and each change to them runs as
-//! one step under it: snapshot application (`assignment`), load admission and the publication of
-//! finished loads (`scheduler`), the cache bookkeeping of artifact commits and evictions (`load`),
-//! compaction commits (`compaction`), and readiness sampling, which drops the record of the first
-//! loads once the node is loaded (`readiness`). Cache commits and evictions do their disk work
-//! outside the lock. Requests read the serving view, which only a holder of that lock replaces, so
-//! they never wait for it.
+//! load tasks, the module index states, the tenants' first loads and the cache bookkeeping, and
+//! each change to them runs as one step under it: snapshot application (`assignment`), load
+//! admission and the publication of finished loads (`scheduler`), the cache bookkeeping of
+//! artifact commits and evictions (`load`), compaction commits (`compaction`), and readiness
+//! sampling, which drops the record of the first loads once the node is loaded (`readiness`).
+//! Cache commits and evictions do their disk work outside the lock. Requests read the serving
+//! view, which only a holder of that lock replaces, so they never wait for it.
 mod assignment;
 mod authority;
 pub mod cache;
 mod capacity;
 mod compaction;
+mod first_loads;
 mod load;
 pub mod load_error;
 mod memory;
@@ -30,7 +31,7 @@ use anyhow::Result;
 use corfedo_model::*;
 use corfedo_protocol::engine as p;
 use corfedo_runtime::{SearchConfig, durable, storage::Stores};
-use corfedo_search::{SearchEngine, WorkerLimits, WorkerPool};
+use corfedo_search::{PermitSource, SearchEngine, WorkerLimits, WorkerPool};
 pub use modules::ModuleIndex;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -109,6 +110,8 @@ struct State {
     tasks: BTreeMap<Key, Task>,
     /// The module index state of each tenant with search placements.
     modules: BTreeMap<TenantId, modules::Modules>,
+    /// Each tenant's first loads.
+    first_loads: first_loads::FirstLoads,
     cache: BTreeMap<ArtifactId, Arc<cache::CacheRecord>>,
     // Detached commit generations are unavailable to loads but remain disk-charged
     // until their metadata and data deletions are durable.
@@ -117,6 +120,16 @@ struct State {
     /// The placements (artifact ID, assignment revision) of the first snapshot accepted since the
     /// process start, while the node is not loaded; none before that snapshot.
     initial: Option<BTreeSet<([u8; 16], u64)>>,
+}
+
+/// Compute slots taken without waiting, each released when its permit drops.
+fn permit_source(compute: &corfedo_runtime::Compute) -> PermitSource {
+    let compute = compute.clone();
+    Box::new(move || {
+        compute
+            .try_acquire_slot()
+            .map(|permit| Box::new(permit) as Box<dyn Send>)
+    })
 }
 
 impl State {
@@ -189,15 +202,7 @@ impl Node {
         let mut limits = WorkerLimits::for_node(config.compute_slots);
         limits.query_threads = config.query_threads.unwrap_or(limits.query_threads);
         limits.tenant_workers = config.tenant_workers.unwrap_or(limits.tenant_workers);
-        let slots = compute.clone();
-        let workers = WorkerPool::new(
-            limits,
-            Box::new(move || {
-                slots
-                    .try_acquire_slot()
-                    .map(|permit| Box::new(permit) as Box<dyn Send>)
-            }),
-        )?;
+        let workers = WorkerPool::new(limits, permit_source(&compute))?;
         Ok(Arc::new(Self {
             readiness,
             memory: MemoryBudget::new(config.managed_memory_bytes()),
@@ -216,6 +221,7 @@ impl Node {
                 refusal: None,
                 tasks: BTreeMap::new(),
                 modules: BTreeMap::new(),
+                first_loads: Default::default(),
                 cache: recovered
                     .into_iter()
                     .map(|(id, r)| (id, Arc::new(r)))

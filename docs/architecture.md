@@ -55,7 +55,7 @@ verifies its size and hash, maps it read-only and opens a reader. When every par
 node publishes the build into its tenant's registry snapshot. `corfedo-search` adds each shard to the tenant's
 superindex (inverted segments of content quadgrams and tails, symbol-name trigrams and language keys that point
 to shards) as a one-shard segment that reads its keys from the shard, and `corfedo-discovery` rebuilds the
-tenant's module index from the partition 0 module records. A background compactor merges the segments; each merge
+tenant's module index from the partition 0 module records. A background compactor merges the segments, in tiers of similar size while shards change; each merge
 runs in a separate overlap pool of memory and is funded at commit by the segments it replaces and the superindex
 share their shards declare, so a compaction needs no free managed memory. An assignment's desired sets are
 staged against the serving registry and committed together. The node reports the placement `READY`. See [node
