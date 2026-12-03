@@ -1,6 +1,6 @@
 //! Serialized authority checks and publication of complete build snapshots. Builds are keyed by
 //! their pin, so a tenant may hold several builds of one repository.
-use crate::superindex::{CompactionError, Merged, Overlap, Payload, Segment, Superindex};
+use crate::superindex::{CompactionError, Merged, Overlap, Payload, Segment, Superindex, Workers};
 use corfedo_model::*;
 use corfedo_shard::ShardReader;
 use std::{
@@ -394,7 +394,7 @@ impl ShardRegistry {
         self.commit_compaction(tenant, prepared).map(|_| ())
     }
 
-    /// Computes a compaction of `base` on up to `threads` threads without holding any registry
+    /// Computes a compaction of `base` on `workers` without holding any registry
     /// lock, or none when an input segment is not in `base`. The inputs may come from another
     /// snapshot: the compaction reads `base`'s segments that hold their payloads. Its new
     /// segments stay within what their live shards declare for their keys; they and what the
@@ -404,7 +404,7 @@ impl ShardRegistry {
         base: &Arc<SearchSnapshot>,
         compaction: Compaction,
         overlap: &Overlap,
-        threads: usize,
+        workers: impl Into<Workers>,
     ) -> Result<Option<PreparedCompaction>, CompactionError> {
         let index = &base.superindex;
         let (inputs, rewrite) = match compaction {
@@ -414,7 +414,7 @@ impl ShardRegistry {
         let Some(inputs) = index.resolve(&inputs) else {
             return Ok(None);
         };
-        let merged = index.merge(&inputs, base.superindex_bytes(&inputs), overlap, threads);
+        let merged = index.merge(&inputs, base.superindex_bytes(&inputs), overlap, workers);
         let (outputs, fallback) = match merged {
             Ok(merged) => (merged.into_iter().collect(), false),
             Err(e) if rewrite && e.refused() => {

@@ -88,7 +88,7 @@ CORFEDO_STORAGE_SHARED_ROOT=/var/lib/corfedo/storage
 | `CORFEDO_MEMORY_HEADROOM_BYTES` | a third of `max_memory_bytes` | Memory kept for the runtime, queries and the allocator. Together with the [overlap pool](memory.md#search-node-envelope), a tenth of `max_memory_bytes`, it must leave loads some memory. |
 | `CORFEDO_MAX_DISK_BYTES` | required | Bytes of the [artifact cache](storage.md#search-node-artifact-cache) under `data_dir`. |
 | `CORFEDO_MAX_ASSIGNMENTS` | required | Shard placements of one snapshot, 1–16384. |
-| `CORFEDO_COMPUTE_SLOTS` | required | Requests and search workers that compute at once, 1–256; see [RPC execution](rpc-and-telemetry.md). |
+| `CORFEDO_COMPUTE_SLOTS` | required | Requests, search workers and compaction workers that compute at once, 1–256; see [RPC execution](rpc-and-telemetry.md). |
 | `CORFEDO_COMPUTE_QUEUE` | 8 | Requests that wait for a compute slot, 0–4096. |
 | `CORFEDO_QUERY_THREADS` | 8 | Threads of one search, 1–256. |
 | `CORFEDO_TENANT_WORKERS` | a quarter of `compute_slots`, at least 1 | Extra search workers of one tenant, 0–256. |

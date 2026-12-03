@@ -4,7 +4,7 @@
 use super::Node;
 use corfedo_model::*;
 use corfedo_search::registry::{Compaction, ShardRegistry};
-use corfedo_search::superindex::{Ordinals, Overlap, Payload, Segment, Superindex};
+use corfedo_search::superindex::{Ordinals, Overlap, Payload, Segment, Superindex, Workers};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Weak, atomic::Ordering},
@@ -13,6 +13,34 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 impl Node {
+    /// The threads a compaction runs on: every compute slot until the node first reports it
+    /// is loaded, then half of them, at most one per core.
+    fn compaction_threads(&self) -> usize {
+        let slots = self.config.compute_slots;
+        let slots = if self.readiness.loaded() {
+            (slots / 2).max(1)
+        } else {
+            slots
+        };
+        slots.min(std::thread::available_parallelism().map_or(1, usize::from))
+    }
+
+    /// A compaction's workers: the calling thread, which holds a compute permit, and extra
+    /// workers with permits taken without waiting, which they return between key ranges while
+    /// requests wait for a slot.
+    fn workers(&self) -> Workers {
+        let (permits, queued) = (self.compute.clone(), self.compute.clone());
+        Workers::with_permits(
+            self.compaction_threads(),
+            Box::new(move || {
+                permits
+                    .try_acquire_slot()
+                    .map(|permit| Box::new(permit) as Box<dyn Send>)
+            }),
+            Box::new(move || queued.activity().1 > 0),
+        )
+    }
+
     /// The current serving view's shard registry.
     fn registry(&self) -> Arc<ShardRegistry> {
         self.serving().search.registry().clone()
@@ -24,7 +52,10 @@ impl Node {
     pub(super) async fn run_compactor(self: Arc<Self>, stop: CancellationToken) {
         let mut tick =
             tokio::time::interval(Duration::from_millis(self.config.compaction_ms.into()));
-        let mut state = Compactor::default();
+        let mut state = Compactor {
+            stop: stop.clone(),
+            ..Compactor::default()
+        };
         loop {
             tokio::select! {
                 _ = stop.cancelled() => break,
@@ -83,6 +114,7 @@ impl Node {
                         && !refused.contains(std::slice::from_ref(segment))
                     {
                         self.run_compaction(
+                            &state.stop,
                             tenant,
                             Kind::Rewrite,
                             Compaction::Rewrite(segment.clone()),
@@ -103,15 +135,16 @@ impl Node {
                 }
             };
             let cap = self.config.overlap_pool();
+            let threads = self.compaction_threads();
             let removed = index
                 .segments()
                 .iter()
                 .any(|s| index.live_shards(s) < s.shard_ordinals().len());
-            let (kind, inputs) = if let Some(inputs) = tiered_merge(index, cap, refused) {
+            let (kind, inputs) = if let Some(inputs) = tiered_merge(index, threads, cap, refused) {
                 (Kind::Merge, inputs)
             } else if (index.segment_count() > 1 || removed)
                 && now.duration_since(since) >= QUIET_COMPACTION
-                && index.merge_reservation_bytes(index.segments(), threads(), cap) <= cap
+                && index.merge_reservation_bytes(index.segments(), threads, cap) <= cap
                 && !state
                     .refused_full
                     .get(&tenant)
@@ -121,8 +154,13 @@ impl Node {
             } else {
                 continue;
             };
-            if !self.run_compaction(tenant, kind, Compaction::Merge(inputs), refused)
-                && kind == Kind::Full
+            if !self.run_compaction(
+                &state.stop,
+                tenant,
+                kind,
+                Compaction::Merge(inputs),
+                refused,
+            ) && kind == Kind::Full
             {
                 state.refused_full.insert(tenant, shards);
             }
@@ -133,6 +171,7 @@ impl Node {
     /// the compaction was refused; refused merges and rewrites are also recorded in `refused`.
     fn run_compaction(
         &self,
+        stop: &CancellationToken,
         tenant: TenantId,
         kind: Kind,
         compaction: Compaction,
@@ -151,13 +190,29 @@ impl Node {
         };
         let segments_in = inputs.len();
         let shards_in = inputs.iter().map(|s| index.live_shards(s)).sum::<usize>();
+        // The calling thread holds a compute permit. A rewrite reclaims memory a load waits for,
+        // so it waits in line with requests until the compactor stops; other work runs only when
+        // a permit is free.
+        let permit = if kind == Kind::Rewrite {
+            tokio::runtime::Handle::current().block_on(async {
+                tokio::select! {
+                    permit = self.compute.acquire_slot() => permit,
+                    _ = stop.cancelled() => None,
+                }
+            })
+        } else {
+            self.compute.try_acquire_slot()
+        };
+        let Some(_permit) = permit else {
+            return true;
+        };
         let started = std::time::Instant::now();
         let overlap = Overlap {
             budget: Some(self.overlap.clone()),
             limit: self.config.overlap_pool(),
         };
         let prepared =
-            match ShardRegistry::prepare_compaction(&base, compaction, &overlap, threads()) {
+            match ShardRegistry::prepare_compaction(&base, compaction, &overlap, self.workers()) {
                 Ok(Some(prepared)) => prepared,
                 Ok(None) => return true,
                 Err(error) if error.refused() => {
@@ -213,11 +268,6 @@ impl Node {
     }
 }
 
-/// Threads a compaction runs on.
-fn threads() -> usize {
-    std::thread::available_parallelism().map_or(1, usize::from)
-}
-
 /// What a compaction does, for selection and telemetry.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -244,6 +294,8 @@ impl Kind {
 /// table cannot take its address.
 #[derive(Default)]
 struct Compactor {
+    /// Stops the compactor, also while a rewrite waits for a compute permit.
+    stop: CancellationToken,
     /// Each tenant's shard set and when it was first seen.
     seen: BTreeMap<TenantId, (Weak<Ordinals>, tokio::time::Instant)>,
     refused: BTreeMap<TenantId, Refused>,
@@ -292,7 +344,12 @@ const QUIET_COMPACTION: Duration = Duration::from_secs(5);
 const MERGE_FACTOR: usize = 8;
 /// The smallest segments of the lowest tier that holds `MERGE_FACTOR` of them, as many as a
 /// merge of them reserves at most `cap` bytes for, unless that set was refused.
-fn tiered_merge(index: &Superindex, cap: u64, refused: &Refused) -> Option<Vec<Segment>> {
+fn tiered_merge(
+    index: &Superindex,
+    threads: usize,
+    cap: u64,
+    refused: &Refused,
+) -> Option<Vec<Segment>> {
     let mut tiers: BTreeMap<u32, Vec<Segment>> = BTreeMap::new();
     for segment in index.segments() {
         let live = index.live_shards(segment).max(1);
@@ -308,7 +365,7 @@ fn tiered_merge(index: &Superindex, cap: u64, refused: &Refused) -> Option<Vec<S
             segments.sort_by_key(|s| s.merge_bytes());
             // The longest prefix that fits; a merge's reservation grows with its inputs.
             let fits =
-                |n: usize| index.merge_reservation_bytes(&segments[..n], threads(), cap) <= cap;
+                |n: usize| index.merge_reservation_bytes(&segments[..n], threads, cap) <= cap;
             let (mut lo, mut hi) = (0, segments.len());
             while lo < hi {
                 let mid = (lo + hi).div_ceil(2);

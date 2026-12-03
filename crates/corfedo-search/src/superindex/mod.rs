@@ -540,6 +540,61 @@ impl Overlap {
     }
 }
 
+/// The threads a merge runs on: the calling thread, which the caller provides, and up to
+/// `threads − 1` extra workers. Without permits every extra worker runs; with them, an extra
+/// worker runs only with a permit taken without waiting, and returns it between key ranges
+/// while `queued` reports that queries wait for compute.
+pub struct Workers {
+    threads: usize,
+    permits: Option<(Permits, Box<dyn Fn() -> bool + Send + Sync>)>,
+}
+
+/// Takes one compute permit without waiting, like a `PermitSource`; the permit is
+/// released when dropped.
+type Permits = Box<dyn Fn() -> Option<Box<dyn Send>> + Send + Sync>;
+
+impl Workers {
+    /// Up to `threads` threads, the extra ones with permits of `permits`.
+    pub fn with_permits(
+        threads: usize,
+        permits: Permits,
+        queued: Box<dyn Fn() -> bool + Send + Sync>,
+    ) -> Self {
+        Self {
+            threads: threads.max(1),
+            permits: Some((permits, queued)),
+        }
+    }
+
+    /// The most threads a merge runs on, which its scratch is sized for.
+    pub fn threads(&self) -> usize {
+        self.threads
+    }
+
+    /// A permit for one more extra worker; a unit permit without permits.
+    fn permit(&self) -> Option<Box<dyn Send>> {
+        match &self.permits {
+            Some((permits, _)) => permits(),
+            None => Some(Box::new(())),
+        }
+    }
+
+    /// Whether extra workers return their permits.
+    fn yields(&self) -> bool {
+        self.permits.as_ref().is_some_and(|(_, queued)| queued())
+    }
+}
+
+/// Up to `threads` threads, without permits.
+impl From<usize> for Workers {
+    fn from(threads: usize) -> Self {
+        Self {
+            threads: threads.max(1),
+            permits: None,
+        }
+    }
+}
+
 impl Superindex {
     pub fn insert(&mut self, id: ArtifactId, segment: Segment) -> Result<u32, MemoryError> {
         Ok(self.insert_all(vec![(id, segment)])?[0])
@@ -823,7 +878,7 @@ impl Superindex {
     }
 
     /// Merges `inputs`, segments of this superindex, into one segment over their live shards
-    /// on up to `threads` threads, or none when no shard is live. Its local ordinals follow the
+    /// on `workers`, or none when no shard is live. Its local ordinals follow the
     /// shards' global ordinals. The merge scratch is reserved in `overlap` before it is
     /// allocated; a sizing pass computes the exact encoded sizes; the overlap pool is reserved up
     /// to the larger of the scratch and new segment and the inputs' bytes, which the inputs take
@@ -835,14 +890,15 @@ impl Superindex {
         inputs: &[Segment],
         bound: u64,
         overlap: &Overlap,
-        threads: usize,
+        workers: impl Into<Workers>,
     ) -> Result<Option<Merged>, CompactionError> {
+        let workers = workers.into();
         let live: usize = inputs.iter().map(|s| self.live_shards(s)).sum();
         if live == 0 {
             return Ok(None);
         }
         let locals: usize = inputs.iter().map(|s| s.globals.as_slice().len()).sum();
-        let (plan, scratch) = self.merge_scratch(inputs, threads, overlap.limit);
+        let (plan, scratch) = self.merge_scratch(inputs, workers.threads(), overlap.limit);
         if scratch > overlap.limit {
             return Err(CompactionError::OverReserve);
         }
@@ -867,7 +923,7 @@ impl Superindex {
                     .map(|o| ordinals.binary_search(o).map_or(DEAD, |local| local as u32)),
             );
         }
-        let mut merger = Merger::new(plan, inputs, &remap, &offsets);
+        let mut merger = Merger::new(plan, &workers, inputs, &remap, &offsets);
         #[cfg(feature = "allocation-profile")]
         let started = std::time::Instant::now();
         let sizes: [PostingSizes; FAMILIES] = std::array::from_fn(|family| merger.measure(family));

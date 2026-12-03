@@ -7,7 +7,11 @@
 //! sorts them; a range of few segments, or one whose pairs exceed the buffer, is merged with a
 //! heap of the segments' next keys. All scratch is allocated before the first pass, so a merge
 //! never grows a buffer and its scratch is known before the new families are reserved.
-use super::{FAMILIES, FamilyRange, Segment};
+//!
+//! The calling thread merges every pass to its end. Each pass adds the extra workers its
+//! [`Workers`] grant permits for, and an extra worker returns its permit between ranges while
+//! queries wait for compute.
+use super::{FAMILIES, FamilyRange, Segment, Workers};
 use corfedo_shard::{
     PartMeasure, PartSizes, PartStart, PostingList, PostingSizes, SEGMENT_BLOCK_KEYS, plan_parts,
     write_parts,
@@ -125,6 +129,7 @@ impl Plan {
 /// The merge of `segments`. The new ordinal of local ordinal `l` of segment `i` is
 /// `remap[offsets[i] + l]`, `u32::MAX` for a shard the merge drops.
 pub(super) struct Merger<'a> {
+    workers: &'a Workers,
     segments: &'a [Segment],
     remap: &'a [u32],
     offsets: &'a [usize],
@@ -139,9 +144,10 @@ pub(super) struct Merger<'a> {
 }
 
 impl<'a> Merger<'a> {
-    /// Allocates the scratch of `plan`.
+    /// Allocates the scratch of `plan`, which runs on `workers`.
     pub(super) fn new(
         plan: Plan,
+        workers: &'a Workers,
         segments: &'a [Segment],
         remap: &'a [u32],
         offsets: &'a [usize],
@@ -154,6 +160,7 @@ impl<'a> Merger<'a> {
             list: Vec::with_capacity(plan.universe as usize),
         }));
         Self {
+            workers,
             segments,
             remap,
             offsets,
@@ -171,6 +178,7 @@ impl<'a> Merger<'a> {
     pub(super) fn measure(&mut self, family: usize) -> PostingSizes {
         self.split(family);
         let Self {
+            workers,
             segments,
             remap,
             offsets,
@@ -186,8 +194,10 @@ impl<'a> Merger<'a> {
         parts[family].clear();
         parts[family].resize(ranges[family].len(), PartSizes::default());
         let work = Mutex::new(ranges[family].iter().zip(parts[family].iter_mut()));
-        run(scratch, |scratch| {
-            while let Some((&(first, last), part)) = next(&work) {
+        run(scratch, workers, |scratch, stop| {
+            while !stop()
+                && let Some((&(first, last), part)) = next(&work)
+            {
                 let mut measure = PartMeasure::new(universe, SEGMENT_BLOCK_KEYS);
                 merge_range(segments, map, family, first, last, scratch, |key, list| {
                     measure.push(key, list.iter().copied())
@@ -201,6 +211,7 @@ impl<'a> Merger<'a> {
     /// Writes the merged `family`, which [`Self::measure`] sized as `sizes`.
     pub(super) fn write(&mut self, family: usize, sizes: PostingSizes) -> Box<[u8]> {
         let Self {
+            workers,
             segments,
             remap,
             offsets,
@@ -219,8 +230,10 @@ impl<'a> Merger<'a> {
             &starts[family],
             |encoders| {
                 let work = Mutex::new(ranges[family].iter().zip(encoders));
-                run(scratch, |scratch| {
-                    while let Some((&(first, last), mut encoder)) = next(&work) {
+                run(scratch, workers, |scratch, stop| {
+                    while !stop()
+                        && let Some((&(first, last), mut encoder)) = next(&work)
+                    {
                         merge_range(segments, map, family, first, last, scratch, |key, list| {
                             encoder.push(key, list.iter().copied())
                         });
@@ -277,20 +290,30 @@ fn next<T>(work: &Mutex<impl Iterator<Item = T>>) -> Option<T> {
     work.lock().expect("merge work").next()
 }
 
-/// Runs `work` once per scratch: on the calling thread for one, else on one thread each.
-fn run<'a, F>(scratch: &mut [Scratch<'a>], work: F)
+/// Runs `work` on the calling thread with the first scratch, and on an extra worker with each
+/// other scratch for which `workers` grant a permit. `work` takes ranges until its `stop`
+/// returns true or none remain; the calling thread never stops, so every range is taken.
+fn run<'a, F>(scratch: &mut [Scratch<'a>], workers: &Workers, work: F)
 where
-    F: Fn(&mut Scratch<'a>) + Sync,
+    F: Fn(&mut Scratch<'a>, &dyn Fn() -> bool) + Sync,
 {
-    match scratch {
-        [one] => work(one),
-        many => std::thread::scope(|scope| {
-            for scratch in many {
-                let work = &work;
-                scope.spawn(move || work(scratch));
-            }
-        }),
+    let (first, extra) = scratch.split_first_mut().expect("one thread's scratch");
+    if extra.is_empty() {
+        return work(first, &|| false);
     }
+    std::thread::scope(|scope| {
+        for scratch in extra {
+            let Some(permit) = workers.permit() else {
+                break;
+            };
+            let work = &work;
+            scope.spawn(move || {
+                let _permit = permit;
+                work(scratch, &|| workers.yields());
+            });
+        }
+        work(first, &|| false);
+    });
 }
 
 /// Each input's local ordinals mapped to the new segment's.

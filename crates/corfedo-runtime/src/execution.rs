@@ -133,6 +133,13 @@ impl Compute {
         self.slots.clone().try_acquire_owned().ok()
     }
 
+    /// Waits in line with requests for a compute slot, for background work that must progress
+    /// under load. None once the slots are closed by [`Self::join`].
+    pub async fn acquire_slot(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.slots.clone().acquire_owned().await.ok()
+    }
+
+    /// Requests running on a compute slot, and admitted requests waiting for one.
     pub fn activity(&self) -> (usize, usize) {
         let running = self.active.load(Ordering::Acquire);
         let admitted = self.capacity - self.admission.available_permits();
