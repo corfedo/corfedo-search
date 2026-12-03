@@ -417,6 +417,15 @@ impl<'a> ModuleTerms<'a> {
     /// prefixes, field masks, list counts and lengths, modules strictly ascending below the
     /// universe, frequencies and the exact tiling of body and arena. Returns its totals.
     pub fn validate(self) -> Result<ModuleTermSizes> {
+        self.validate_postings(|_, _, _| {})
+    }
+
+    /// [`Self::validate`], calling `each` with every posting's module, field and frequency as
+    /// it is checked.
+    fn validate_postings(
+        self,
+        mut each: impl FnMut(u32, ModuleField, u32),
+    ) -> Result<ModuleTermSizes> {
         ensure!(
             self.blocks.len() == self.block_count() as usize * BLOCK_HEADER,
             "module block table"
@@ -503,6 +512,7 @@ impl<'a> ModuleTerms<'a> {
                         ensure!(next < u64::from(self.universe), "module posting bounds");
                         module = Some(next as u32);
                         sizes.field_tokens[field.index()] += frequency;
+                        each(next as u32, field, frequency as u32);
                     }
                     if count == 1 {
                         sizes.posting_bytes += (p - at) as u64;
@@ -1392,7 +1402,15 @@ impl<'a> ModuleIndex<'a> {
             start = end;
         }
         ensure!(start == paths.len(), "module paths length");
-        let sizes = self.terms().validate()?;
+        // The term index's check sums the fields' lengths of the first modules as it goes.
+        let first = layout.module_count.min(NORM_CHECK_MODULES as u32);
+        let mut lengths: Vec<[u32; MODULE_FIELDS]> = vec![[0; MODULE_FIELDS]; first as usize];
+        let sizes = self.terms().validate_postings(|module, field, frequency| {
+            if let Some(length) = lengths.get_mut(module as usize) {
+                let length = &mut length[field.index()];
+                *length = length.saturating_add(frequency);
+            }
+        })?;
         ensure!(
             sizes.entries == layout.entry_count
                 && sizes.key_bytes == u64::from(layout.key_bytes)
@@ -1400,15 +1418,23 @@ impl<'a> ModuleIndex<'a> {
                 && sizes.field_tokens == layout.field_tokens,
             "module index totals"
         );
-        self.validate_norms()
+        self.check_norms(0, &lengths)?;
+        self.validate_norms(first, lengths)
     }
 
-    /// Sums the fields' lengths of up to [`NORM_CHECK_MODULES`] modules at a time over the
-    /// postings and checks each module's norms.
-    fn validate_norms(self) -> Result<()> {
+    /// Checks the norms of the modules from `first` on against their fields' `lengths`.
+    fn check_norms(self, first: u32, lengths: &[[u32; MODULE_FIELDS]]) -> Result<()> {
+        for (i, lengths) in lengths.iter().enumerate() {
+            let norms = self.norms(first + i as u32);
+            ensure!(lengths.map(field_norm_id) == norms, "module field norms");
+        }
+        Ok(())
+    }
+
+    /// Sums the fields' lengths of the modules from `first` on, up to [`NORM_CHECK_MODULES`] at
+    /// a time, over the postings in `lengths` and checks each module's norms.
+    fn validate_norms(self, mut first: u32, mut lengths: Vec<[u32; MODULE_FIELDS]>) -> Result<()> {
         let count = self.layout.module_count;
-        let mut lengths: Vec<[u32; MODULE_FIELDS]> = Vec::new();
-        let mut first = 0u32;
         while first < count {
             let end = count.min(first.saturating_add(NORM_CHECK_MODULES as u32));
             lengths.clear();
@@ -1420,17 +1446,18 @@ impl<'a> ModuleIndex<'a> {
                         continue;
                     };
                     for (module, frequency) in list.postings() {
-                        if (first..end).contains(&module) {
+                        // Postings ascend: the rest of the list is beyond the chunk.
+                        if module >= end {
+                            break;
+                        }
+                        if module >= first {
                             let length = &mut lengths[(module - first) as usize][field.index()];
                             *length = length.saturating_add(frequency);
                         }
                     }
                 }
             }
-            for (i, lengths) in lengths.iter().enumerate() {
-                let norms = self.norms(first + i as u32);
-                ensure!(lengths.map(field_norm_id) == norms, "module field norms");
-            }
+            self.check_norms(first, &lengths)?;
             first = end;
         }
         Ok(())

@@ -623,3 +623,27 @@ fn a_part_that_is_not_written_whole_fails_the_term_index() {
     });
     assert!(result.is_err());
 }
+
+#[test]
+fn admission_checks_the_norms_of_modules_beyond_the_first_chunk() {
+    let mut b =
+        ModuleIndexBuilder::new("acme/big", vec!["big".into()], vec!["acme".into()]).unwrap();
+    let count = 50_010u32;
+    for m in 0..count {
+        let frequency = 1 + m % 3;
+        b.push(
+            &format!("m{m:06}"),
+            0,
+            ModuleCategory::Source,
+            fields(&[("alpha", frequency), ("beta", 1)], &[], &[]),
+        )
+        .unwrap();
+    }
+    let bytes = b.finish().unwrap();
+    checked(&bytes).unwrap();
+    let records = 80 + "acme/big".len() + 1 + "big".len() + 1 + "acme".len();
+    for module in [0usize, 49_999, 50_000, count as usize - 1] {
+        let damaged = with(&bytes, |b| b[records + module * 11 + 7] += 1);
+        assert!(checked(&damaged).is_err(), "{module}");
+    }
+}
