@@ -1,5 +1,5 @@
 //! A merge reserves in the overlap pool at least what it allocates: the heap's peak during a
-//! merge stays within the pool's peak.
+//! merge, on one thread or several, stays within the pool's peak.
 mod common;
 use common::*;
 use corfedo_discovery::{index::DiscoverySnapshot, *};
@@ -33,12 +33,15 @@ unsafe impl GlobalAlloc for Counting {
     }
 }
 
-fn heap_and_pool_peaks(index: &DiscoverySnapshot) -> (u64, u64) {
+fn heap_and_pool_peaks(index: &DiscoverySnapshot, threads: usize) -> (u64, u64) {
     let pool = MemoryBudget::new(64 << 20);
     let overlap = Overlap::new(pool.clone(), 64 << 20);
     let baseline = LIVE.load(Relaxed);
     PEAK.store(baseline, Relaxed);
-    let merged = index.merge(index.segments(), &overlap).unwrap().unwrap();
+    let merged = index
+        .merge(index.segments(), &overlap, threads)
+        .unwrap()
+        .unwrap();
     let heap = (PEAK.load(Relaxed) - baseline) as u64;
     drop(merged);
     (heap, pool.usage().peak)
@@ -63,8 +66,38 @@ fn a_merge_allocates_within_its_reservation() {
             })
             .collect(),
     );
-    for index in [many, wide] {
-        let (heap, pool) = heap_and_pool_peaks(&index);
-        assert!(heap <= pool, "heap peak {heap} above the reserved {pool}");
+    // Many terms over few inputs, which split into many key ranges.
+    let terms = snapshot(
+        (1..=4)
+            .map(|i| {
+                let modules = (0..1_500)
+                    .map(|m| {
+                        let text = format!("alpha{m} beta{} gamma{}", m % 97, m * i % 389);
+                        module(i, &format!("src/m{m:04}"), &text, 0)
+                    })
+                    .collect();
+                repository(i, "acme/repo", 1, modules)
+            })
+            .collect(),
+    );
+    // Two inputs of many short lists, whose part encoders outweigh their postings.
+    let ranges = snapshot(
+        (1..=2)
+            .map(|i| {
+                let modules = (0..4_000)
+                    .map(|m| module(i, &format!("src/m{m:04}"), &format!("k{m}"), 0))
+                    .collect();
+                repository(i, "acme/repo", 1, modules)
+            })
+            .collect(),
+    );
+    for index in [many, wide, terms, ranges] {
+        for threads in [1, 4, 32] {
+            let (heap, pool) = heap_and_pool_peaks(&index, threads);
+            assert!(
+                heap <= pool,
+                "{threads} threads: heap peak {heap} above the reserved {pool}"
+            );
+        }
     }
 }

@@ -19,6 +19,7 @@ you start working in this repository.
 | `corfedo-storage` | Confined local storage and optional conditional S3 storage. |
 | `corfedo-indexer` | Shared inventory, bounded partitioned builds and `corfedo-index`. |
 | `corfedo-scoring` | Pure structural signals and stable lexicographic ranking. |
+| `corfedo-compaction` | What the segment merges of the superindex and the module index share: the overlap pool, the charge moves of a commit and the merge threads, which stop on request. |
 | `corfedo-search` | Coherent artifact snapshots, bounded matching, pagination and content APIs. |
 | `corfedo-discovery` | Per-tenant module indexes of the builds' module index segments, their merges, and the module ranking a search uses. |
 | `corfedo-runtime` | Validated settings, trusted clients, durable records and bounded compute. |

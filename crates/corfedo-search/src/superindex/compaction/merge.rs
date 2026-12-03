@@ -16,6 +16,7 @@ use crate::superindex::{
     FAMILIES,
     segment::{FamilyRange, Segment},
 };
+use corfedo_compaction::run;
 use corfedo_shard::{
     PartMeasure, PartSizes, PartStart, PostingList, PostingSizes, SEGMENT_BLOCK_KEYS, plan_parts,
     write_parts,
@@ -200,6 +201,7 @@ impl<'a> Merger<'a> {
         let work = Mutex::new(ranges[family].iter().zip(parts[family].iter_mut()));
         run(scratch, workers, |scratch, stop| {
             while !stop()
+                && !workers.stopped()
                 && let Some((&(first, last), part)) = next(&work)
             {
                 let mut measure = PartMeasure::new(universe, SEGMENT_BLOCK_KEYS);
@@ -292,32 +294,6 @@ impl<'a> Merger<'a> {
 
 fn next<T>(work: &Mutex<impl Iterator<Item = T>>) -> Option<T> {
     work.lock().expect("merge work").next()
-}
-
-/// Runs `work` on the calling thread with the first scratch, and on an extra worker with each
-/// other scratch for which `workers` grant a permit. `work` takes ranges until its `stop`
-/// returns true or none remain; the calling thread never stops, so every range is taken.
-fn run<'a, F>(scratch: &mut [Scratch<'a>], workers: &Workers, work: F)
-where
-    F: Fn(&mut Scratch<'a>, &dyn Fn() -> bool) + Sync,
-{
-    let (first, extra) = scratch.split_first_mut().expect("one thread's scratch");
-    if extra.is_empty() {
-        return work(first, &|| false);
-    }
-    std::thread::scope(|scope| {
-        for scratch in extra {
-            let Some(permit) = workers.permit() else {
-                break;
-            };
-            let work = &work;
-            scope.spawn(move || {
-                let _permit = permit;
-                work(scratch, &|| workers.yields());
-            });
-        }
-        work(first, &|| false);
-    });
 }
 
 /// Each input's local ordinals mapped to the new segment's.

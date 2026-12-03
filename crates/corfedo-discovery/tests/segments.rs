@@ -107,7 +107,7 @@ fn removed_builds_leave_the_ranking_and_a_rewrite_reclaims_them() {
         (2, 3)
     );
     let rewritten = removed
-        .merge(std::slice::from_ref(&segment), &Overlap::unlimited())
+        .merge(std::slice::from_ref(&segment), &Overlap::unlimited(), 1)
         .unwrap();
     let rewritten = removed
         .replacement(
@@ -170,18 +170,18 @@ fn a_merged_segment_stays_within_what_its_builds_declare() {
         declared
     );
     let merged = index
-        .merge(&inputs, &Overlap::unlimited())
+        .merge(&inputs, &Overlap::unlimited(), 1)
         .unwrap()
         .unwrap();
     let bytes = merged.segment().memory_charge_bytes();
     assert!(bytes <= declared, "{bytes} > {declared}");
-    assert!(index.merge_reservation_bytes(&inputs) >= bytes);
+    assert!(index.merge_reservation_bytes(&inputs, 1, u64::MAX) >= bytes);
     assert!(matches!(
-        index.merge(&inputs, &Overlap::limited(u64::MAX, bytes - 1)),
+        index.merge(&inputs, &Overlap::limited(u64::MAX, bytes - 1), 1),
         Err(CompactionError::OverCap)
     ));
     assert!(matches!(
-        index.merge(&inputs, &Overlap::limited(bytes, u64::MAX)),
+        index.merge(&inputs, &Overlap::limited(bytes, u64::MAX), 1),
         Err(CompactionError::OverReserve)
     ));
 }
@@ -216,7 +216,7 @@ fn a_commit_moves_the_charges_that_fund_the_new_segment() {
     assert_eq!(index.slack_bytes(), slack.as_ref().unwrap().bytes());
     let inputs = index.segments().to_vec();
     let merged = index
-        .merge(&inputs, &Overlap::new(pool.clone(), 1 << 29))
+        .merge(&inputs, &Overlap::new(pool.clone(), 1 << 29), 1)
         .unwrap();
     assert!(pool.usage().used > 0);
     let (next, slack) = index
@@ -246,23 +246,43 @@ fn a_stale_or_unaccounted_commit_is_refused() {
     let r = readers();
     let index = index_of(&[(1, r[2].clone()), (1, r[3].clone())]);
     let inputs = index.segments().to_vec();
-    let merged = index.merge(&inputs, &Overlap::unlimited()).unwrap();
+    let merged = index.merge(&inputs, &Overlap::unlimited(), 1).unwrap();
     let next = index
         .replacement(&inputs, merged.into_iter().collect(), None)
         .unwrap()
         .fund(None)
         .0;
-    let again = next.merge(next.segments(), &Overlap::unlimited()).unwrap();
+    let again = next
+        .merge(next.segments(), &Overlap::unlimited(), 1)
+        .unwrap();
     assert!(matches!(
         next.replacement(&inputs, again.into_iter().collect(), None),
         Err(Refusal::Stale)
     ));
     let pool = MemoryBudget::new(1 << 30);
     let charged = next
-        .merge(next.segments(), &Overlap::new(pool, 1 << 29))
+        .merge(next.segments(), &Overlap::new(pool, 1 << 29), 1)
         .unwrap();
     assert!(matches!(
         next.replacement(next.segments(), charged.into_iter().collect(), None),
         Err(Refusal::Unaccounted)
     ));
+}
+
+#[test]
+fn a_stopped_merge_ends_without_a_segment_and_holds_nothing() {
+    let r = readers();
+    let index = index_of(&[(1, r[1].clone()), (1, r[2].clone()), (1, r[3].clone())]);
+    let pool = MemoryBudget::new(1 << 30);
+    let overlap = Overlap::new(pool.clone(), 1 << 29);
+    let error = index
+        .merge(index.segments(), &overlap, Workers::from(4).until(|| true))
+        .unwrap_err();
+    assert_eq!(error, CompactionError::Stopped);
+    assert!(!error.refused());
+    assert_eq!(pool.usage().used, 0);
+    let merged = index
+        .merge(index.segments(), &overlap, Workers::from(4).until(|| false))
+        .unwrap();
+    assert!(merged.is_some());
 }

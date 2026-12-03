@@ -344,8 +344,3 @@ impl<'a> Iterator for FamilyRange<'a> {
 
 /// Bytes of a payload besides its keys: its owner.
 pub(super) const PAYLOAD_FIXED_BYTES: u64 = std::mem::size_of::<Payload>() as u64;
-
-/// Whether `charges` all belong to one budget.
-pub(super) fn one_budget(charges: &[&MemoryCharge]) -> bool {
-    charges.windows(2).all(|w| w[0].same_budget(w[1]))
-}

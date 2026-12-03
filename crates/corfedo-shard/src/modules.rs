@@ -48,7 +48,11 @@ use crate::{
     presence::{read_varint, strict_varint, varint_len},
 };
 use anyhow::{Context, Result, ensure};
-use std::{cmp::Ordering, collections::HashMap};
+use std::{
+    cmp::Ordering,
+    collections::HashMap,
+    sync::atomic::{self, AtomicUsize},
+};
 
 /// Evidence fields of a module.
 pub const MODULE_FIELDS: usize = 4;
@@ -343,7 +347,8 @@ impl<'a> ModuleTerms<'a> {
         self.term_count
     }
 
-    fn block_count(self) -> u32 {
+    /// The blocks of [`MODULE_BLOCK_KEYS`] terms.
+    pub fn block_count(self) -> u32 {
         self.term_count.div_ceil(MODULE_BLOCK_KEYS)
     }
 
@@ -354,7 +359,8 @@ impl<'a> ModuleTerms<'a> {
         Some((u32_at(header, 0) as usize, u32_at(header, 4) as usize))
     }
 
-    fn first_key(self, block: u32) -> Option<&'a [u8]> {
+    /// The first term of `block`, none when out of bounds.
+    pub fn first_key(self, block: u32) -> Option<&'a [u8]> {
         let (mut at, _) = self.block(block)?;
         let len = usize::try_from(read_varint(self.body, &mut at)?).ok()?;
         self.body.get(at..at.checked_add(len)?)
@@ -390,6 +396,20 @@ impl<'a> ModuleTerms<'a> {
     /// Every term with its lists, in term order.
     pub fn entries(self) -> ModuleEntries<'a> {
         ModuleEntries::new(self, 0)
+    }
+
+    /// Every term with its lists from the block that holds the terms from `term` on: its
+    /// first terms may precede `term`.
+    pub fn entries_from(self, term: &[u8]) -> ModuleEntries<'a> {
+        let (mut low, mut high) = (0, self.block_count());
+        while low < high {
+            let mid = low + (high - low) / 2;
+            match self.first_key(mid) {
+                Some(key) if key <= term => low = mid + 1,
+                _ => high = mid,
+            }
+        }
+        ModuleEntries::new(self, low.saturating_sub(1))
     }
 
     /// Checks every invariant of the term index: block offsets, varints, terms of 1 to
@@ -647,26 +667,270 @@ impl ModuleTermSizes {
     }
 }
 
-/// Two-pass encoder of a term index: a measuring pass computes [`ModuleTermSizes`]; a writing
-/// pass with the same terms fills buffers of exactly the measured sizes.
-pub struct ModuleTermEncoder {
-    writing: bool,
-    blocks: Vec<u8>,
-    body: Vec<u8>,
-    arena: Vec<u8>,
-    sizes: ModuleTermSizes,
-    previous: Vec<u8>,
+/// Where an encoder's bytes go: counted only, appended to an owned buffer, or written into a
+/// slice of exactly their length.
+enum Out<'a> {
+    Count,
+    Owned(Vec<u8>),
+    Slice(&'a mut [u8], usize),
 }
 
-impl ModuleTermEncoder {
+impl Out<'_> {
+    fn put(&mut self, bytes: &[u8]) {
+        match self {
+            Self::Count => {}
+            Self::Owned(out) => out.extend_from_slice(bytes),
+            Self::Slice(out, at) => {
+                out[*at..*at + bytes.len()].copy_from_slice(bytes);
+                *at += bytes.len();
+            }
+        }
+    }
+
+    fn varint(&mut self, value: u64) {
+        let mut bytes = [0u8; 10];
+        let mut len = 0;
+        let mut value = value;
+        while value >= 0x80 {
+            bytes[len] = value as u8 | 0x80;
+            value >>= 7;
+            len += 1;
+        }
+        bytes[len] = value as u8;
+        self.put(&bytes[..=len]);
+    }
+
+    fn written(&self) -> usize {
+        match self {
+            Self::Count => 0,
+            Self::Owned(out) => out.len(),
+            Self::Slice(_, at) => *at,
+        }
+    }
+}
+
+/// What a part of a term index, a run of consecutive terms measured on its own, measures: its
+/// sizes without its terms' keys, whose encoding depends on where the part starts, and what
+/// [`plan_module_parts`] needs to place it. A part's buffers are allocated with it, so measuring
+/// allocates nothing.
+pub struct ModuleTermPart {
+    /// The part's sizes; `body` leaves out the keys.
+    sizes: ModuleTermSizes,
+    first: Vec<u8>,
+    last: Vec<u8>,
+    /// Per class `k % 16` of the part's `k`th term after its first, the bytes of those terms'
+    /// keys as a block's first term and as a later term of a block.
+    full: [u64; MODULE_BLOCK_KEYS as usize],
+    shared: [u64; MODULE_BLOCK_KEYS as usize],
+}
+
+impl Default for ModuleTermPart {
+    fn default() -> Self {
+        Self {
+            sizes: ModuleTermSizes::default(),
+            first: Vec::with_capacity(MODULE_TERM_LIMIT),
+            last: Vec::with_capacity(MODULE_TERM_LIMIT),
+            full: [0; MODULE_BLOCK_KEYS as usize],
+            shared: [0; MODULE_BLOCK_KEYS as usize],
+        }
+    }
+}
+
+/// Heap bytes of a [`ModuleTermPart`] besides the part itself.
+pub const MODULE_TERM_PART_BYTES: u64 = 2 * MODULE_TERM_LIMIT as u64;
+
+/// Where a part of a term index starts: its first term's number and its body and arena offsets.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ModuleTermStart {
+    terms: u32,
+    body: u64,
+    arena: u64,
+    /// The part before it with terms, whose last term precedes its first.
+    previous: Option<usize>,
+}
+
+fn full_key_len(term: &[u8]) -> u64 {
+    (varint_len(term.len() as u64) + term.len()) as u64
+}
+
+fn shared_key_len(previous: &[u8], term: &[u8]) -> u64 {
+    let shared = common_prefix(previous, term);
+    (varint_len(shared as u64) + varint_len((term.len() - shared) as u64) + term.len() - shared)
+        as u64
+}
+
+/// Places `parts`, measured in term order, one after the other in one term index: fills
+/// `starts` with each part's start and returns the index's sizes. Fails when the parts' terms
+/// are not ascending across parts.
+pub fn plan_module_parts(
+    parts: &[ModuleTermPart],
+    starts: &mut Vec<ModuleTermStart>,
+) -> Result<ModuleTermSizes> {
+    starts.clear();
+    let mut total = ModuleTermSizes::default();
+    let mut previous: Option<usize> = None;
+    for (i, part) in parts.iter().enumerate() {
+        starts.push(ModuleTermStart {
+            terms: total.terms,
+            body: total.body,
+            arena: total.arena,
+            previous,
+        });
+        if part.sizes.terms == 0 {
+            continue;
+        }
+        let align = total.terms % MODULE_BLOCK_KEYS;
+        let mut keys = match previous {
+            Some(p) if align != 0 => {
+                ensure!(parts[p].last < part.first, "module term order");
+                shared_key_len(&parts[p].last, &part.first)
+            }
+            p => {
+                ensure!(
+                    p.is_none_or(|p| parts[p].last < part.first),
+                    "module term order"
+                );
+                full_key_len(&part.first)
+            }
+        };
+        // The part's kth term starts a block when (align + k) % 16 == 0.
+        let starting = ((MODULE_BLOCK_KEYS - align) % MODULE_BLOCK_KEYS) as usize;
+        for class in 0..MODULE_BLOCK_KEYS as usize {
+            keys += if class == starting {
+                part.full[class]
+            } else {
+                part.shared[class]
+            };
+        }
+        let s = &part.sizes;
+        total.terms = total.terms.checked_add(s.terms).context("module terms")?;
+        total.entries = total
+            .entries
+            .checked_add(s.entries)
+            .context("module lists")?;
+        total.body += s.body + keys;
+        total.arena += s.arena;
+        total.key_bytes += s.key_bytes;
+        total.posting_bytes += s.posting_bytes;
+        for (t, part) in total.field_tokens.iter_mut().zip(s.field_tokens) {
+            *t += part;
+        }
+        previous = Some(i);
+    }
+    Ok(total)
+}
+
+/// Writes a term index of `sizes` whose parts [`plan_module_parts`] placed at `starts`: `write`
+/// takes one encoder per part from its iterator, in order, each over its own slices of the
+/// index's block table, body and arena, and pushes each part's terms in order, on any threads.
+/// An encoder exists only from when it is taken until its part is finished. Returns the block
+/// table, body and arena; fails when a part was not written or its encoder did not fill its
+/// slices exactly.
+pub fn write_module_parts(
+    sizes: ModuleTermSizes,
+    parts: &[ModuleTermPart],
+    starts: &[ModuleTermStart],
+    write: impl FnOnce(&mut (dyn Iterator<Item = ModuleTermEncoder<'_>> + Send)),
+) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+    ensure!(
+        sizes.body <= u64::from(u32::MAX) && sizes.arena <= u64::from(u32::MAX),
+        "module term index offsets exceed u32"
+    );
+    let mut blocks = vec![0u8; sizes.block_bytes() as usize];
+    let mut body = vec![0u8; sizes.body as usize];
+    let mut arena = vec![0u8; sizes.arena as usize];
+    let filled = AtomicUsize::new(0);
+    {
+        let (mut b, mut d, mut a) = (&mut blocks[..], &mut body[..], &mut arena[..]);
+        let filled = &filled;
+        let mut encoders = starts.iter().enumerate().map(move |(i, start)| {
+            let next = starts.get(i + 1).copied().unwrap_or(ModuleTermStart {
+                terms: sizes.terms,
+                body: sizes.body,
+                arena: sizes.arena,
+                previous: None,
+            });
+            let headers = (next.terms.div_ceil(MODULE_BLOCK_KEYS)
+                - start.terms.div_ceil(MODULE_BLOCK_KEYS)) as usize
+                * BLOCK_HEADER;
+            let (own_b, rest_b) = std::mem::take(&mut b).split_at_mut(headers);
+            let (own_d, rest_d) =
+                std::mem::take(&mut d).split_at_mut((next.body - start.body) as usize);
+            let (own_a, rest_a) =
+                std::mem::take(&mut a).split_at_mut((next.arena - start.arena) as usize);
+            (b, d, a) = (rest_b, rest_d, rest_a);
+            let end = (own_b.len(), own_d.len(), own_a.len(), parts[i].sizes.terms);
+            let mut encoder = ModuleTermEncoder {
+                blocks: Out::Slice(own_b, 0),
+                body: Out::Slice(own_d, 0),
+                arena: Out::Slice(own_a, 0),
+                sizes: ModuleTermSizes::default(),
+                start: *start,
+                previous: Vec::with_capacity(MODULE_TERM_LIMIT),
+                part: Some(PartSlot::Write(end, filled)),
+            };
+            if let Some(p) = start.previous {
+                encoder.previous.extend_from_slice(&parts[p].last);
+            }
+            encoder
+        });
+        write(&mut encoders);
+    }
+    ensure!(
+        filled.into_inner() == starts.len(),
+        "module term index parts"
+    );
+    Ok((blocks, body, arena))
+}
+
+/// What a part's encoder must have written when it ends: its block table, body and arena bytes
+/// and its terms.
+type Filled = (usize, usize, usize, u32);
+
+/// A part encoder's role: measuring a part, or writing a part that counts itself in the parts
+/// filled when it ends with exactly its slices written.
+enum PartSlot<'a> {
+    Measure(&'a mut ModuleTermPart),
+    Write(Filled, &'a AtomicUsize),
+}
+
+/// Encoder of a term index or of a part of one. A measuring pass computes
+/// [`ModuleTermSizes`]; a writing pass with the same terms fills buffers of exactly the
+/// measured sizes. A part is measured with [`Self::measure_part`] and written by an encoder
+/// [`write_module_parts`] provides.
+pub struct ModuleTermEncoder<'a> {
+    blocks: Out<'a>,
+    body: Out<'a>,
+    arena: Out<'a>,
+    sizes: ModuleTermSizes,
+    start: ModuleTermStart,
+    previous: Vec<u8>,
+    part: Option<PartSlot<'a>>,
+}
+
+impl<'a> ModuleTermEncoder<'a> {
     pub fn measure() -> Self {
         Self {
-            writing: false,
-            blocks: Vec::new(),
-            body: Vec::new(),
-            arena: Vec::new(),
+            blocks: Out::Count,
+            body: Out::Count,
+            arena: Out::Count,
             sizes: ModuleTermSizes::default(),
+            start: ModuleTermStart::default(),
             previous: Vec::new(),
+            part: None,
+        }
+    }
+
+    /// A measuring pass of a part into `part`, which it resets.
+    pub fn measure_part(part: &'a mut ModuleTermPart) -> Self {
+        part.sizes = ModuleTermSizes::default();
+        part.first.clear();
+        part.last.clear();
+        part.full = [0; MODULE_BLOCK_KEYS as usize];
+        part.shared = [0; MODULE_BLOCK_KEYS as usize];
+        Self {
+            part: Some(PartSlot::Measure(part)),
+            ..Self::measure()
         }
     }
 
@@ -677,12 +941,13 @@ impl ModuleTermEncoder {
             "module term index offsets exceed u32"
         );
         Ok(Self {
-            writing: true,
-            blocks: Vec::with_capacity(sizes.block_bytes() as usize),
-            body: Vec::with_capacity(sizes.body as usize),
-            arena: Vec::with_capacity(sizes.arena as usize),
+            blocks: Out::Owned(Vec::with_capacity(sizes.block_bytes() as usize)),
+            body: Out::Owned(Vec::with_capacity(sizes.body as usize)),
+            arena: Out::Owned(Vec::with_capacity(sizes.arena as usize)),
             sizes: ModuleTermSizes::default(),
+            start: ModuleTermStart::default(),
             previous: Vec::with_capacity(MODULE_TERM_LIMIT),
+            part: None,
         })
     }
 
@@ -692,23 +957,17 @@ impl ModuleTermEncoder {
 
     fn body(&mut self, bytes: &[u8]) {
         self.sizes.body += bytes.len() as u64;
-        if self.writing {
-            self.body.extend_from_slice(bytes);
-        }
+        self.body.put(bytes);
     }
 
     fn body_varint(&mut self, value: u64) {
         self.sizes.body += varint_len(value) as u64;
-        if self.writing {
-            push_varint(&mut self.body, value);
-        }
+        self.body.varint(value);
     }
 
     fn arena_varint(&mut self, value: u64) {
         self.sizes.arena += varint_len(value) as u64;
-        if self.writing {
-            push_varint(&mut self.arena, value);
-        }
+        self.arena.varint(value);
     }
 
     /// Adds the next term, greater than the one before, with its lists by field: postings
@@ -719,17 +978,28 @@ impl ModuleTermEncoder {
             (1..=MODULE_TERM_LIMIT).contains(&term.len()) && std::str::from_utf8(term).is_ok(),
             "module term"
         );
+        let has_previous = self.sizes.terms > 0 || self.start.previous.is_some();
         ensure!(
-            self.sizes.terms == 0 || self.previous.as_slice() < term,
+            !has_previous || self.previous.as_slice() < term,
             "module term order"
         );
         ensure!(lists.iter().any(|l| !l.is_empty()), "module term lists");
-        if self.sizes.terms.is_multiple_of(MODULE_BLOCK_KEYS) {
-            let (body, arena) = (self.sizes.body as u32, self.sizes.arena as u32);
-            if self.writing {
-                self.blocks.extend_from_slice(&body.to_le_bytes());
-                self.blocks.extend_from_slice(&arena.to_le_bytes());
+        let index = self.start.terms + self.sizes.terms;
+        if let Some(PartSlot::Measure(part)) = &mut self.part {
+            // A measured part's keys are sized by where it starts.
+            let k = self.sizes.terms;
+            if k == 0 {
+                part.first.extend_from_slice(term);
+            } else {
+                let class = (k % MODULE_BLOCK_KEYS) as usize;
+                part.full[class] += full_key_len(term);
+                part.shared[class] += shared_key_len(&self.previous, term);
             }
+        } else if index.is_multiple_of(MODULE_BLOCK_KEYS) {
+            let body = (self.start.body + self.sizes.body) as u32;
+            let arena = (self.start.arena + self.sizes.arena) as u32;
+            self.blocks.put(&body.to_le_bytes());
+            self.blocks.put(&arena.to_le_bytes());
             self.body_varint(term.len() as u64);
             self.body(term);
         } else {
@@ -795,12 +1065,39 @@ impl ModuleTermEncoder {
         Ok(())
     }
 
+    /// Ends a part: a measured part takes its sizes and last term; a written part reports what
+    /// it filled to [`write_module_parts`].
+    pub fn finish_part(mut self) {
+        match self.part.take() {
+            Some(PartSlot::Measure(part)) => {
+                part.sizes = self.sizes;
+                part.last.clear();
+                part.last.extend_from_slice(&self.previous);
+            }
+            Some(PartSlot::Write(end, filled)) => {
+                let written = (
+                    self.blocks.written(),
+                    self.body.written(),
+                    self.arena.written(),
+                    self.sizes.terms,
+                );
+                if written == end {
+                    filled.fetch_add(1, atomic::Ordering::Relaxed);
+                }
+            }
+            None => {}
+        }
+    }
+
     /// The block table, body and arena of a writing pass, which must have pushed the terms of
     /// its measuring pass.
     pub fn finish(self) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
-        debug_assert!(self.writing, "a writing pass");
-        debug_assert_eq!(self.blocks.len() as u64, self.sizes.block_bytes());
-        (self.blocks, self.body, self.arena)
+        let take = |out: Out<'_>| match out {
+            Out::Owned(out) => out,
+            _ => unreachable!("a writing pass owns its buffers"),
+        };
+        debug_assert_eq!(self.blocks.written() as u64, self.sizes.block_bytes());
+        (take(self.blocks), take(self.body), take(self.arena))
     }
 }
 

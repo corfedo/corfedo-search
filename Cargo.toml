@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/corfedo-model", "crates/corfedo-query", "crates/corfedo-protocol", "crates/corfedo-telemetry", "crates/corfedo-tokenizer", "crates/corfedo-extract", "crates/corfedo-deps", "crates/corfedo-shard", "crates/corfedo-storage", "crates/corfedo-module-extract", "crates/corfedo-indexer", "crates/corfedo-scoring", "crates/corfedo-search", "crates/corfedo-discovery", "crates/corfedo-runtime", "crates/corfedo-host"]
+members = ["crates/corfedo-model", "crates/corfedo-query", "crates/corfedo-protocol", "crates/corfedo-telemetry", "crates/corfedo-tokenizer", "crates/corfedo-extract", "crates/corfedo-deps", "crates/corfedo-shard", "crates/corfedo-storage", "crates/corfedo-module-extract", "crates/corfedo-indexer", "crates/corfedo-scoring", "crates/corfedo-compaction", "crates/corfedo-search", "crates/corfedo-discovery", "crates/corfedo-runtime", "crates/corfedo-host"]
 exclude = ["ref"]
 
 [workspace.package]
@@ -23,6 +23,7 @@ url = "2"
 corfedo-scoring = { path = "crates/corfedo-scoring" }
 corfedo-search = { path = "crates/corfedo-search" }
 corfedo-discovery = { path = "crates/corfedo-discovery" }
+corfedo-compaction = { path = "crates/corfedo-compaction" }
 corfedo-tokenizer = { path = "crates/corfedo-tokenizer" }
 corfedo-extract = { path = "crates/corfedo-extract" }
 corfedo-deps = { path = "crates/corfedo-deps" }

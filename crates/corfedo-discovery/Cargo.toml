@@ -10,6 +10,7 @@ authors.workspace = true
 publish = false
 
 [dependencies]
+corfedo-compaction.workspace = true
 corfedo-model.workspace = true
 corfedo-shard.workspace = true
 corfedo-tokenizer.workspace = true

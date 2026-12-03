@@ -5,12 +5,13 @@
 //! memory, segments of removed shards and builds are rewritten. Both indexes follow one policy
 //! and draw on one overlap pool. Commits are ordered with reconciliation by the node state lock.
 use super::{Node, permit_source};
+use corfedo_compaction::{Overlap, Workers};
 use corfedo_discovery::{
     Segment as ModuleSegment, SegmentId as ModuleSegmentId, index::DiscoverySnapshot,
 };
 use corfedo_model::*;
 use corfedo_search::registry::{Committed, Compaction, ShardRegistry};
-use corfedo_search::superindex::{Overlap, Segment, SegmentId, Superindex, Workers};
+use corfedo_search::superindex::{Segment, SegmentId, Superindex};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, atomic::Ordering},
@@ -33,25 +34,25 @@ impl Node {
 
     /// A compaction's workers: the calling thread, which holds a compute permit, and extra
     /// workers with permits taken without waiting, which they return between key ranges while
-    /// requests wait for a slot.
-    fn workers(&self) -> Workers {
+    /// requests wait for a slot. The compaction stops when the compactor stops, and, unless it
+    /// is a reclaim, when a load waits for memory, so that the reclaim runs next.
+    fn workers(&self, stop: &CancellationToken, kind: Kind) -> Workers {
         let queued = self.compute.clone();
+        let (stop, reclaim) = (stop.clone(), self.reclaim.clone());
         Workers::with_permits(
             self.compaction_threads(),
             permit_source(&self.compute),
             Box::new(move || queued.activity().1 > 0),
         )
+        .until(move || {
+            stop.is_cancelled() || (kind != Kind::Reclaim && reclaim.load(Ordering::Acquire))
+        })
     }
 
     /// The overlap pool, of which a compaction may hold all, and the segment cap: half of it,
     /// so that any segment can be rewritten within the pool.
     fn overlap(&self) -> Overlap {
         Overlap::new(self.overlap.clone(), self.config.overlap_pool() / 2)
-    }
-
-    /// The overlap pool and segment cap of module index compactions, as [`Self::overlap`].
-    fn module_overlap(&self) -> corfedo_discovery::Overlap {
-        corfedo_discovery::Overlap::new(self.overlap.clone(), self.config.overlap_pool() / 2)
     }
 
     /// The tenant's module index, none for a tenant without search placements.
@@ -215,7 +216,7 @@ impl Node {
             );
             let fits = |inputs: &[ModuleSegment]| {
                 inputs.iter().map(|s| index.merge_bytes(s)).sum::<u64>() <= cap
-                    && index.merge_reservation_bytes(inputs) <= pool
+                    && index.merge_reservation_bytes(inputs, threads, pool) <= pool
             };
             let selected = select(&index, is_quiet, &fits, module_refused);
             drop(index);
@@ -303,24 +304,28 @@ impl Node {
         };
         let started = std::time::Instant::now();
         let overlap = self.overlap();
-        let prepared =
-            match ShardRegistry::prepare_compaction(&base, compaction, &overlap, self.workers()) {
-                Ok(Some(prepared)) => prepared,
-                Ok(None) => return false,
-                Err(error) if error.refused() => {
-                    tracing::info!(name: "corfedo_superindex_compaction_refused", %tenant,
+        let prepared = match ShardRegistry::prepare_compaction(
+            &base,
+            compaction,
+            &overlap,
+            self.workers(stop, kind),
+        ) {
+            Ok(Some(prepared)) => prepared,
+            Ok(None) => return false,
+            Err(error) if error.refused() => {
+                tracing::info!(name: "corfedo_superindex_compaction_refused", %tenant,
                     kind = kind.name(), segments_in, shards_in,
                     universe_in = index.ordinal_universe(),
                     segment_bytes_in = inputs.iter().map(|s| s.memory_charge_bytes()).sum::<u64>(),
                     error = %error, "superindex compaction refused; its inputs stay");
-                    refused.insert(index, &inputs);
-                    return false;
-                }
-                Err(error) => {
-                    tracing::debug!(%error, "superindex compaction admission deferred");
-                    return false;
-                }
-            };
+                refused.insert(index, &inputs);
+                return false;
+            }
+            Err(error) => {
+                tracing::debug!(%error, "superindex compaction admission deferred");
+                return false;
+            }
+        };
         let segments_out = prepared.outputs();
         let prepare_ms = started.elapsed().as_secs_f64() * 1000.0;
         // The node state lock orders the commit with reconciliation and installs.
@@ -372,7 +377,8 @@ impl Node {
     }
 
     /// Merges `inputs`, segments of the tenant's module index, into one segment on the calling
-    /// thread, which holds a compute permit, and commits it; a rewrite is a merge of one segment.
+    /// thread, which holds a compute permit, and the compaction's extra workers, and commits it;
+    /// a rewrite is a merge of one segment.
     /// Refused work is recorded in `refused`.
     fn run_module_compaction(
         &self,
@@ -407,7 +413,7 @@ impl Node {
                 error = %error, "module index compaction refused; its inputs stay");
             refused.insert(&index, &inputs);
         };
-        let outputs = match index.merge(&inputs, &self.module_overlap()) {
+        let outputs = match index.merge(&inputs, &self.overlap(), self.workers(stop, kind)) {
             Ok(merged) => merged.into_iter().collect(),
             Err(error) if error.refused() => return refuse(refused, &error),
             Err(error) => {

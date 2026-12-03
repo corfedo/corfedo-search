@@ -19,8 +19,7 @@ use std::{
     },
 };
 
-/// Takes one node compute permit without waiting. The permit is released when dropped.
-pub type PermitSource = Box<dyn Fn() -> Option<Box<dyn Send>> + Send + Sync>;
+pub use corfedo_compaction::PermitSource;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WorkerLimits {

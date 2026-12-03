@@ -142,7 +142,7 @@ pub fn snapshot(repositories: Vec<Repository>) -> DiscoverySnapshot {
 /// The index with all its segments merged into one, uncharged.
 pub fn compacted(index: &DiscoverySnapshot) -> DiscoverySnapshot {
     let inputs = index.segments().to_vec();
-    let merged = index.merge(&inputs, &Overlap::unlimited()).unwrap();
+    let merged = index.merge(&inputs, &Overlap::unlimited(), 4).unwrap();
     index
         .replacement(&inputs, merged.into_iter().collect(), None)
         .unwrap()

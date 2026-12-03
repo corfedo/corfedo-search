@@ -6,7 +6,7 @@ pub mod index;
 mod ranking;
 mod segment;
 mod types;
-pub use compaction::{CompactionError, Merged, Overlap, Refusal, Replacement};
+pub use compaction::{CompactionError, Merged, Overlap, Refusal, Replacement, Workers};
 pub use ranking::*;
 pub use segment::{Segment, SegmentId};
 pub use types::*;

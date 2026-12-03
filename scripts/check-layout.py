@@ -17,7 +17,7 @@ for path in protos:
     assert not re.search(r"\b(repo_id|job_id|run_id|epoch|repo_numeric_id)\b", text)
 project = ET.parse(ROOT / "dotnet/Corfedo.Engine.Protocol/Corfedo.Engine.Protocol.csproj")
 assert {Path(p.attrib["Include"]).stem for p in project.findall(".//Protobuf")} == expected
-for name in ("corfedo-model", "corfedo-query", "corfedo-tokenizer", "corfedo-extract", "corfedo-deps", "corfedo-module-extract", "corfedo-shard", "corfedo-storage", "corfedo-indexer", "corfedo-scoring", "corfedo-search", "corfedo-discovery"):
+for name in ("corfedo-model", "corfedo-query", "corfedo-tokenizer", "corfedo-extract", "corfedo-deps", "corfedo-module-extract", "corfedo-shard", "corfedo-storage", "corfedo-indexer", "corfedo-scoring", "corfedo-compaction", "corfedo-search", "corfedo-discovery"):
     manifest = tomllib.loads((ROOT / "crates" / name / "Cargo.toml").read_text())
     assert not any(re.search(r"prost|tonic|protocol|corfedo-(?:runtime|host)", dep) for dep in manifest["dependencies"])
 module_manifest = tomllib.loads((ROOT / "crates/corfedo-module-extract/Cargo.toml").read_text())

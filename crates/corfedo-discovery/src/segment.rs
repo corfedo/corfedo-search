@@ -233,8 +233,3 @@ impl Segment {
         }
     }
 }
-
-/// Whether `charges` all belong to one budget.
-pub(crate) fn one_budget(charges: &[&MemoryCharge]) -> bool {
-    charges.windows(2).all(|w| w[0].same_budget(w[1]))
-}

@@ -22,10 +22,10 @@ mod segment;
 
 pub(crate) use compaction::Refusal;
 pub use compaction::{CompactionError, Merged, Overlap, Workers};
+use corfedo_compaction::one_budget;
 pub(crate) use lookup::Family;
 pub use lookup::ShardSet;
 use segment::Globals;
-use segment::one_budget;
 pub use segment::{Segment, SegmentId};
 
 /// Content quadgrams, content tails, symbol-name trigrams and language keys.

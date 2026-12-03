@@ -15,6 +15,7 @@ s3 = ["corfedo-storage/s3", "corfedo-runtime/s3"]
 
 [dependencies]
 corfedo-runtime.workspace = true
+corfedo-compaction.workspace = true
 corfedo-model.workspace = true
 corfedo-protocol.workspace = true
 corfedo-storage.workspace = true

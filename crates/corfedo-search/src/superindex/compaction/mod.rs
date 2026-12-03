@@ -5,39 +5,16 @@ use super::{
     DEAD, FAMILIES, Ordinals, Superindex,
     segment::{Globals, PAYLOAD_FIXED_BYTES, Payload, Segment, SegmentId},
 };
-use crate::PermitSource;
-use corfedo_model::{ArtifactId, MemoryBudget, MemoryCharge, MemoryClass, MemoryError};
+use corfedo_compaction::Held;
+pub use corfedo_compaction::{CompactionError, Overlap, Workers};
+use corfedo_model::{ArtifactId, MemoryCharge, MemoryClass, MemoryError};
 use corfedo_shard::{PostingSizes, SEGMENT_BLOCK_KEYS};
 use std::{collections::BTreeMap, ops::Range, sync::Arc};
 
 mod funding;
 mod merge;
-pub(crate) use funding::Refusal;
+pub(crate) use corfedo_compaction::Refusal;
 use merge::Merger;
-
-/// Why a compaction was not prepared.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub enum CompactionError {
-    /// The new segment would be larger than what its live shards declare for their keys.
-    #[error("merged segment exceeds what its shards declare for their keys")]
-    OverBound,
-    /// The new segment would be larger than the segment cap.
-    #[error("merged segment exceeds the segment cap")]
-    OverCap,
-    /// The merge scratch, the new segments and the inputs they replace would exceed the overlap
-    /// pool's limit.
-    #[error("compaction exceeds the overlap pool")]
-    OverReserve,
-    #[error(transparent)]
-    Memory(#[from] MemoryError),
-}
-
-impl CompactionError {
-    /// Whether the same work would be refused again: only memory other owners hold passes.
-    pub fn refused(self) -> bool {
-        !matches!(self, Self::Memory(MemoryError::Busy))
-    }
-}
 
 /// A segment a compaction prepared: its payload and the global ordinals of its shards in the
 /// superindex it was prepared from, whose ordinal table it keeps, so that
@@ -54,189 +31,6 @@ pub struct Merged {
 impl Merged {
     pub fn segment(&self) -> &Segment {
         &self.segment
-    }
-}
-
-/// The overlap pool a compaction reserves its scratch and new segments in, the most it holds
-/// there at once, and the largest segment it builds. Without a budget nothing is charged.
-#[derive(Clone, Debug)]
-pub struct Overlap {
-    budget: Option<MemoryBudget>,
-    limit: u64,
-    cap: u64,
-}
-
-impl Overlap {
-    /// The pool `budget`, of which a compaction may hold all, with segments of up to `cap` bytes.
-    pub fn new(budget: MemoryBudget, cap: u64) -> Self {
-        Self {
-            limit: budget.usage().capacity,
-            budget: Some(budget),
-            cap,
-        }
-    }
-
-    /// Nothing charged; a compaction holds at most `limit` bytes and builds segments of up to
-    /// `cap` bytes.
-    pub fn limited(limit: u64, cap: u64) -> Self {
-        Self {
-            budget: None,
-            limit,
-            cap,
-        }
-    }
-
-    /// Nothing charged, without limit or cap.
-    pub fn unlimited() -> Self {
-        Self::limited(u64::MAX, u64::MAX)
-    }
-
-    /// The most bytes a compaction holds in the pool at once.
-    pub fn limit(&self) -> u64 {
-        self.limit
-    }
-
-    /// The largest segment a compaction builds.
-    pub fn cap(&self) -> u64 {
-        self.cap
-    }
-
-    fn reserve(&self, bytes: u64, class: MemoryClass) -> Result<Option<MemoryCharge>, MemoryError> {
-        self.budget
-            .as_ref()
-            .map(|b| b.reserve(bytes, class))
-            .transpose()
-    }
-}
-
-/// The threads a merge runs on: the calling thread, which the caller provides, and up to
-/// `threads − 1` extra workers. Without permits every extra worker runs; with them, an extra
-/// worker runs only with a permit taken without waiting, and returns it between key ranges
-/// while `queued` reports that queries wait for compute.
-pub struct Workers {
-    threads: usize,
-    permits: Option<(PermitSource, Queued)>,
-}
-
-/// Whether queries wait for compute.
-type Queued = Box<dyn Fn() -> bool + Send + Sync>;
-
-impl Workers {
-    /// Up to `threads` threads, the extra ones with permits of `permits`.
-    pub fn with_permits(threads: usize, permits: PermitSource, queued: Queued) -> Self {
-        Self {
-            threads: threads.max(1),
-            permits: Some((permits, queued)),
-        }
-    }
-
-    /// The most threads a merge runs on, which its scratch is sized for.
-    pub fn threads(&self) -> usize {
-        self.threads
-    }
-
-    /// A permit for one more extra worker; a unit permit without permits.
-    fn permit(&self) -> Option<Box<dyn Send>> {
-        match &self.permits {
-            Some((permits, _)) => permits(),
-            None => Some(Box::new(())),
-        }
-    }
-
-    /// Whether extra workers return their permits.
-    fn yields(&self) -> bool {
-        self.permits.as_ref().is_some_and(|(_, queued)| queued())
-    }
-}
-
-/// Up to `threads` threads, without permits.
-impl From<usize> for Workers {
-    fn from(threads: usize) -> Self {
-        Self {
-            threads: threads.max(1),
-            permits: None,
-        }
-    }
-}
-
-/// What a compaction holds in the overlap pool across its parts: the larger of what it has
-/// allocated, its new segments and the scratch of the part it builds, and the inputs' bytes,
-/// which the inputs take in the pool once replaced. The new segments are charged their bytes;
-/// the spare charge holds the rest.
-struct Held<'a> {
-    overlap: &'a Overlap,
-    /// The inputs' bytes.
-    inputs: u64,
-    /// The new segments' bytes.
-    built: u64,
-    /// The bytes held.
-    bytes: u64,
-    spare: Option<MemoryCharge>,
-}
-
-impl<'a> Held<'a> {
-    fn new(overlap: &'a Overlap, inputs: u64) -> Self {
-        Self {
-            overlap,
-            inputs,
-            built: 0,
-            bytes: 0,
-            spare: None,
-        }
-    }
-
-    /// Holds at least `bytes`: `OverReserve` above the overlap limit, or the pool's refusal.
-    fn grow(&mut self, bytes: u64) -> Result<(), CompactionError> {
-        if bytes <= self.bytes {
-            return Ok(());
-        }
-        if bytes > self.overlap.limit {
-            return Err(CompactionError::OverReserve);
-        }
-        if let Some(charge) = self
-            .overlap
-            .reserve(bytes - self.bytes, MemoryClass::Loading)?
-        {
-            match &mut self.spare {
-                Some(spare) => spare.absorb(charge)?,
-                None => self.spare = Some(charge),
-            }
-        }
-        self.bytes = bytes;
-        Ok(())
-    }
-
-    /// Charges a new segment of `bytes`, which the held bytes cover, from the spare.
-    fn build(&mut self, bytes: u64) -> Result<Option<MemoryCharge>, MemoryError> {
-        self.built += bytes;
-        self.spare
-            .as_mut()
-            .map(|spare| spare.split(bytes, MemoryClass::Superindex))
-            .transpose()
-    }
-
-    /// Releases what no part uses: holds the larger of the new segments and the inputs' bytes
-    /// once a segment is built, and nothing before.
-    fn settle(&mut self) -> Result<(), MemoryError> {
-        let bytes = if self.built == 0 {
-            0
-        } else {
-            self.built.max(self.inputs)
-        };
-        if bytes < self.bytes {
-            if let Some(spare) = &mut self.spare {
-                spare.shrink(spare.bytes() - (self.bytes - bytes))?;
-            }
-            self.bytes = bytes;
-        }
-        Ok(())
-    }
-
-    /// Attaches the spare to the first new segment; without one the spare is released.
-    fn attach(self, outputs: &mut [Merged]) {
-        if let Some(first) = outputs.first_mut() {
-            first.spare = self.spare;
-        }
     }
 }
 
@@ -258,13 +52,14 @@ impl Superindex {
     ) -> Result<Option<Merged>, CompactionError> {
         let mut held = Held::new(
             overlap,
+            MemoryClass::Superindex,
             inputs.iter().map(Segment::memory_charge_bytes).sum(),
         );
         let mut merged: Vec<Merged> = self
             .merge_part(inputs, ALL, bound, &workers.into(), &mut held)?
             .into_iter()
             .collect();
-        held.attach(&mut merged);
+        attach(held, &mut merged);
         Ok(merged.pop())
     }
 
@@ -278,7 +73,7 @@ impl Superindex {
         workers: &Workers,
         held: &mut Held<'_>,
     ) -> Result<Option<Merged>, CompactionError> {
-        let overlap = held.overlap;
+        let overlap = held.overlap();
         let selected = |o: &u32| self.is_live(*o) && part.contains(o);
         let live = inputs
             .iter()
@@ -289,11 +84,11 @@ impl Superindex {
             return Ok(None);
         }
         let locals: usize = inputs.iter().map(|s| s.globals.as_slice().len()).sum();
-        let room = overlap.limit.saturating_sub(held.built);
+        let room = overlap.limit().saturating_sub(held.built());
         let (plan, scratch) = self.merge_scratch(inputs, live, workers.threads(), room);
         // The payload's `Arc` counts are allocated with it and charged with the scratch.
         let scratch = scratch + ARC_COUNTS;
-        held.grow(held.built + scratch)?;
+        held.grow(held.built() + scratch)?;
         let mut ordinals: Vec<u32> = Vec::with_capacity(live);
         ordinals.extend(
             inputs
@@ -317,7 +112,14 @@ impl Superindex {
         let mut merger = Merger::new(plan, workers, inputs, &remap, &offsets);
         #[cfg(feature = "allocation-profile")]
         let started = std::time::Instant::now();
-        let sizes: [PostingSizes; FAMILIES] = std::array::from_fn(|family| merger.measure(family));
+        let mut sizes = [PostingSizes::default(); FAMILIES];
+        for (family, sizes) in sizes.iter_mut().enumerate() {
+            *sizes = merger.measure(family);
+            // A measure that stopped sized only some ranges.
+            if workers.stopped() {
+                return Err(CompactionError::Stopped);
+            }
+        }
         #[cfg(feature = "allocation-profile")]
         crate::measurements::update(|c| {
             c.compaction_sizing_ns += started.elapsed().as_nanos() as u64
@@ -332,16 +134,22 @@ impl Superindex {
         if payload_bytes > bound {
             return Err(CompactionError::OverBound);
         }
-        if payload_bytes > overlap.cap {
+        if payload_bytes > overlap.cap() {
             return Err(CompactionError::OverCap);
         }
         // Until the scratch is released the compaction holds it beside the new segments, then
         // the larger of the new segments and the inputs' bytes.
-        held.grow((held.built + scratch + payload_bytes).max(held.inputs))?;
+        held.grow((held.built() + scratch + payload_bytes).max(held.inputs()))?;
         #[cfg(feature = "allocation-profile")]
         let started = std::time::Instant::now();
-        let families: [Box<[u8]>; FAMILIES] =
-            std::array::from_fn(|family| merger.write(family, sizes[family]));
+        let mut families = Vec::with_capacity(FAMILIES);
+        for (family, sizes) in sizes.iter().enumerate() {
+            if workers.stopped() {
+                return Err(CompactionError::Stopped);
+            }
+            families.push(merger.write(family, *sizes));
+        }
+        let families: [Box<[u8]>; FAMILIES] = families.try_into().expect("every family");
         #[cfg(feature = "allocation-profile")]
         crate::measurements::update(|c| {
             c.compaction_writing_ns += started.elapsed().as_nanos() as u64
@@ -416,9 +224,13 @@ impl Superindex {
         live.sort_unstable();
         let mut outputs = vec![];
         let inputs = std::slice::from_ref(segment);
-        let mut held = Held::new(overlap, segment.memory_charge_bytes());
+        let mut held = Held::new(
+            overlap,
+            MemoryClass::Superindex,
+            segment.memory_charge_bytes(),
+        );
         self.rewrite_part(inputs, &live, &workers.into(), &mut held, &mut outputs)?;
-        held.attach(&mut outputs);
+        attach(held, &mut outputs);
         Ok(outputs)
     }
 
@@ -545,6 +357,13 @@ struct Replaced {
     /// Every new segment's payload, also those left out without live shards.
     payloads: Vec<Arc<Payload>>,
     spares: Vec<MemoryCharge>,
+}
+
+/// Attaches the compaction's spare to its first new segment; without one the spare is released.
+fn attach(held: Held<'_>, outputs: &mut [Merged]) {
+    if let Some(first) = outputs.first_mut() {
+        first.spare = held.into_spare();
+    }
 }
 
 /// Every global ordinal.

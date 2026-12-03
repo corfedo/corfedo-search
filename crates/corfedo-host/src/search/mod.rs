@@ -149,7 +149,7 @@ pub struct Node {
     notify: tokio::sync::Notify,
     /// Set when a load waits for memory; the compactor then rewrites segments that hold removed
     /// shards or builds.
-    reclaim: AtomicBool,
+    reclaim: Arc<AtomicBool>,
     compaction: tokio::sync::Notify,
     changes: tokio::sync::watch::Sender<u64>,
     running: AtomicUsize,
@@ -229,7 +229,7 @@ impl Node {
                 modules: BTreeMap::new(),
             })),
             notify: tokio::sync::Notify::new(),
-            reclaim: AtomicBool::new(false),
+            reclaim: Arc::new(AtomicBool::new(false)),
             compaction: tokio::sync::Notify::new(),
             changes: tokio::sync::watch::channel(0).0,
             running: AtomicUsize::new(0),

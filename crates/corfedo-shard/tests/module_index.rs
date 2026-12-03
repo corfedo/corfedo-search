@@ -501,3 +501,125 @@ fn an_index_in_another_partition_is_rejected() {
         assert!(verify_artifact_semantics(&changed).is_err());
     }
 }
+
+/// A term with its lists by field.
+type TermLists = (Vec<u8>, [Vec<(u32, u32)>; MODULE_FIELDS]);
+
+/// Terms with lists over `universe` modules, in term order, some sharing long prefixes.
+fn term_lists(count: usize, universe: u32) -> Vec<TermLists> {
+    let mut seed = 0x9e37_79b9_u64;
+    let mut next = |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    let mut terms: Vec<Vec<u8>> = (0..count)
+        .map(|i| {
+            let stem = ["alpha", "alphabet", "beta", "betamax", "gamma"][i % 5];
+            format!("{stem}{:0width$}", next(100_000), width = 1 + (i % 6)).into_bytes()
+        })
+        .collect();
+    terms.sort();
+    terms.dedup();
+    terms
+        .into_iter()
+        .map(|term| {
+            let lists = std::array::from_fn(|field| {
+                if next(3) == 0 && field != 0 {
+                    return vec![];
+                }
+                let mut modules: Vec<u32> = (0..1 + next(6))
+                    .map(|_| next(u64::from(universe)) as u32)
+                    .collect();
+                modules.sort_unstable();
+                modules.dedup();
+                modules
+                    .into_iter()
+                    .map(|m| (m, if field == 1 { 1 } else { 1 + next(4) as u32 }))
+                    .collect()
+            });
+            (term, lists)
+        })
+        .collect()
+}
+
+#[test]
+fn a_term_index_written_in_parts_equals_the_one_written_whole() {
+    let terms = term_lists(700, 5000);
+    let push = |encoder: &mut ModuleTermEncoder<'_>, range: std::ops::Range<usize>| {
+        for (term, lists) in &terms[range] {
+            encoder
+                .push(term, std::array::from_fn(|f| lists[f].as_slice()))
+                .unwrap();
+        }
+    };
+    let mut measure = ModuleTermEncoder::measure();
+    push(&mut measure, 0..terms.len());
+    let sizes = measure.sizes();
+    let mut write = ModuleTermEncoder::write(sizes).unwrap();
+    push(&mut write, 0..terms.len());
+    let whole = write.finish();
+    // Splits at every alignment within a block, empty parts and a single part.
+    for cuts in [
+        vec![],
+        vec![1],
+        vec![16],
+        vec![15, 16, 17],
+        vec![3, 3, 40, 41, 300, 699],
+        (1..terms.len()).step_by(37).collect(),
+    ] {
+        let mut bounds = vec![0];
+        bounds.extend(cuts.iter().copied());
+        bounds.push(terms.len());
+        let ranges: Vec<_> = bounds.windows(2).map(|w| w[0]..w[1]).collect();
+        let mut parts: Vec<ModuleTermPart> =
+            ranges.iter().map(|_| ModuleTermPart::default()).collect();
+        for (part, range) in parts.iter_mut().zip(&ranges) {
+            let mut encoder = ModuleTermEncoder::measure_part(part);
+            push(&mut encoder, range.clone());
+            encoder.finish_part();
+        }
+        let mut starts = vec![];
+        let planned = plan_module_parts(&parts, &mut starts).unwrap();
+        assert_eq!(planned, sizes, "{cuts:?}");
+        let written = write_module_parts(planned, &parts, &starts, |encoders| {
+            // Parts are written in reverse order to show that order does not matter.
+            let mut encoders: Vec<_> = encoders.zip(&ranges).collect();
+            encoders.reverse();
+            for (mut encoder, range) in encoders {
+                push(&mut encoder, range.clone());
+                encoder.finish_part();
+            }
+        })
+        .unwrap();
+        assert_eq!(written, whole, "{cuts:?}");
+    }
+}
+
+#[test]
+fn a_part_that_is_not_written_whole_fails_the_term_index() {
+    let terms = term_lists(40, 100);
+    let mut parts = vec![ModuleTermPart::default(), ModuleTermPart::default()];
+    for (part, range) in parts.iter_mut().zip([0..20, 20..terms.len()]) {
+        let mut encoder = ModuleTermEncoder::measure_part(part);
+        for (term, lists) in &terms[range] {
+            encoder
+                .push(term, std::array::from_fn(|f| lists[f].as_slice()))
+                .unwrap();
+        }
+        encoder.finish_part();
+    }
+    let mut starts = vec![];
+    let sizes = plan_module_parts(&parts, &mut starts).unwrap();
+    let result = write_module_parts(sizes, &parts, &starts, |encoders| {
+        let mut first = encoders.next().unwrap();
+        for (term, lists) in &terms[0..10] {
+            first
+                .push(term, std::array::from_fn(|f| lists[f].as_slice()))
+                .unwrap();
+        }
+        first.finish_part();
+    });
+    assert!(result.is_err());
+}

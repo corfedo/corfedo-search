@@ -801,6 +801,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b"
 
 [[package]]
+name = "corfedo-compaction"
+version = "0.0.2"
+dependencies = [
+ "corfedo-model",
+ "thiserror",
+]
+
+[[package]]
 name = "corfedo-deps"
 version = "0.0.2"
 dependencies = [
@@ -822,6 +830,7 @@ dependencies = [
 name = "corfedo-discovery"
 version = "0.0.2"
 dependencies = [
+ "corfedo-compaction",
  "corfedo-model",
  "corfedo-module-extract",
  "corfedo-shard",
@@ -877,6 +886,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "clap",
+ "corfedo-compaction",
  "corfedo-discovery",
  "corfedo-indexer",
  "corfedo-model",
@@ -1036,6 +1046,7 @@ dependencies = [
 name = "corfedo-search"
 version = "0.0.2"
 dependencies = [
+ "corfedo-compaction",
  "corfedo-discovery",
  "corfedo-extract",
  "corfedo-model",

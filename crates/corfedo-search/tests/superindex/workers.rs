@@ -89,3 +89,37 @@ fn extra_workers_need_permits_and_return_them_while_queries_wait() {
     assert_eq!(consulted.load(Ordering::Acquire), joined);
     assert_eq!(permits.held.load(Ordering::Acquire), 0);
 }
+
+#[test]
+fn a_stopped_merge_ends_without_a_segment_and_holds_nothing() {
+    let index = index();
+    let pool = corfedo_model::MemoryBudget::new(1 << 30);
+    let overlap = Overlap::new(pool.clone(), u64::MAX);
+    let error = index
+        .merge(
+            index.segments(),
+            u64::MAX,
+            &overlap,
+            Workers::from(2).until(|| true),
+        )
+        .unwrap_err();
+    assert_eq!(error, corfedo_search::superindex::CompactionError::Stopped);
+    assert!(!error.refused());
+    assert_eq!(pool.usage().used, 0);
+    // A merge that stops after its first measured family ends the same way.
+    let calls = Arc::new(AtomicUsize::new(0));
+    let stop = {
+        let calls = calls.clone();
+        move || calls.fetch_add(1, Ordering::AcqRel) > 0
+    };
+    let error = index
+        .merge(
+            index.segments(),
+            u64::MAX,
+            &overlap,
+            Workers::from(1).until(stop),
+        )
+        .unwrap_err();
+    assert_eq!(error, corfedo_search::superindex::CompactionError::Stopped);
+    assert_eq!(pool.usage().used, 0);
+}

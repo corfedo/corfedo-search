@@ -13,6 +13,7 @@ publish = false
 [dependencies]
 memchr = "=2.8.3"
 rayon-core = "=1.13.0"
+corfedo-compaction.workspace = true
 corfedo-model.workspace = true
 corfedo-query.workspace = true
 corfedo-shard.workspace = true

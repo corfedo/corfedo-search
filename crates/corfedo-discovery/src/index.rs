@@ -9,9 +9,10 @@
 //! payload is charged its bytes and the shares of its loaded builds beyond them are the
 //! tenant's slack, which funds the segments compactions build.
 use crate::{
-    segment::{BuildKey, Part, Segment, SegmentId, one_budget},
+    segment::{BuildKey, Part, Segment, SegmentId},
     *,
 };
+use corfedo_compaction::one_budget;
 use corfedo_model::*;
 use corfedo_shard::ShardReader;
 use std::{
