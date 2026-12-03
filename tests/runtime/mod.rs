@@ -700,6 +700,9 @@ pub struct FakePlatform {
     pub events: mpsc::UnboundedSender<Event>,
     pub renew_decision: Arc<AtomicI32>,
     pub renew_delay_ms: Arc<std::sync::atomic::AtomicU64>,
+    /// While set, a renewal is answered only after a permit of `renewal_gate`.
+    pub block_renewal: Arc<AtomicBool>,
+    pub renewal_gate: Arc<Semaphore>,
     pub renew_expiry: Arc<Mutex<Option<prost_types::Timestamp>>>,
     pub lifecycle_decision: Arc<AtomicI32>,
     /// The decision that answers a stop announcement.
@@ -761,6 +764,8 @@ impl FakePlatform {
             events: tx,
             renew_decision: Arc::new(AtomicI32::new(p::LeaseDecision::Accepted as i32)),
             renew_delay_ms: Default::default(),
+            block_renewal: Default::default(),
+            renewal_gate: Arc::new(Semaphore::new(0)),
             renew_expiry: Default::default(),
             lifecycle_decision: Arc::new(AtomicI32::new(p::LifecycleDecision::Accepted as i32)),
             stop_decision: Arc::new(AtomicI32::new(p::LifecycleDecision::Accepted as i32)),
@@ -1169,6 +1174,9 @@ impl p::build_coordinator_server::BuildCoordinator for FakePlatform {
         let authority = r.into_inner().authority.unwrap();
         self.node(&authority.node)?;
         self.events.send(Event::Renew(authority)).unwrap();
+        if self.block_renewal.load(Ordering::SeqCst) {
+            self.renewal_gate.acquire().await.unwrap().forget();
+        }
         tokio::time::sleep(Duration::from_millis(
             self.renew_delay_ms.load(Ordering::SeqCst),
         ))

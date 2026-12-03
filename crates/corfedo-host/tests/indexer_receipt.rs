@@ -144,6 +144,8 @@ async fn lost_receipt_ack_then_renewal_fence_preserves_exact_report_until_receip
         .unwrap();
     assert!(outbox.recover().unwrap().is_empty());
     assert_eq!(fake.accepted.lock().unwrap().len(), 1);
+    // The fenced renewal ended the attempt, but its report was received: no build failed.
+    assert_eq!(indexer.finished_builds(), (0, 0));
     server_stop.cancel();
     server.await.unwrap();
 }
@@ -322,6 +324,78 @@ async fn renewal_response_past_known_expiry_cannot_revive_reporting_authority() 
         .unwrap()
         .unwrap();
     assert!(outbox.recover().unwrap().is_empty());
+    server_stop.cancel();
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_renewal_in_flight_when_execution_ends_extends_the_reporting_lease() {
+    let root = tempfile::tempdir().unwrap();
+    let (fake, endpoint, mut events, server_stop, server) = FakePlatform::spawn().await;
+    let (url, exact, _) = git_fixture(root.path());
+    let mut config = indexer_config(root.path());
+    config.common.platform_endpoint = endpoint;
+    config.common.rpc_timeout_ms = 10_000;
+    config.common.shutdown_ms = 5_000;
+    config.slots = 1;
+    fake.block_renewal.store(true, Ordering::SeqCst);
+    fake.block_completion.store(true, Ordering::SeqCst);
+    let lease = Duration::from_secs(3);
+    let started = tokio::time::Instant::now();
+    let mut assigned = assignment(url, &exact, 96);
+    assigned.lease.as_mut().unwrap().expires_at = Some(expiry(lease.as_secs()));
+    fake.assignments.lock().unwrap().push_back(assigned);
+    let storage = Arc::new(LocalFs::new("local", &root.path().join("objects")).unwrap());
+    let indexer = Indexer::open(
+        config.clone(),
+        support::platform(
+            &config.common,
+            corfedo_runtime::identity::EngineRole::Indexer,
+        ),
+        BTreeMap::from([("local".into(), storage as Arc<dyn ArtifactStorage>)]),
+    )
+    .unwrap();
+    let task = tokio::spawn(indexer.clone().run(CancellationToken::new()));
+    // The first renewal is held while the build executes and reports.
+    let first = event(&mut events, |e| {
+        matches!(e, Event::Renew(_) | Event::Complete(_))
+    })
+    .await;
+    assert!(
+        matches!(first, Event::Renew(_)),
+        "renewal before the report"
+    );
+    event(&mut events, |e| matches!(e, Event::Complete(_))).await;
+    // Execution has ended; the renewal in flight is kept rather than sent again.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    while let Ok(event) = events.try_recv() {
+        assert!(!matches!(event, Event::Renew(_)), "renewal sent again");
+    }
+    assert!(
+        started.elapsed() < lease,
+        "the lease ran out before the renewal was answered"
+    );
+    fake.block_renewal.store(false, Ordering::SeqCst);
+    fake.renewal_gate.add_permits(1);
+    // Its acknowledgment carries the report past the assigned lease.
+    tokio::time::sleep_until(started + lease + Duration::from_millis(500)).await;
+    assert_eq!(indexer.activity().occupied_slots, 1);
+    fake.block_completion.store(false, Ordering::SeqCst);
+    fake.completion_gate.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while indexer.activity().occupied_slots != 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(indexer.finished_builds(), (1, 0));
+    indexer.drain();
+    tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
     server_stop.cancel();
     server.await.unwrap();
 }

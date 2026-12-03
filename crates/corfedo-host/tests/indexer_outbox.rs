@@ -97,6 +97,20 @@ fn in_progress_staging_is_not_terminal_capacity_and_conflicts_preserve_evidence(
 }
 
 #[test]
+fn only_the_first_retirement_of_a_report_removes_it() {
+    let root = tempfile::tempdir().unwrap();
+    let outbox = Outbox::open(root.path().to_owned(), 1).unwrap();
+    let report = completion();
+    outbox.persist(&report).unwrap();
+    let id = uuid::Uuid::from_slice(&report.completion_id)
+        .unwrap()
+        .to_string();
+    assert!(outbox.retire(&id).unwrap());
+    assert!(!outbox.retire(&id).unwrap());
+    assert!(outbox.recover().unwrap().is_empty());
+}
+
+#[test]
 fn recovery_and_accepted_removal_are_consistent_under_concurrent_access() {
     use std::sync::{Arc, Barrier};
     let root = tempfile::tempdir().unwrap();

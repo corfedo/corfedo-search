@@ -97,13 +97,15 @@ impl Outbox {
         durable::write_record(&path, &result.encode_to_vec())
     }
 
-    pub fn retire(&self, id: &str) -> Result<()> {
+    /// Removes the report `id`; true when this call removed it, false when it was already gone.
+    pub fn retire(&self, id: &str) -> Result<bool> {
         let _operation = self.operation.lock().expect("outbox operation");
-        match std::fs::remove_file(self.path(id)?) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        let removed = match std::fs::remove_file(self.path(id)?) {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
             Err(e) => return Err(e.into()),
-        }
-        durable::sync_dir(&self.root)
+        };
+        durable::sync_dir(&self.root)?;
+        Ok(removed)
     }
 }

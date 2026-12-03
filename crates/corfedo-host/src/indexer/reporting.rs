@@ -130,6 +130,28 @@ impl Indexer {
         result
     }
 
+    /// Counts a retired report by the platform's decision: a received report is handed over to
+    /// validation, an accepted or recorded one completed or failed by its outcome, and a fenced,
+    /// rejected or revoked one refused.
+    fn count(&self, report: &p::CompleteBuildRequest, decision: p::CompletionDecision) {
+        let manifest = matches!(
+            report.outcome,
+            Some(p::complete_build_request::Outcome::Manifest(_))
+        );
+        let mut s = self.state.lock().expect("indexer state");
+        match decision {
+            p::CompletionDecision::Received => s.handed_over += 1,
+            p::CompletionDecision::AlreadyAccepted | p::CompletionDecision::FailureRecorded => {
+                if manifest {
+                    s.completed += 1;
+                } else {
+                    s.failed += 1;
+                }
+            }
+            _ => s.refused += 1,
+        }
+    }
+
     async fn report_one(
         self: Arc<Self>,
         id: &str,
@@ -155,7 +177,11 @@ impl Indexer {
                     | p::CompletionDecision::FailureRecorded => {
                         let outbox = self.outbox.clone();
                         let retired = id.to_owned();
-                        tokio::task::spawn_blocking(move || outbox.retire(&retired)).await??;
+                        // A report delivered again from a stale pending list is counted once,
+                        // by the delivery that retired it.
+                        if tokio::task::spawn_blocking(move || outbox.retire(&retired)).await?? {
+                            self.count(&report, decision);
+                        }
                         if let Some(authority) = report.authority.as_ref()
                             && authority.node.as_ref() == Some(&(&self.identity).into())
                             && let Some(build) = authority.build.as_ref()

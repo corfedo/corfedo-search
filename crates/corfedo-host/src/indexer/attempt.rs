@@ -86,7 +86,7 @@ impl Indexer {
         assignment: Assignment,
         progress: Arc<Mutex<p::BuildProgress>>,
         cancel: CancellationToken,
-    ) -> Result<Option<bool>> {
+    ) -> Result<()> {
         let authority = p::AttemptAuthority {
             node: Some((&self.identity).into()),
             build: Some((&assignment.content.build).into()),
@@ -141,7 +141,6 @@ impl Indexer {
             .await;
         execution_done.cancel();
         reporter.await?;
-        let success = result.is_ok();
         let outcome = match result {
             Ok(manifest) => p::complete_build_request::Outcome::Manifest((&manifest).into()),
             Err(failure) => {
@@ -172,22 +171,20 @@ impl Indexer {
             .report_ack = Some(ack);
         let outbox = self.outbox.clone();
         let persisted = tokio::task::spawn_blocking(move || outbox.persist(&completion)).await;
-        let delivered = if matches!(&persisted, Ok(Ok(()))) {
+        // The slot is released once the report is delivered, or when the attempt is cancelled;
+        // the outbox delivers a persisted report either way.
+        if matches!(&persisted, Ok(Ok(()))) {
             tokio::select! {
-                decision = receipt => Some(decision?),
-                _ = cancel.cancelled() => None,
+                decision = receipt => {
+                    decision?;
+                }
+                _ = cancel.cancelled() => {}
             }
-        } else {
-            None
-        };
+        }
         monitor_done.cancel();
         monitor.await?;
         persisted??;
-        Ok(match delivered {
-            Some(p::CompletionDecision::AlreadyAccepted) => Some(success),
-            Some(p::CompletionDecision::Received) => None,
-            _ => Some(false),
-        })
+        Ok(())
     }
 
     async fn report_progress(

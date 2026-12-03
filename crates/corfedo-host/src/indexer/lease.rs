@@ -52,10 +52,11 @@ impl Indexer {
                 break;
             }
             let mut client = self.platform.builds();
+            // A renewal in flight when execution ends completes: its acknowledgment holds for the
+            // report as well.
             let response = tokio::select! {
                 biased;
                 _ = done.cancelled() => break,
-                _ = execution_done.cancelled(), if !reporting => continue,
                 response = tokio::time::timeout_at(
                     deadline,
                     client.renew_build_lease(
@@ -70,7 +71,20 @@ impl Indexer {
                     ),
                 ) => response,
             };
+            // Once execution has ended, only the lease bounds the attempt: a renewal that ran
+            // into the credential's expiry meanwhile is retried.
+            if !reporting && execution_done.is_cancelled() {
+                let expiry = *fence.lock().expect("lease fence");
+                if tokio::time::Instant::now() < expiry && response.is_err() {
+                    continue;
+                }
+            }
             // A late acknowledgment cannot reopen the local monotonic authority fence.
+            let deadline = if execution_done.is_cancelled() {
+                *fence.lock().expect("lease fence")
+            } else {
+                deadline
+            };
             if tokio::time::Instant::now() >= deadline {
                 cancel.cancel();
                 index_cancel.cancel();

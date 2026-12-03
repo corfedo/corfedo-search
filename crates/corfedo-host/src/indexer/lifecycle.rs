@@ -32,7 +32,7 @@ impl Indexer {
     }
 
     pub async fn run(self: Arc<Self>, shutdown: CancellationToken) -> Result<()> {
-        let mut tasks: tokio::task::JoinSet<(BuildAttemptIdentity, Option<bool>, Result<()>)> =
+        let mut tasks: tokio::task::JoinSet<(BuildAttemptIdentity, Result<()>)> =
             tokio::task::JoinSet::new();
         let reporting_stop = CancellationToken::new();
         let mut reports = {
@@ -155,18 +155,8 @@ impl Indexer {
                         }
                     } => break,
                     result = tasks.join_next(), if !tasks.is_empty() => {
-                        let (build, success, result) = result.expect("attempt task")?;
-                        {
-                            let mut s = self.state.lock().expect("indexer state");
-                            s.active.remove(&build);
-                            if result.is_ok() {
-                                match success {
-                                    Some(true) => s.completed += 1,
-                                    Some(false) => s.failed += 1,
-                                    None => s.handed_over += 1,
-                                }
-                            }
-                        }
+                        let (build, result) = result.expect("attempt task")?;
+                        self.state.lock().expect("indexer state").active.remove(&build);
                         result?;
                         next_claim = tokio::time::Instant::now();
                     }
@@ -314,8 +304,7 @@ impl Indexer {
                                     tasks.spawn(async move {
                                         let result =
                                             this.execute(assignment, progress, cancel).await;
-                                        let success = result.as_ref().ok().copied().flatten();
-                                        (build, success, result.map(|_| ()))
+                                        (build, result)
                                     });
                                 }
                             }
@@ -341,7 +330,7 @@ impl Indexer {
         let mut result = result;
         while let Some(joined) = tasks.join_next().await {
             match joined {
-                Ok((build, _, attempt)) => {
+                Ok((build, attempt)) => {
                     self.state
                         .lock()
                         .expect("indexer state")

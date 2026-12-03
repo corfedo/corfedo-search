@@ -37,9 +37,11 @@ struct State {
     phase: ProcessState,
     drain_requested: bool,
     active: BTreeMap<BuildAttemptIdentity, Active>,
+    /// Reports retired with the platform's decision, counted when the outbox retires them.
     completed: u64,
     failed: u64,
     handed_over: u64,
+    refused: u64,
 }
 
 pub struct Indexer {
@@ -130,6 +132,7 @@ impl Indexer {
                 completed: 0,
                 failed: 0,
                 handed_over: 0,
+                refused: 0,
             }),
             outbox,
             _lock: lock,
@@ -150,6 +153,7 @@ impl Indexer {
             corfedo_occupied_slots = s.active.len(),
             corfedo_completed_builds = s.completed,
             corfedo_failed_builds = s.failed,
+            corfedo_refused_reports = s.refused,
             phase = ?s.phase,
             "indexer activity"
         );
@@ -166,7 +170,8 @@ impl Indexer {
         }
     }
 
-    /// The attempts this process completed and failed, as the activity log reports them.
+    /// The reports this process retired as completed and failed builds, as the activity log
+    /// reports them.
     pub fn finished_builds(&self) -> (u64, u64) {
         let s = self.state.lock().expect("indexer state");
         (s.completed, s.failed)
