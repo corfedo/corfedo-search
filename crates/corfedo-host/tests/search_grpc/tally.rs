@@ -161,6 +161,7 @@ async fn tally_steps_over_grpc_are_the_engine_steps_and_add_up_to_the_tally() {
     tokio::time::timeout(Duration::from_secs(29), ready(&node))
         .await
         .unwrap_or_else(|_| panic!("readiness: {:?}", node.readiness()));
+    compacted(&node).await;
     let (server, channel) = serve_and_connect(&node, &stop).await;
     let mut query = p::engine_query_client::EngineQueryClient::new(channel);
     let client = query.clone();
@@ -457,6 +458,7 @@ async fn stopped_tally_steps_on_a_node_that_fans_out_add_up_to_the_tally() {
     tokio::time::timeout(Duration::from_secs(29), ready(&node))
         .await
         .unwrap_or_else(|_| panic!("readiness: {:?}", node.readiness()));
+    compacted(&node).await;
     // The fixture fans out: an idle pool with the node's limits grants a worker to the step.
     let (pool, granted) = counting_pool(&node);
     assert!(node.workers.limits().threads > 0);
