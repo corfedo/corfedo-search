@@ -134,7 +134,7 @@ impl AsciiSubstring {
     }
 
     /// Leftmost match starting at or after `from`.
-    fn find_at(&self, haystack: &[u8], from: usize) -> Option<usize> {
+    pub(crate) fn find_at(&self, haystack: &[u8], from: usize) -> Option<usize> {
         let n = self.needle.len();
         if haystack.len() < n || from > haystack.len() - n {
             return None;

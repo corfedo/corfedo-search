@@ -493,7 +493,7 @@ fn a_hit_truncated_by_ranges_and_snippet_bytes_keeps_its_best_ranges_and_lines()
 }
 
 #[test]
-fn the_occurrences_of_many_terms_cost_about_one_unit_per_content_byte() {
+fn the_occurrences_of_many_terms_cost_a_fraction_of_a_scan_per_term() {
     const WORDS: [&str; 20] = [
         "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india",
         "juliet", "kilo", "lima", "mike", "november", "oscar", "papa", "quebec", "romeo", "sierra",
@@ -516,9 +516,9 @@ fn the_occurrences_of_many_terms_cost_about_one_unit_per_content_byte() {
         assert_eq!(pairs(&hits[0]), expected, "{terms} terms");
         assert_eq!(expected.len(), 2 * terms, "{terms} terms");
         // The rendering, the content-match bytes of the row included: one unit per content byte
-        // for the occurrences, a few more for the lookups that read past a token start, and a
-        // bounded rest per range and for the chunks. A scan per term would cost `terms` units
-        // per byte.
+        // and one per 64 bytes for each further form searched (about 1.35 per byte for 20
+        // terms), one per form match, and a bounded rest per range and for the chunks. A unit
+        // per byte for each form would cost `terms` units per byte.
         let units = rendered_units(&corpus, &query, "src/big.rs");
         assert!(units >= len, "{terms} terms: {units} units, {len} bytes");
         assert!(
@@ -832,9 +832,9 @@ fn a_hit_renders_the_first_ranges_of_its_capture_and_term_occurrences_together()
             assert_eq!(chunks[1].0, 0, "{chunks:?}");
         } else {
             // The capture and the occurrences stop after their first 65,536 ranges and one more:
-            // 7,415,355 units without and with workers. A capture that read the whole file
-            // would cost 7,647,447, a term scan that did 7,665,311, both 8,195,291.
-            assert!(units.iter().all(|u| *u <= 7_500_000), "{units:?} units");
+            // 5,186,875 units without and with workers. A capture that read the whole file
+            // would cost 5,418,967, a term scan that did 6,527,199, both 6,759,291.
+            assert!(units.iter().all(|u| *u <= 5_300_000), "{units:?} units");
         }
     }
 }

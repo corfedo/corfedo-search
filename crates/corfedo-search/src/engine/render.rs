@@ -6,13 +6,14 @@
 //! so the hit's first [`RENDER_RANGES`] ranges are among them and the one more tells that
 //! ranges are left out.
 //!
-//! Work units: one per content byte up to where the occurrences stop, one per further byte a
-//! lookup in the form table reads and the bytes of each comparison with a form as written; two
-//! per range found for the sort and merge; for the tiers one per merged range and one per
-//! symbol of the file, one per further declaration open at a merged range and the bytes
-//! compared with a declaration's name; and the snippet bytes and 32 per kept range for the
-//! chunks, each reserved before the work it pays for.
+//! Work units: per window of the term scan, one per content byte and one per 64 bytes for each
+//! further form it searches, and one per form match the search finds; two per range found for
+//! the sort and merge; for the tiers one per merged range and one per symbol of the file, one
+//! per further declaration open at a merged range and the bytes compared with a declaration's
+//! name; and the snippet bytes and 32 per kept range for the chunks, each reserved before the
+//! work it pays for.
 use super::*;
+use crate::plan::literal::LiteralMatcher;
 use crate::plan::tokens::TermForms;
 use corfedo_query::token_start;
 
@@ -20,116 +21,95 @@ use corfedo_query::token_start;
 /// before overlapping ones merge. Ranges after them are left out and the hit is truncated.
 pub(super) const RENDER_RANGES: usize = 1 << 16;
 
-/// The units of the form table's root, one per entry.
-const ROOT_UNITS: u64 = 256;
+/// The content bytes of one step of the term scan: every form's occurrences that begin in the
+/// window are found before they are added.
+const SCAN_WINDOW: usize = 32 * 1024;
 
-/// The content forms of a query's ranking terms in one trie over their ASCII-lowercased bytes,
-/// built once per search, so one pass over a hit's content finds the forms of every term. Terms
-/// whose occurrences a hit's capture already holds ([`QueryPlan::captured_terms`]) are left out.
+/// The content bytes one unit pays for in the search of each form after the first: the step of
+/// the SIMD kernels.
+const FORM_STEP_BYTES: usize = 64;
+
+/// The preparation units of a form's searcher beside one per byte of the form.
+const SEARCHER_UNITS: u64 = 32;
+
+/// The distinct content forms of a query's ranking terms, each with a substring searcher, built
+/// once per search. Terms whose occurrences a hit's capture already holds
+/// ([`QueryPlan::captured_terms`]) are left out.
 pub(super) struct FormTable {
-    /// Per lowercased first byte, the node of that byte; 0 for none.
-    root: Box<[u32; 256]>,
-    /// The nodes, the root at 0, a node's depth the length of the forms that end at it.
-    nodes: Vec<FormNode>,
+    forms: Vec<Form>,
     /// The terms in the table, bit `t` for term `t`.
     rendered: u128,
 }
 
-#[derive(Default)]
-struct FormNode {
-    /// The nodes of the lowercased next bytes, by byte.
-    children: Vec<(u8, u32)>,
-    /// The forms that end at the node.
-    forms: Vec<FormEnd>,
+struct Form {
+    /// The terms with this form, bit `t` for term `t`.
+    terms: u128,
+    len: usize,
+    /// Matches as written when a term's case requires it and the form has an ASCII letter, and
+    /// ASCII case-insensitively otherwise.
+    matcher: LiteralMatcher,
 }
 
-struct FormEnd {
-    /// The index of the form's term.
-    term: usize,
-    /// A form matched as written that has an ASCII letter: its bytes, compared after the
-    /// lookup. Every other form matches ASCII case-insensitively, as the lookup does.
-    written: Option<Box<[u8]>>,
+/// The forms of the terms of `terms` that are not in `captured`, distinct by text and case rule,
+/// as (text, matched as written, terms), and the terms in the table.
+fn distinct_forms(terms: &[TermForms], captured: u128) -> (Vec<(String, bool, u128)>, u128) {
+    let mut forms: Vec<(String, bool, u128)> = Vec::new();
+    let mut rendered = 0;
+    for (term, t) in terms.iter().enumerate() {
+        if captured >> term & 1 == 1 {
+            continue;
+        }
+        rendered |= 1 << term;
+        for form in t.content() {
+            debug_assert!(!form.is_empty(), "content forms have at least three bytes");
+            let exact = LiteralMatcher::exact_kernel(form, t.case_sensitive());
+            let text = if exact {
+                form.clone()
+            } else {
+                form.to_ascii_lowercase()
+            };
+            match forms.iter_mut().find(|(f, e, _)| *e == exact && *f == text) {
+                Some((_, _, bits)) => *bits |= 1 << term,
+                None => forms.push((text, exact, 1 << term)),
+            }
+        }
+    }
+    (forms, rendered)
 }
 
 impl FormTable {
     /// The table of the terms of `terms` that are not in `captured`, bit `t` for term `t`.
     pub(super) fn new(terms: &[TermForms], captured: u128) -> Self {
-        let mut table = Self {
-            root: Box::new([0; 256]),
-            nodes: vec![FormNode::default()],
-            rendered: 0,
-        };
-        for (term, forms) in terms.iter().enumerate() {
-            if captured >> term & 1 == 1 {
-                continue;
-            }
-            table.rendered |= 1 << term;
-            for form in forms.content() {
-                let mut at = 0;
-                for b in form.bytes() {
-                    at = match table.child(at, b) {
-                        Some(next) => next,
-                        None => table.add_child(at, b),
-                    };
-                }
-                let written = (forms.case_sensitive()
-                    && form.bytes().any(|b| b.is_ascii_alphabetic()))
-                .then(|| form.as_bytes().into());
-                table.nodes[at as usize]
-                    .forms
-                    .push(FormEnd { term, written });
-            }
-        }
-        table
+        let (forms, rendered) = distinct_forms(terms, captured);
+        let forms = forms
+            .into_iter()
+            .map(|(text, exact, terms)| Form {
+                terms,
+                len: text.len(),
+                matcher: LiteralMatcher::new_sensitive(&text, exact),
+            })
+            .collect();
+        Self { forms, rendered }
     }
 
     /// The preparation units of the table of `terms` without `captured`, known before it is
-    /// built: its root and one per byte of each form.
+    /// built: per distinct form its searcher and one per byte; none without a form.
     pub(super) fn preparation_units(terms: &[TermForms], captured: u128) -> u64 {
-        ROOT_UNITS
-            + terms
-                .iter()
-                .enumerate()
-                .filter(|(t, _)| captured >> t & 1 == 0)
-                .flat_map(|(_, forms)| forms.content())
-                .map(|f| f.len() as u64)
-                .sum::<u64>()
-    }
-
-    /// The node after node `at` for the byte `b`, compared lowercased.
-    fn child(&self, at: u32, b: u8) -> Option<u32> {
-        let b = b.to_ascii_lowercase();
-        if at == 0 {
-            return Some(self.root[usize::from(b)]).filter(|n| *n != 0);
-        }
-        let children = &self.nodes[at as usize].children;
-        children
-            .binary_search_by_key(&b, |(c, _)| *c)
-            .ok()
-            .map(|i| children[i].1)
-    }
-
-    fn add_child(&mut self, at: u32, b: u8) -> u32 {
-        let b = b.to_ascii_lowercase();
-        let node = u32::try_from(self.nodes.len()).expect("form table nodes");
-        self.nodes.push(FormNode::default());
-        if at == 0 {
-            self.root[usize::from(b)] = node;
-        } else {
-            let children = &mut self.nodes[at as usize].children;
-            let i = children.partition_point(|(c, _)| *c < b);
-            children.insert(i, (b, node));
-        }
-        node
+        distinct_forms(terms, captured)
+            .0
+            .iter()
+            .map(|(text, _, _)| SEARCHER_UNITS + text.len() as u64)
+            .sum()
     }
 
     /// Adds to `found`, which holds a hit's captured ranges in file order, the range of each
     /// content form of a term in `terms` and in the table, bit `t` for term `t`, that begins at
     /// a token start of `content` and is not a captured range, in file order: each range once,
-    /// also where forms overlap or one is a prefix of another. One pass over `content` looks up
-    /// the bytes at each token start in the table, up to where [`RENDER_RANGES`] distinct
-    /// ranges, captured or found, begin before it: a range from there is not among the first
-    /// [`RENDER_RANGES`]. Without such a term it reads nothing. `None` when the work stopped.
+    /// also where forms overlap or one is a prefix of another. The scan searches the forms of
+    /// those terms window by window and stops after the window where [`RENDER_RANGES`] distinct
+    /// ranges, captured or found, begin before a range: a range from there is not among the
+    /// first [`RENDER_RANGES`]. Without such a term it reads nothing. `None` when the work
+    /// stopped.
     pub(super) fn occurrences(
         &self,
         terms: u128,
@@ -141,6 +121,8 @@ impl FormTable {
         if terms == 0 {
             return Some(());
         }
+        let active = || self.forms.iter().filter(|f| f.terms & terms != 0);
+        let further = (active().count() as u64).saturating_sub(1);
         let base = found.len();
         // Where the ranges are cut after `added` found ones: a range that begins at or after the
         // start of the captured range with RENDER_RANGES - `added` captured ranges before it
@@ -153,71 +135,51 @@ impl FormTable {
             })
         };
         let mut limit = cutoff(found, 0);
-        // One unit per byte up to the cut: its token-start test and the first byte of a lookup
-        // from it. The bytes the scan does not reach are refunded.
-        if !meter.spend(limit as u64) {
-            return None;
-        }
-        let charged = limit;
+        let mut window: Vec<(usize, usize)> = Vec::new();
         let mut start = 0;
         while start < limit {
-            let Some(mut at) = self.child(0, content[start]) else {
-                start += 1;
-                continue;
-            };
-            if !token_start(content, start) {
-                start += 1;
-                continue;
+            let end = limit.min(start + SCAN_WINDOW);
+            let bytes = end - start;
+            if !meter.spend(bytes as u64 + further * bytes.div_ceil(FORM_STEP_BYTES) as u64) {
+                return None;
             }
-            let mut end = start + 1;
-            'forms: loop {
-                for form in &self.nodes[at as usize].forms {
-                    if (terms >> form.term) & 1 == 0 {
-                        continue;
+            window.clear();
+            for form in active() {
+                // The occurrences that begin in the window, which may end after it.
+                let text = &content[..content.len().min(end - 1 + form.len)];
+                let mut from = start;
+                while let Some(s) = form.matcher.find_at(text, from) {
+                    if !meter.spend(1) {
+                        return None;
                     }
-                    if let Some(written) = &form.written {
-                        if !meter.spend(written.len() as u64) {
-                            return None;
-                        }
-                        if content[start..end] != **written {
-                            continue;
-                        }
+                    if token_start(content, s) {
+                        window.push((s, s + form.len));
                     }
-                    let range = ByteRange::new(start as u64, end as u64).expect("occurrence");
-                    // Forms of several terms may end at one node; the ranges of a start come by
-                    // end, so a repeated range follows the one it repeats.
-                    if found.len() > base && found.last() == Some(&range) {
-                        continue;
-                    }
-                    // A captured range counts once; captured ranges do not overlap, so at most
-                    // one begins here.
-                    if found[..base]
-                        .binary_search_by_key(&range.start(), |r| r.start())
-                        .is_ok_and(|i| found[i] == range)
-                    {
-                        continue;
-                    }
-                    found.push(range);
-                    limit = limit.min(cutoff(found, found.len() - base));
-                    // Longer forms from this start sort after this range.
-                    if limit <= start {
-                        break 'forms;
-                    }
+                    from = s + 1;
                 }
-                if end == content.len() || self.nodes[at as usize].children.is_empty() {
+            }
+            // In file order, the ranges of one start by end; forms of several terms may give
+            // the same range.
+            window.sort_unstable();
+            window.dedup();
+            for &(s, e) in &window {
+                if s >= limit {
                     break;
                 }
-                if !meter.spend(1) {
-                    return None;
+                let range = ByteRange::new(s as u64, e as u64).expect("occurrence");
+                // A captured range counts once; captured ranges do not overlap, so at most one
+                // begins here.
+                if found[..base]
+                    .binary_search_by_key(&range.start(), |r| r.start())
+                    .is_ok_and(|i| found[i] == range)
+                {
+                    continue;
                 }
-                match self.child(at, content[end]) {
-                    Some(next) => (at, end) = (next, end + 1),
-                    None => break,
-                }
+                found.push(range);
+                limit = limit.min(cutoff(found, found.len() - base));
             }
-            start += 1;
+            start = end;
         }
-        meter.refund((charged - start.min(charged)) as u64);
         Some(())
     }
 }

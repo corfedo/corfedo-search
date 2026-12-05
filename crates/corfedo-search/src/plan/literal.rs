@@ -20,7 +20,7 @@ pub(crate) struct LiteralMatcher {
 
 impl LiteralMatcher {
     /// Case-insensitive needles without ASCII letters use the case-sensitive kernel.
-    fn exact_kernel(needle: &str, sensitive: bool) -> bool {
+    pub(crate) fn exact_kernel(needle: &str, sensitive: bool) -> bool {
         sensitive || !needle.bytes().any(|b| b.is_ascii_alphabetic())
     }
 
@@ -33,6 +33,16 @@ impl LiteralMatcher {
         Self {
             kernel,
             len: needle.len(),
+        }
+    }
+
+    /// The start of the first match at or after `from` that ends within `text`, every start
+    /// tried, so matches may overlap. It charges nothing: the caller charges the bytes it
+    /// searches.
+    pub(crate) fn find_at(&self, text: &[u8], from: usize) -> Option<usize> {
+        match &self.kernel {
+            Kernel::Sensitive(f) => text.get(from..).and_then(|t| f.find(t)).map(|s| from + s),
+            Kernel::Insensitive(f) => f.find_at(text, from),
         }
     }
 

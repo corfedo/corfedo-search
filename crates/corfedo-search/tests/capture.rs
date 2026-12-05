@@ -33,9 +33,10 @@ struct ContentMatch {
 #[test]
 fn the_term_scan_stops_after_the_render_cap_and_one_more() {
     use render::{FormTable, RENDER_RANGES};
-    // 100,000 lines `retry`: the scan adds the first 65,536 occurrences and the next one. It is
-    // charged one unit per byte up to the start of that one and four per occurrence for the
-    // lookup's further bytes, 655,365 units; the scan of the whole file would cost 1,000,000.
+    // 100,000 lines `retry`: the scan adds the first 65,536 occurrences and the next one, which
+    // begins the 13th window of 32 KiB. It is charged one unit per byte of the 13 windows it
+    // searches and one per occurrence found in them, 496,982 units; the scan of the whole file
+    // would cost 700,000.
     let query = PreparedQuery::new(SearchAst::Text {
         text: "retry".into(),
     })
@@ -57,8 +58,8 @@ fn the_term_scan_stops_after_the_render_cap_and_one_more() {
         .map(|k| ByteRange::new(6 * k, 6 * k + 5).unwrap())
         .collect();
     assert_eq!(found, expected);
-    let ranges = RENDER_RANGES as u64 + 1;
-    assert_eq!(work.summary().work_units, 6 * (ranges - 1) + 1 + 4 * ranges);
+    let searched: u64 = 13 * 32 * 1024;
+    assert_eq!(work.summary().work_units, searched + searched.div_ceil(6));
 }
 
 /// The terms of a query whose occurrences the capture of every hit holds: one content form that

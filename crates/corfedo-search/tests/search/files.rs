@@ -1240,15 +1240,28 @@ fn a_stop_after_scoring_before_the_first_commit_makes_no_progress() {
     }
 }
 
-/// The preparation units of the form table of `query`'s ranking terms: 256 for its root and one
-/// per byte of each content form.
+/// The preparation units of the form table of `query`'s ranking terms: 32 for the searcher of
+/// each distinct content form, under its case rule, and one per byte of the form.
 fn matcher_units(query: &PreparedQuery) -> u64 {
-    256 + query
+    let mut forms: Vec<(String, bool)> = vec![];
+    for term in query
         .ranking_terms()
         .iter()
         .map(crate::plan::tokens::TermForms::new)
-        .map(|term| term.content().iter().map(|f| f.len() as u64).sum::<u64>())
-        .sum::<u64>()
+    {
+        for form in term.content() {
+            let exact = term.case_sensitive() || !form.bytes().any(|b| b.is_ascii_alphabetic());
+            let text = if exact {
+                form.clone()
+            } else {
+                form.to_ascii_lowercase()
+            };
+            if !forms.contains(&(text.clone(), exact)) {
+                forms.push((text, exact));
+            }
+        }
+    }
+    forms.iter().map(|(f, _)| 32 + f.len() as u64).sum()
 }
 
 /// The work units of capturing the ranges of the file at `path` of `fixtures`, a hit of
