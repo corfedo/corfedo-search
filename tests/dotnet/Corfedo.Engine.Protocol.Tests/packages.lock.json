@@ -4,9 +4,9 @@
     "net10.0": {
       "Corfedo.Engine.Protocol": {
         "type": "Direct",
-        "requested": "[0.0.3, 0.0.3]",
-        "resolved": "0.0.3",
-        "contentHash": "alLkfUwxgMYFyslUffiixvgJu6YIHxHohF9shDD7lhOqTszdlN91X7UVFQDa3sOV8AY+PMFqT96BZjDh4MCCDA==",
+        "requested": "[0.0.4, 0.0.4]",
+        "resolved": "0.0.4",
+        "contentHash": "Eb0AZV6CJuTwkSUYbDUtwSPu49aXLYSJ1HUwyWUVkc4DNm4NK9YQgMYvUHOyeEKEiUk+EPMDUfH5orMAiiP2Ww==",
         "dependencies": {
           "Google.Protobuf": "3.36.2",
           "Grpc.Core.Api": "2.83.0"
