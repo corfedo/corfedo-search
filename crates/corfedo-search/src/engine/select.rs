@@ -288,7 +288,7 @@ pub(super) struct Selector<'a> {
     /// Per repository with an admitted shard, in repository order, `w_t · idf_t` of its build
     /// per ranking term.
     factors: Vec<(RepositoryId, Vec<f64>)>,
-    /// The module rank of each of the first [`MODULE_DEPTH`] modules of the module ranking.
+    /// The module rank of each module of the module ranking, below [`MODULE_DEPTH`].
     modules: HashMap<(RepositoryId, &'a str), u32>,
     preference: TraitPreference,
     /// The pool whose extra workers take repositories, shards and checks, and the tenant whose
@@ -308,7 +308,7 @@ impl<'a> Selector<'a> {
         plan: &'a QueryPlan,
         scope: &[&'a LoadedShard],
         shards: Vec<&'a LoadedShard>,
-        modules: &'a [ModuleKey],
+        modules: &'a [ModuleRank],
         workers: Option<&'a WorkerPool>,
         tenant: TenantId,
         meter: &mut WorkMeter,
@@ -365,10 +365,11 @@ impl<'a> Selector<'a> {
                 .collect();
         }
         let mut ranks = HashMap::new();
-        for (rank, module) in modules.iter().take(MODULE_DEPTH).enumerate() {
+        for module in modules {
+            debug_assert!((module.rank as usize) < MODULE_DEPTH);
             ranks
-                .entry((module.repository_id, module.directory.as_str()))
-                .or_insert(rank as u32);
+                .entry((module.key.repository_id, module.key.directory.as_str()))
+                .or_insert(module.rank);
         }
         Some(Self {
             plan,

@@ -4,7 +4,7 @@
 //! merge the segments within what the partition 0s declare.
 #[path = "../../../tests/runtime/mod.rs"]
 mod support;
-use corfedo_discovery::{ModuleRanking, index::DiscoverySnapshot};
+use corfedo_discovery::{ModuleQuery, ModuleRanking, index::DiscoverySnapshot};
 use corfedo_host::search::Node;
 use corfedo_model::*;
 use corfedo_protocol::engine as p;
@@ -87,12 +87,14 @@ fn share(a: &ArtifactReference, root: &std::path::Path) -> u64 {
     a.resident_bytes() - corfedo_shard::shard_resident_bytes(&bytes).unwrap()
 }
 
-/// The modules `index` ranks first for `text` in every repository.
+/// The modules `index` ranks first for `text` over its chosen builds.
 fn ranking(index: &DiscoverySnapshot, text: &str) -> ModuleRanking {
-    let scope = ReadScope::new(index.tenant_id(), index.catalog().into_keys());
     let mut meter =
         WorkMeter::new(ExecutionBudget::default(), WorkCancellation::default()).unwrap();
-    index.rank_modules(&scope, text, false, &mut meter).unwrap()
+    index
+        .pinned(index.tenant_id(), &index.builds())
+        .unwrap()
+        .rank(&ModuleQuery::new(text, false), &mut meter)
 }
 
 #[tokio::test]

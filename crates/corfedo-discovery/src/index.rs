@@ -1,8 +1,9 @@
 //! A tenant's module index: its loaded partition 0s and the segments that hold their modules,
-//! and the view ranking reads. Per repository one loaded build is chosen: the one with the
-//! greatest assignment revision, and among equal revisions the greatest build. Ranking reads
-//! the chosen builds only; a segment may also hold builds that are loaded but not chosen, and,
-//! until a compaction rewrites it, builds that are no longer loaded.
+//! and the view ranking reads. A module ranking reads the loaded builds a search pins, whichever
+//! other builds the index holds; a segment may hold builds that are loaded but not pinned, and,
+//! until a compaction rewrites it, builds that are no longer loaded. Per repository one loaded
+//! build is chosen: the one with the greatest assignment revision, and among equal revisions the
+//! greatest build. The chosen builds are the index's catalog and do not take part in ranking.
 //!
 //! Every loaded partition 0 declares its module share ([`ShardReader::module_share_bytes`]), a
 //! bound on what its modules take in any merged segment. As for the superindex, a segment's
@@ -16,7 +17,7 @@ use corfedo_compaction::one_budget;
 use corfedo_model::*;
 use corfedo_shard::ShardReader;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -40,11 +41,26 @@ pub fn check_repository_name(name: &str) -> Result<(), DiscoveryError> {
 /// A loaded partition 0.
 #[derive(Clone)]
 pub(crate) struct Build {
+    pub key: BuildKey,
     pub reader: Arc<ShardReader>,
     pub pin: BuildPin,
     pub revision: AssignmentRevision,
     /// The build's module share.
     pub declared: u64,
+    /// The modules of the build's module index.
+    pub modules: u32,
+    /// Per field, the sum of its frequencies over the build's modules.
+    pub field_tokens: [u64; corfedo_shard::MODULE_FIELDS],
+    /// The repository name the build's module index holds.
+    pub name: Arc<RepositoryName>,
+}
+
+impl Build {
+    pub fn index(&self) -> corfedo_shard::ModuleIndex<'_> {
+        self.reader
+            .module_index()
+            .expect("a partition 0's module index")
+    }
 }
 
 /// Identifies a module index's set of loaded builds: installs, removals and changed assignment
@@ -60,57 +76,62 @@ impl BuildSetId {
     }
 }
 
-/// A chosen build: its partition 0 and the ordinal of its first module. Modules are numbered in
-/// (repository id, path) order over the chosen builds; that ordinal breaks score ties.
-pub(crate) struct Chosen {
-    pub pin: BuildPin,
-    pub reader: Arc<ShardReader>,
-    pub base: u64,
-}
-
-impl Chosen {
-    pub fn index(&self) -> corfedo_shard::ModuleIndex<'_> {
-        self.reader
-            .module_index()
-            .expect("a partition 0's module index")
-    }
-}
-
-pub(crate) struct Repository {
+/// A repository name and the parts of it a module text can name.
+pub(crate) struct RepositoryName {
     pub name: String,
     /// Distinct analyzed terms of the name's last segment.
     pub leaf: Vec<String>,
     /// The name before the leaf; repositories with the same namespace share an organization.
     /// Empty for a name of one segment.
-    pub namespace: String,
+    pub namespace: Arc<str>,
     /// Distinct analyzed terms of the organization: the segment before the leaf (the owner or
     /// the group the repository is directly in). A host or a parent group is not a name part.
     pub organization: Vec<String>,
 }
 
-/// What ranking reads: the chosen builds, their statistics and names. Bookkeeping bounded by
-/// the node's assignments, kept outside the managed budget in the node's memory headroom.
+impl RepositoryName {
+    fn of(index: corfedo_shard::ModuleIndex<'_>) -> Self {
+        let name = index.repository_name().to_owned();
+        let (namespace, _) = name.rsplit_once('/').unwrap_or(("", &name));
+        Self {
+            namespace: namespace.into(),
+            leaf: index.leaf_terms().map(str::to_owned).collect(),
+            organization: index.organization_terms().map(str::to_owned).collect(),
+            name,
+        }
+    }
+}
+
+/// The slot of a segment part whose build is not loaded.
+const NOT_LOADED: u32 = u32::MAX;
+
+/// What ranking and the catalog read: the builds of pins, the builds of name terms and the
+/// chosen builds, each a position in the snapshot's builds. Bookkeeping bounded by the node's
+/// assignments, kept outside the managed budget in the node's memory headroom.
 #[derive(Default)]
 pub(crate) struct View {
-    /// In repository-id order.
-    pub chosen: Vec<Chosen>,
-    pub chosen_of: BTreeMap<BuildKey, usize>,
+    /// Per build pin, in pin order, its loaded build: of several with one pin, the one with the
+    /// greatest assignment revision, then key.
+    pub pinned: Vec<(BuildPin, u32)>,
+    /// Per term, the loaded builds whose leaf or organization has it, in key order.
+    pub names: HashMap<String, Vec<u32>>,
+    /// The chosen builds, in repository-id order.
+    pub chosen: Vec<u32>,
     /// The chosen builds' modules.
     pub modules: u64,
-    /// Per field, the sum of its frequencies over the chosen builds.
-    pub field_tokens: [u64; corfedo_shard::MODULE_FIELDS],
-    pub repositories: BTreeMap<RepositoryId, Repository>,
-    /// The repositories whose leaf or organization has the term.
-    pub names: BTreeMap<String, Vec<RepositoryId>>,
 }
 
 /// A tenant's module index. Snapshots are immutable and share their builds and segments.
 #[derive(Clone)]
 pub struct DiscoverySnapshot {
     tenant: TenantId,
-    pub(crate) builds: Arc<BTreeMap<BuildKey, Build>>,
+    /// The loaded builds in key order; the view and the slots name a build by its position.
+    pub(crate) builds: Arc<Vec<Build>>,
     artifacts: Arc<BTreeMap<ArtifactId, BuildKey>>,
     pub(crate) segments: Vec<Segment>,
+    /// Per part of each segment, in segment and part order, the position of its build in
+    /// `builds`, or [`NOT_LOADED`].
+    slots: Arc<[u32]>,
     set: BuildSetId,
     pub(crate) view: Arc<View>,
 }
@@ -134,6 +155,7 @@ impl DiscoverySnapshot {
             builds: Arc::default(),
             artifacts: Arc::default(),
             segments: vec![],
+            slots: Arc::default(),
             set: BuildSetId::next(),
             view: Arc::default(),
         }
@@ -149,17 +171,13 @@ impl DiscoverySnapshot {
         revised: &[(ArtifactId, AssignmentRevision)],
         inserted: Vec<(AssignmentRevision, Segment)>,
     ) -> Result<Self, DiscoveryError> {
-        let mut builds = BTreeMap::clone(&self.builds);
         let mut artifacts = BTreeMap::clone(&self.artifacts);
-        let remove = |artifacts: &mut BTreeMap<ArtifactId, BuildKey>,
-                      builds: &mut BTreeMap<BuildKey, Build>,
-                      id: &ArtifactId| {
-            if let Some(key) = artifacts.remove(id) {
-                builds.remove(&key);
-            }
-        };
+        // The builds that change, by key: a removed one maps to none.
+        let mut changed: BTreeMap<BuildKey, Option<Build>> = BTreeMap::new();
         for id in removed {
-            remove(&mut artifacts, &mut builds, id);
+            if let Some(key) = artifacts.remove(id) {
+                changed.insert(key, None);
+            }
         }
         let mut added = vec![];
         for (revision, segment) in inserted {
@@ -171,39 +189,79 @@ impl DiscoverySnapshot {
                 return Err(DiscoveryError::Invalid("module index tenant"));
             }
             let id = reader.reference().id();
-            remove(&mut artifacts, &mut builds, &id);
-            artifacts.insert(id, key);
-            builds.insert(
+            let index = reader.module_index().ok_or(DiscoveryError::Artifact)?;
+            if let Some(earlier) = artifacts.insert(id, key) {
+                changed.insert(earlier, None);
+            }
+            changed.insert(
                 key,
-                Build {
+                Some(Build {
+                    key,
                     reader: reader.clone(),
                     pin: BuildPin::from(content),
                     revision,
                     declared: reader.module_share_bytes(),
-                },
+                    modules: index.module_count(),
+                    field_tokens: index.field_tokens(),
+                    name: Arc::new(RepositoryName::of(index)),
+                }),
             );
             added.push(segment);
         }
         for (id, revision) in revised {
-            if let Some(build) = artifacts.get(id).and_then(|k| builds.get_mut(k)) {
+            let Some(&key) = artifacts.get(id) else {
+                continue;
+            };
+            let build = changed
+                .entry(key)
+                .or_insert_with(|| self.build(&key).cloned());
+            if let Some(build) = build {
                 build.revision = *revision;
             }
         }
+        // Both ascend by key: the unchanged builds and the changed ones merge in key order.
+        let mut builds = Vec::with_capacity(self.builds.len() + added.len());
+        let mut changes = changed.into_iter().peekable();
+        for build in self.builds.iter() {
+            while let Some((_, change)) = changes.next_if(|(key, _)| *key < build.key) {
+                builds.extend(change);
+            }
+            match changes.next_if(|(key, _)| *key == build.key) {
+                Some((_, change)) => builds.extend(change),
+                None => builds.push(build.clone()),
+            }
+        }
+        builds.extend(changes.filter_map(|(_, change)| change));
         let mut segments: Vec<Segment> = self
             .segments
             .iter()
-            .filter(|s| s.parts().iter().any(|p| builds.contains_key(&p.build)))
+            .filter(|s| s.each_part().any(|p| position(&builds, &p.build).is_some()))
             .cloned()
             .collect();
         segments.extend(added);
-        let builds = Arc::new(builds);
         Ok(Self {
             tenant: self.tenant,
-            view: Arc::new(view(&builds)?),
-            builds,
+            view: Arc::new(view(&builds)),
+            slots: slots(&builds, &segments),
+            builds: Arc::new(builds),
             artifacts: Arc::new(artifacts),
             segments,
             set: BuildSetId::next(),
+        })
+    }
+
+    /// The loaded build `key`.
+    pub(crate) fn build(&self, key: &BuildKey) -> Option<&Build> {
+        position(&self.builds, key).map(|i| &self.builds[i])
+    }
+
+    /// Each segment with the slots of its parts.
+    pub(crate) fn segment_slots(&self) -> impl Iterator<Item = (&Segment, &[u32])> {
+        let mut at = 0;
+        self.segments.iter().map(move |segment| {
+            let slots = &self.slots[at..at + segment.part_count()];
+            at += slots.len();
+            (segment, slots)
         })
     }
 
@@ -213,12 +271,17 @@ impl DiscoverySnapshot {
 
     /// The chosen builds, one per repository in ascending repository id.
     pub fn builds(&self) -> Vec<BuildPin> {
-        self.view.chosen.iter().map(|c| c.pin).collect()
+        (self.view.chosen.iter())
+            .map(|&b| self.builds[b as usize].pin)
+            .collect()
     }
 
     /// The loaded partition 0s with their assignment revisions.
     pub fn loaded(&self) -> impl Iterator<Item = (ArtifactId, AssignmentRevision)> + '_ {
-        (self.artifacts.iter()).map(|(id, key)| (*id, self.builds[key].revision))
+        (self.artifacts.iter()).map(|(id, key)| {
+            let build = self.build(key).expect("a loaded partition 0's build");
+            (*id, build.revision)
+        })
     }
 
     /// Whether the partition 0 `id` is loaded in the index.
@@ -232,13 +295,14 @@ impl DiscoverySnapshot {
     }
 
     pub fn repository_count(&self) -> usize {
-        self.view.repositories.len()
+        self.view.chosen.len()
     }
 
-    /// The name of each repository with a chosen build.
+    /// The name of each repository with a chosen build, as its chosen build holds it.
     pub fn catalog(&self) -> BTreeMap<RepositoryId, String> {
-        (self.view.repositories.iter())
-            .map(|(id, r)| (*id, r.name.clone()))
+        (self.view.chosen.iter())
+            .map(|&b| &self.builds[b as usize])
+            .map(|b| (b.pin.repository_id, b.name.name.clone()))
             .collect()
     }
 
@@ -263,7 +327,7 @@ impl DiscoverySnapshot {
     /// The loaded builds of `segment`.
     pub fn live_builds(&self, segment: &Segment) -> usize {
         (segment.parts().iter())
-            .filter(|p| self.builds.contains_key(&p.build))
+            .filter(|p| self.is_loaded(p))
             .count()
     }
 
@@ -275,7 +339,7 @@ impl DiscoverySnapshot {
     /// What the loaded builds of `segment` declare.
     pub fn live_declared(&self, segment: &Segment) -> u64 {
         (segment.parts().iter())
-            .filter_map(|p| self.builds.get(&p.build))
+            .filter_map(|p| self.build(&p.build))
             .map(|b| b.declared)
             .sum()
     }
@@ -355,7 +419,7 @@ impl DiscoverySnapshot {
 
     /// Whether a segment's part is a loaded build.
     pub(crate) fn is_loaded(&self, part: &Part) -> bool {
-        self.builds.contains_key(&part.build)
+        self.build(&part.build).is_some()
     }
 
     /// The index with its segments replaced, keeping builds and view.
@@ -364,6 +428,7 @@ impl DiscoverySnapshot {
             tenant: self.tenant,
             builds: self.builds.clone(),
             artifacts: self.artifacts.clone(),
+            slots: slots(&self.builds, &segments),
             segments,
             set: self.set,
             view: self.view.clone(),
@@ -371,51 +436,62 @@ impl DiscoverySnapshot {
     }
 }
 
-/// The view of `builds`: per repository the loaded build with the greatest assignment revision,
-/// and among equal revisions the greatest build.
-fn view(builds: &BTreeMap<BuildKey, Build>) -> Result<View, DiscoveryError> {
-    let mut best: BTreeMap<RepositoryId, (&BuildKey, &Build)> = BTreeMap::new();
-    for (key, build) in builds {
-        let rank = (build.revision, build.pin.build);
-        if best
-            .get(&build.pin.repository_id)
-            .is_some_and(|(_, b)| (b.revision, b.pin.build) >= rank)
-        {
-            continue;
-        }
-        best.insert(build.pin.repository_id, (key, build));
-    }
+/// The position of the build `key` in `builds`, which ascend by key.
+fn position(builds: &[Build], key: &BuildKey) -> Option<usize> {
+    builds.binary_search_by_key(key, |b| b.key).ok()
+}
+
+/// The slots of the parts of `segments` over `builds`.
+fn slots(builds: &[Build], segments: &[Segment]) -> Arc<[u32]> {
+    (segments.iter().flat_map(Segment::each_part))
+        .map(|p| position(builds, &p.build).map_or(NOT_LOADED, slot))
+        .collect()
+}
+
+/// The slot of the build at `position`.
+fn slot(position: usize) -> u32 {
+    u32::try_from(position)
+        .ok()
+        .filter(|&s| s != NOT_LOADED)
+        .expect("loaded builds fit a slot")
+}
+
+/// The view of `builds`, which ascend by key: the build of each pin and of each name term, and
+/// per repository the loaded build with the greatest assignment revision, and among equal
+/// revisions the greatest build.
+fn view(builds: &[Build]) -> View {
     let mut view = View::default();
-    for (repository_id, (key, build)) in best {
-        let index = build
-            .reader
-            .module_index()
-            .ok_or(DiscoveryError::Artifact)?;
-        view.chosen_of.insert(*key, view.chosen.len());
-        view.chosen.push(Chosen {
-            pin: build.pin,
-            reader: build.reader.clone(),
-            base: view.modules,
-        });
-        view.modules += u64::from(index.module_count());
-        for (total, tokens) in view.field_tokens.iter_mut().zip(index.field_tokens()) {
-            *total += tokens;
-        }
-        let name = index.repository_name().to_owned();
-        let (namespace, _) = name.rsplit_once('/').unwrap_or(("", &name));
-        let repository = Repository {
-            namespace: namespace.to_owned(),
-            leaf: index.leaf_terms().map(str::to_owned).collect(),
-            organization: index.organization_terms().map(str::to_owned).collect(),
-            name,
-        };
-        for term in repository.leaf.iter().chain(&repository.organization) {
-            let ids = view.names.entry(term.clone()).or_default();
-            if ids.last() != Some(&repository_id) {
-                ids.push(repository_id);
+    // The builds in pin, revision and key order.
+    let mut order: Vec<(BuildPin, AssignmentRevision, u32)> = Vec::with_capacity(builds.len());
+    for (position, build) in builds.iter().enumerate() {
+        let position = slot(position);
+        order.push((build.pin, build.revision, position));
+        for term in build.name.leaf.iter().chain(&build.name.organization) {
+            match view.names.get_mut(term.as_str()) {
+                Some(positions) if positions.last() == Some(&position) => {}
+                Some(positions) => positions.push(position),
+                None => {
+                    view.names.insert(term.clone(), vec![position]);
+                }
             }
         }
-        view.repositories.insert(repository_id, repository);
     }
-    Ok(view)
+    order.sort_unstable();
+    for repository in order.chunk_by(|a, b| a.0.repository_id == b.0.repository_id) {
+        // Of equal revisions and builds, the first key.
+        let mut best = repository[0];
+        for entry in &repository[1..] {
+            if (best.1, best.0.build) < (entry.1, entry.0.build) {
+                best = *entry;
+            }
+        }
+        view.chosen.push(best.2);
+        view.modules += u64::from(builds[best.2 as usize].modules);
+        // Of one pin, the last has the greatest revision, then key.
+        for pin in repository.chunk_by(|a, b| a.0 == b.0) {
+            let (pin, _, position) = pin[pin.len() - 1];
+            view.pinned.push((pin, position));
+        }
+    }
+    view
 }

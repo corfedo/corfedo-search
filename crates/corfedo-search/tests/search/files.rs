@@ -1,9 +1,9 @@
 //! Search against the reference, on the hand-built fixtures and on seeded random
 //! corpora with random trees and module rankings, for file and file-name results. The module
-//! index holds modules of the fixtures' builds, and the reference takes the
-//! ranking that index gives for the query's module text over the read scope, which may hold
-//! repositories that are not pinned. Of two loaded builds of a repository the pinned one is
-//! searched.
+//! index holds modules of the fixtures' builds, and the reference takes the ranking that index
+//! gives for the query's module text over the search's pinned builds alone; repositories of the
+//! read scope that are not pinned are not ranked. Of two loaded builds of a repository the
+//! pinned one is searched.
 //!
 //! Without a stop, a page's hits and keys equal the reference order's slice after the request's
 //! position and the page is full unless the order ends; `next` lies at or after the page's last
@@ -28,11 +28,11 @@ use crate::engine::random_corpus;
 use crate::plan::QueryPlan;
 use crate::planner::random_tree;
 use crate::support::*;
-use corfedo_discovery::ModuleRanking;
+use corfedo_discovery::{ModuleQuery, ModuleRanking, ModuleStatistics};
 use corfedo_discovery::{Segment, index::DiscoverySnapshot};
 use corfedo_model::{
-    AssignmentRevision, BuildPin, ExecutionBudget, PartialReason, ReadScope, RepositoryId,
-    WorkCancellation, WorkMeter,
+    AssignmentRevision, BuildPin, ExecutionBudget, PartialReason, RepositoryId, WorkCancellation,
+    WorkMeter,
 };
 use corfedo_module_extract::{Concept, ModuleIdentity, ModuleMetadata};
 use corfedo_search::{
@@ -205,11 +205,12 @@ pub(crate) fn module_index(
     })
 }
 
-/// The module ranking `index` gives for `query` over `repositories`, as the search ranks it.
+/// The module ranking `index` gives for `query` over the pinned builds `pins` alone, as the
+/// search ranks it.
 fn ranking(
     index: Option<&DiscoverySnapshot>,
     query: &PreparedQuery,
-    repositories: &[RepositoryId],
+    pins: &[BuildPin],
 ) -> Vec<ModuleKey> {
     let Some(index) = index else {
         return vec![];
@@ -222,17 +223,13 @@ fn ranking(
         WorkCancellation::default(),
     )
     .unwrap();
-    let scope = ReadScope::new(tenant(), repositories.iter().copied());
+    let module_query = ModuleQuery::new(query.module_text(), query.trait_preference().tests);
     match index
-        .rank_modules(
-            &scope,
-            query.module_text(),
-            query.trait_preference().tests,
-            &mut meter,
-        )
+        .pinned(tenant(), pins)
         .unwrap()
+        .rank(&module_query, &mut meter)
     {
-        ModuleRanking::Ranked(modules) => modules,
+        ModuleRanking::Ranked(modules) => modules.into_iter().map(|m| m.key).collect(),
         ModuleRanking::Stopped => panic!("an unbounded ranking"),
     }
 }
@@ -279,7 +276,7 @@ impl Corpus {
     }
 
     /// The reference request of `query` with `options`: the pinned shards and the module ranking
-    /// the index gives over the scope.
+    /// the index gives over the pinned builds.
     pub(crate) fn request<'a>(
         &'a self,
         query: &'a PreparedQuery,
@@ -290,7 +287,7 @@ impl Corpus {
             shards: self.pinned().into_iter().map(|f| &*f.reader).collect(),
             result_type: options.result_type,
             max_file_bytes: options.max_file_bytes,
-            modules: ranking(self.modules.as_ref(), query, &self.scope),
+            modules: ranking(self.modules.as_ref(), query, &self.pins),
         }
     }
 
@@ -864,7 +861,7 @@ fn a_position_of_another_result_type_is_rejected() {
 }
 
 #[test]
-fn the_module_ranking_covers_the_read_scope_beyond_the_pins() {
+fn the_module_ranking_covers_the_pinned_builds_alone() {
     let fixtures: Vec<Fixture> = [
         repository(
             1,
@@ -892,20 +889,19 @@ fn the_module_ranking_covers_the_read_scope_beyond_the_pins() {
         },
     ));
     // Only repository 1 is pinned; the scope holds both.
+    let both = corpus.pins.clone();
     corpus.pins.retain(|b| b.repository_id == repo(1));
     let query = prepare(text("retry budget"));
-    let scoped = ranking(corpus.modules.as_ref(), &query, &corpus.scope);
-    let pinned = ranking(corpus.modules.as_ref(), &query, &[repo(1)]);
-    let rank = |modules: &[ModuleKey], directory: &str| {
-        modules
-            .iter()
-            .position(|m| m.repository_id == repo(1) && m.directory == directory)
-    };
+    let scoped = ranking(corpus.modules.as_ref(), &query, &both);
+    let pinned = ranking(corpus.modules.as_ref(), &query, &corpus.pins);
     assert!(
         scoped.iter().any(|m| m.repository_id == repo(2)),
         "{scoped:?}"
     );
-    assert_ne!(rank(&scoped, "src"), rank(&pinned, "src"), "{scoped:?}");
+    assert!(
+        pinned.iter().all(|m| m.repository_id == repo(1)),
+        "{pinned:?}"
+    );
     let mut coverage = Coverage::default();
     for result_type in [ResultType::FileMatch, ResultType::FileName] {
         for page_size in [1, 2, 5] {
@@ -926,6 +922,85 @@ fn the_module_ranking_covers_the_read_scope_beyond_the_pins() {
         }
     }
     assert!(coverage.module_ranked > 0, "{coverage:?}");
+}
+
+/// A pinned build whose partition 0 the module index does not hold fails a search that ranks
+/// modules and both ranking rounds with missing builds before any work is spent: also under a
+/// budget of one unit, which funds no query preparation.
+#[test]
+fn a_pinned_build_missing_from_the_module_index_fails_the_module_ranking() {
+    let files = |id| repository(id, vec![vec![file("src/retry.rs", "retry budget\n")]]);
+    let mut corpus = Corpus::served([files(1), files(2)].into_iter().flatten().collect());
+    // The module index holds repository 1's partition 0 alone.
+    let one = Corpus::served(files(1));
+    corpus.modules = Some(records_index(
+        &one.engine,
+        &one.fixtures,
+        |repository, _| vec![module(repository, "src", vec!["retry"])],
+    ));
+    let query = prepare(text("retry budget"));
+    let options = options(
+        ResultType::FileMatch,
+        10,
+        SearchOptions::default().max_file_bytes,
+    );
+    let mut request = SearchRequest::new(scope(&[1, 2]), SearchAst::MatchAll);
+    request.query = QueryInput::Prepared(query.clone());
+    request.builds = corpus.pins.clone();
+    let index = corpus.modules.as_ref().unwrap();
+    let module_query = ModuleQuery::new(query.module_text(), query.trait_preference().tests);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let rounds = |request: &SearchRequest| {
+        let statistics = corpus.engine.module_statistics(
+            index,
+            request,
+            &module_query,
+            Cancellation::default(),
+            deadline,
+        );
+        let candidates = corpus.engine.module_candidates(
+            index,
+            request,
+            &module_query,
+            &ModuleStatistics::default(),
+            Cancellation::default(),
+            deadline,
+        );
+        (statistics.map(|_| ()), candidates.map(|_| ()))
+    };
+    for units in [UNBOUNDED, 1] {
+        assert!(matches!(
+            corpus.search(&query, options, units, None),
+            Err(SearchError::MissingBuilds)
+        ));
+        request.budget = budget(units);
+        assert!(matches!(
+            rounds(&request),
+            (
+                Err(SearchError::MissingBuilds),
+                Err(SearchError::MissingBuilds)
+            )
+        ));
+    }
+    // Pinned alone, repository 1 is ranked, and one unit funds no step.
+    corpus.pins.retain(|b| b.repository_id == repo(1));
+    request.builds = corpus.pins.clone();
+    let page = corpus.search(&query, options, UNBOUNDED, None).unwrap();
+    assert!(!page.results.is_empty());
+    request.budget = budget(UNBOUNDED);
+    assert!(rounds(&request).0.is_ok());
+    assert!(matches!(
+        corpus.search(&query, options, 1, None),
+        Err(SearchError::NoProgress(_))
+    ));
+    request.budget = budget(1);
+    assert!(matches!(
+        rounds(&request),
+        (
+            Err(SearchError::NoProgress(_)),
+            Err(SearchError::NoProgress(_))
+        )
+    ));
 }
 
 /// The reference key under `projection` of the file at `path` of repository 1 of `fixtures`,

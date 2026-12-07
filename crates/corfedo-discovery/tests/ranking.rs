@@ -1,4 +1,4 @@
-//! What the module ranking scores: the read scope, every evidence field, identifier frequencies,
+//! What the module ranking scores: the pinned builds, every evidence field, identifier frequencies,
 //! stems, the test preference and the repositories the text names.
 mod common;
 use common::*;
@@ -176,8 +176,8 @@ fn an_organization_names_all_its_repositories() {
 }
 
 #[test]
-fn a_name_outside_the_read_scope_names_nothing() {
-    // acme/netty's leaf match leaves acme/dubbo out only when acme/netty is in scope.
+fn a_name_of_a_build_that_is_not_pinned_names_nothing() {
+    // acme/netty's leaf match leaves acme/dubbo out only when acme/netty is pinned.
     let s = snapshot(vec![
         repository(1, "acme/netty", 1, vec![twin(1, 0, "other")]),
         repository(2, "acme/dubbo", 2, vec![twin(2, 0, "other")]),
@@ -270,8 +270,8 @@ fn the_leaf_rule_leaves_out_only_the_same_namespace() {
 
 #[test]
 fn a_work_limit_inside_name_matching_stops_the_ranking() {
-    // `acme` names 40 repositories: name matching spends 41 units for it and 1 for `buffer`, so
-    // the budget stops before the modules are scored.
+    // After a unit per pinned build, `acme` names 40 repositories: name matching spends 41 units
+    // for it and 1 for `buffer`, so the budget stops before the modules are scored.
     let s = snapshot(
         (1..=40)
             .map(|r| repository(r, &format!("acme/r{r}"), r as u128, vec![twin(r, 0, "x")]))
@@ -279,10 +279,9 @@ fn a_work_limit_inside_name_matching_stops_the_ranking() {
     );
     let ids: Vec<u64> = (1..=40).collect();
     let text = "acme buffer";
-    let mut stopped = meter(text.len() as u64 + 1 + 41);
+    let mut stopped = meter(text.len() as u64 + 1 + 40 + 41);
     assert_eq!(
-        s.rank_modules(&scope(&ids), text, false, &mut stopped)
-            .unwrap(),
+        rank_with(&s, &ids, text, false, &mut stopped),
         ModuleRanking::Stopped
     );
     assert!(
@@ -306,8 +305,7 @@ fn a_cancelled_ranking_is_stopped() {
     cancellation.cancel();
     let mut meter = WorkMeter::new(ExecutionBudget::default(), cancellation).unwrap();
     assert_eq!(
-        s.rank_modules(&scope(&[1]), "jwt", false, &mut meter)
-            .unwrap(),
+        rank_with(&s, &[1], "jwt", false, &mut meter),
         ModuleRanking::Stopped
     );
     assert!(
@@ -319,7 +317,7 @@ fn a_cancelled_ranking_is_stopped() {
 }
 
 #[test]
-fn a_narrow_scope_scores_only_its_builds_in_a_merged_segment_with_global_statistics() {
+fn a_few_pins_score_only_their_builds_in_a_merged_segment_with_their_statistics() {
     let others: Vec<_> = (0..100)
         .map(|i| module(2, &format!("src/m{i:03}"), "parser", 500))
         .collect();
@@ -329,12 +327,12 @@ fn a_narrow_scope_scores_only_its_builds_in_a_merged_segment_with_global_statist
     ]);
     let merged = compacted(&separate);
     assert_eq!(merged.segment_count(), 1);
-    // Scoped to repository 1, the merged segment's lists also hold repository 2's modules; the
-    // ranking reads repository 1's own lists instead, with the statistics of both.
+    // With repository 1 pinned, the merged segment's lists also hold repository 2's modules; the
+    // ranking reads repository 1's own lists instead, with repository 1's statistics.
     let (narrow, narrow_units) = rank(&merged, &[1], "parser", false);
     assert_eq!(narrow, rank(&separate, &[1], "parser", false).0);
     assert!(narrow_units < 100, "{narrow_units}");
-    // Scoped to both, it walks the merged lists, a unit per posting, which reads no more than
+    // With both pinned, it walks the merged lists, a unit per posting, which reads no more than
     // the separate segments.
     let (wide, wide_units) = rank(&merged, &[1, 2], "parser", false);
     let (separate_wide, separate_units) = rank(&separate, &[1, 2], "parser", false);
@@ -345,9 +343,7 @@ fn a_narrow_scope_scores_only_its_builds_in_a_merged_segment_with_global_statist
     );
     let mut short = meter(50);
     assert_eq!(
-        merged
-            .rank_modules(&scope(&[1, 2]), "parser", false, &mut short)
-            .unwrap(),
+        rank_with(&merged, &[1, 2], "parser", false, &mut short),
         ModuleRanking::Stopped
     );
 }
@@ -382,27 +378,27 @@ fn scores_do_not_depend_on_where_a_module_falls_in_the_scoring_windows() {
     let separate = snapshot(vec![build(1), build(2), build(3)]);
     let merged = compacted(&separate);
     assert_eq!(merged.segment_count(), 1);
-    for (scope, prefer_tests) in [
+    for (pinned, prefer_tests) in [
         (&[1, 2, 3][..], false),
         (&[1, 2, 3][..], true),
         (&[2][..], false),
     ] {
         let text = "parser lexer token grammar";
-        let (in_merged, _) = rank(&merged, scope, text, prefer_tests);
-        let (in_separate, _) = rank(&separate, scope, text, prefer_tests);
+        let (in_merged, _) = rank(&merged, pinned, text, prefer_tests);
+        let (in_separate, _) = rank(&separate, pinned, text, prefer_tests);
         let in_merged = ranked(in_merged);
-        assert_eq!(in_merged.len(), 100, "{scope:?}");
-        assert_eq!(in_merged, ranked(in_separate), "{scope:?} {prefer_tests}");
+        assert_eq!(in_merged.len(), 100, "{pinned:?}");
+        assert_eq!(in_merged, ranked(in_separate), "{pinned:?} {prefer_tests}");
     }
     // A rare term's merged lists are scored over the segment's parts, here with repository 2's
-    // part out of scope between the scored ones and the windows.
-    for scope in [&[1, 3][..], &[2][..], &[1, 2, 3][..]] {
-        let in_merged = ranked(rank(&merged, scope, "zephyr", false).0);
-        assert_eq!(in_merged.len(), 6 * scope.len(), "{scope:?}");
+    // part not pinned between the scored ones and the windows.
+    for pinned in [&[1, 3][..], &[2][..], &[1, 2, 3][..]] {
+        let in_merged = ranked(rank(&merged, pinned, "zephyr", false).0);
+        assert_eq!(in_merged.len(), 6 * pinned.len(), "{pinned:?}");
         assert_eq!(
             in_merged,
-            ranked(rank(&separate, scope, "zephyr", false).0),
-            "{scope:?}"
+            ranked(rank(&separate, pinned, "zephyr", false).0),
+            "{pinned:?}"
         );
     }
 }

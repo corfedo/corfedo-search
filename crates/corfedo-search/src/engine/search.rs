@@ -1,7 +1,8 @@
 //! Search. The query is prepared and planned and the superindex admits shards.
 //!
-//! File and file-name results: the module ranking of the read scope runs once when the query has
-//! a module text, and the term factors of each repository are computed once. Selection passes
+//! File and file-name results: the module ranking of the pinned builds runs once when the query
+//! has a module text, unless the request brings a ranking across nodes, and the term factors of
+//! each repository are computed once. Selection passes
 //! then keep the best ranks strictly after the frontier ([`Selector::pass`]), the kept ranks are
 //! checked in rank order ([`Selector::check`]), and file-match hits are rendered
 //! ([`render`]).
@@ -43,15 +44,46 @@ use super::check::{self, Ahead};
 use super::render::{self, FormTable};
 use super::select::{Kept, Selection, Selector};
 use super::*;
-use corfedo_discovery::ModuleRanking;
+use corfedo_discovery::{
+    DiscoveryError, ModuleQuery, ModuleRanking, ModuleStatistics, PinnedBuilds, RankedModule,
+};
+use std::borrow::Cow;
+
+/// Where a search's module ranking comes from.
+#[derive(Clone, Copy)]
+pub enum ModuleSource<'a> {
+    /// The node's module index ranks the request's pinned builds alone
+    /// ([`PinnedBuilds::rank`]) for a query with a module text; a pinned build whose partition
+    /// 0 it does not hold fails the search with [`SearchError::MissingBuilds`] before it spends
+    /// any work.
+    Index(&'a DiscoverySnapshot),
+    /// The node's modules of a ranking across nodes, each with its rank in the whole ranking:
+    /// the modules of the request's pinned repositories in the cut of the candidates every node
+    /// returned for the statistics of all of them. The node ranks nothing and reads no module
+    /// index; the ranks apply whether or not the query has a module text, and an empty list
+    /// gives no file a module rank. At most [`MODULE_DEPTH`] modules, each rank below it, ranks
+    /// strictly ascending in list order, no module twice and every module of a pinned
+    /// repository; otherwise the search is invalid.
+    Ranked(&'a [ModuleRank]),
+}
+
+/// A module of a module ranking with its rank, 0 for the first module.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModuleRank {
+    pub key: ModuleKey,
+    pub rank: u32,
+}
 
 /// The most ranks a selection pass keeps.
 const MAX_KEPT: usize = 65_536;
 
 impl SearchEngine {
     /// Runs a search for file, file-name or repository results, as `options.result_type`
-    /// selects; the module ranking of file results comes from `modules` when the query has a
-    /// module text. The request's position must be of its result type. The caller's `deadline`
+    /// selects; the module ranking of file results comes from `modules`, over the request's
+    /// pinned builds, when the query has a module text, and fails with
+    /// [`SearchError::MissingBuilds`], before it spends any work, when `modules` does not hold a
+    /// pinned build's partition 0.
+    /// The request's position must be of its result type. The caller's `deadline`
     /// includes queueing and preparation time; the request's own deadline also applies.
     pub fn search_until(
         &self,
@@ -76,10 +108,34 @@ impl SearchEngine {
         deadline: Instant,
         workers: Option<&WorkerPool>,
     ) -> Result<SearchPage, SearchError> {
+        self.search_with_modules(
+            modules.map(ModuleSource::Index),
+            request,
+            cancellation,
+            deadline,
+            workers,
+        )
+    }
+
+    /// Runs a [search](Self::search_with_workers) whose module ranking comes from `modules`.
+    pub fn search_with_modules(
+        &self,
+        modules: Option<ModuleSource<'_>>,
+        request: SearchRequest,
+        cancellation: Cancellation,
+        deadline: Instant,
+        workers: Option<&WorkerPool>,
+    ) -> Result<SearchPage, SearchError> {
         let started = Instant::now();
         validate_scope(&request.scope)?;
         request.options.validate()?;
         request.budget.validate()?;
+        // The pins in repository order; an invalid pin fails the search where its shards are
+        // selected.
+        let builds = validate_builds(&request.scope, &request.builds);
+        if let Some(ModuleSource::Ranked(ranked)) = modules {
+            validate_module_ranking(ranked, &request.builds, builds.as_deref().ok())?;
+        }
         let result_type = request.options.result_type;
         let (after, after_repository) = match (request.after, result_type) {
             (None, _) => (None, None),
@@ -97,7 +153,19 @@ impl SearchEngine {
             QueryInput::Prepared(query) => QueryPlan::from_prepared(query),
         }?;
         let snapshot = self.registry.snapshot(request.scope.tenant_id());
-        let shards = select(&snapshot, &request.scope, &request.builds)?;
+        let builds = builds?;
+        let shards = select_builds(&snapshot, &builds)?;
+        // The pinned builds the node ranks modules over, resolved before any work is spent: for
+        // file results of a query with a module text and without a supplied ranking.
+        let pinned = match modules {
+            Some(ModuleSource::Index(modules))
+                if result_type != ResultType::Repository
+                    && !plan.query().module_text().is_empty() =>
+            {
+                Some(pinned_builds(modules, &request.scope, &builds)?)
+            }
+            _ => None,
+        };
         let mut meter = WorkMeter::with_deadline(
             request.budget,
             cancellation,
@@ -121,20 +189,23 @@ impl SearchEngine {
             });
         }
         let query = plan.query();
-        let ranked = match modules.filter(|_| !query.module_text().is_empty()) {
-            None => Vec::new(),
-            Some(modules) => {
-                // Over the read scope, which every request of one search shares whatever its pins.
-                match modules
-                    .rank_modules(
-                        &request.scope,
-                        query.module_text(),
-                        query.trait_preference().tests,
-                        &mut meter,
-                    )
-                    .map_err(SearchError::Discovery)?
-                {
-                    ModuleRanking::Ranked(ranked) => ranked,
+        // A supplied ranking applies whatever the module text; the node ranks only a query with
+        // one.
+        let ranked: Cow<[ModuleRank]> = match (modules, pinned) {
+            (Some(ModuleSource::Ranked(ranked)), _) => Cow::Borrowed(ranked),
+            (_, None) => Cow::Borrowed(&[]),
+            (_, Some(pinned)) => {
+                let module_query =
+                    ModuleQuery::new(query.module_text(), query.trait_preference().tests);
+                match pinned.rank(&module_query, &mut meter) {
+                    ModuleRanking::Ranked(ranked) => Cow::Owned(
+                        (ranked.into_iter().enumerate())
+                            .map(|(rank, m)| ModuleRank {
+                                key: m.key,
+                                rank: rank as u32,
+                            })
+                            .collect(),
+                    ),
                     ModuleRanking::Stopped => return Err(no_progress(meter.finish(), pruned)),
                 }
             }
@@ -169,6 +240,143 @@ impl SearchEngine {
         };
         page.finish(&plan, run?, meter, pruned, position)
     }
+}
+
+impl SearchEngine {
+    /// Round 1 of a module ranking across nodes: the statistics of the request's pinned builds
+    /// on this node ([`PinnedBuilds::statistics`]) for `query`, the request query's module text
+    /// and test preference prepared for ranking ([`ModuleQuery::new`]), and the step's
+    /// execution. Fails with [`SearchError::MissingBuilds`], before it spends any work, when the
+    /// module index does not hold the partition 0 of a pinned build, and with
+    /// [`SearchError::NoProgress`] when a stop ends it.
+    pub fn module_statistics(
+        &self,
+        modules: &DiscoverySnapshot,
+        request: &SearchRequest,
+        query: &ModuleQuery,
+        cancellation: Cancellation,
+        deadline: Instant,
+    ) -> Result<(ModuleStatistics, ExecutionSummary), SearchError> {
+        let (pinned, mut meter) = module_step(modules, request, cancellation, deadline)?;
+        match pinned.statistics(query, &mut meter) {
+            Some(statistics) => Ok((statistics, meter.finish())),
+            None => Err(no_progress(meter.finish(), 0)),
+        }
+    }
+
+    /// Round 2 of a module ranking across nodes: the first modules of the request's pinned
+    /// builds on this node for `query`, prepared as [`Self::module_statistics`] takes it, with
+    /// their scores, scored with `statistics`, the sum of every node's round 1
+    /// ([`PinnedBuilds::candidates`]); the caller cuts the nodes' candidates with
+    /// [`corfedo_discovery::cut_modules`] and passes the cut to each node's search as
+    /// [`ModuleSource::Ranked`]. Fails as [`Self::module_statistics`] does.
+    pub fn module_candidates(
+        &self,
+        modules: &DiscoverySnapshot,
+        request: &SearchRequest,
+        query: &ModuleQuery,
+        statistics: &ModuleStatistics,
+        cancellation: Cancellation,
+        deadline: Instant,
+    ) -> Result<(Vec<RankedModule>, ExecutionSummary), SearchError> {
+        let (pinned, mut meter) = module_step(modules, request, cancellation, deadline)?;
+        match pinned
+            .candidates(query, statistics, &mut meter)
+            .map_err(SearchError::Discovery)?
+        {
+            Some(candidates) => Ok((candidates, meter.finish())),
+            None => Err(no_progress(meter.finish(), 0)),
+        }
+    }
+}
+
+/// Checks a supplied module ranking `ranked` of a request that pins `builds`, given in
+/// repository order as `sorted` when they are valid: at most [`MODULE_DEPTH`] modules, each rank
+/// below it, ranks strictly ascending, no module twice, and every module of a pinned repository.
+fn validate_module_ranking(
+    ranked: &[ModuleRank],
+    builds: &[BuildPin],
+    sorted: Option<&[&BuildPin]>,
+) -> Result<(), SearchError> {
+    if ranked.is_empty() {
+        return Ok(());
+    }
+    if ranked.len() > MODULE_DEPTH {
+        return Err(SearchError::Invalid("module ranking size"));
+    }
+    if ranked.iter().any(|m| m.rank as usize >= MODULE_DEPTH) {
+        return Err(SearchError::Invalid("module rank"));
+    }
+    if ranked.windows(2).any(|w| w[0].rank >= w[1].rank) {
+        return Err(SearchError::Invalid("module rank order"));
+    }
+    let mut keys: Vec<&ModuleKey> = ranked.iter().map(|m| &m.key).collect();
+    keys.sort_unstable();
+    if keys.windows(2).any(|w| w[0] == w[1]) {
+        return Err(SearchError::Invalid("duplicate ranked module"));
+    }
+    let unpinned = match sorted {
+        Some(sorted) => (keys.iter())
+            .any(|k| (sorted.binary_search_by_key(&k.repository_id, |b| b.repository_id)).is_err()),
+        None => {
+            let mut pinned: Vec<RepositoryId> = builds.iter().map(|b| b.repository_id).collect();
+            pinned.sort_unstable();
+            (keys.iter()).any(|k| pinned.binary_search(&k.repository_id).is_err())
+        }
+    };
+    if unpinned {
+        return Err(SearchError::Invalid("ranked module repository"));
+    }
+    Ok(())
+}
+
+/// The pinned builds `builds`, pins that [`validate_builds`] returned, of a request with `scope`
+/// in the module index `modules`.
+fn pinned_builds<'s>(
+    modules: &'s DiscoverySnapshot,
+    scope: &ReadScope,
+    builds: &[&BuildPin],
+) -> Result<PinnedBuilds<'s>, SearchError> {
+    if modules.tenant_id() != scope.tenant_id() {
+        return Err(SearchError::Invalid("module ranking scope"));
+    }
+    modules
+        .pinned(scope.tenant_id(), builds)
+        .map_err(|error| match error {
+            DiscoveryError::MissingBuilds => SearchError::MissingBuilds,
+            error => SearchError::Discovery(error),
+        })
+}
+
+/// A module ranking round's pinned builds in the module index `modules` and meter: the request's
+/// scope, builds, budget and query are checked, the pinned builds are resolved
+/// ([`SearchError::MissingBuilds`] before any work is spent), and the query plan's preparation
+/// units are spent, as a search spends them; [`SearchError::NoProgress`] when the meter stops
+/// there.
+fn module_step<'s>(
+    modules: &'s DiscoverySnapshot,
+    request: &SearchRequest,
+    cancellation: Cancellation,
+    deadline: Instant,
+) -> Result<(PinnedBuilds<'s>, WorkMeter), SearchError> {
+    let started = Instant::now();
+    validate_scope(&request.scope)?;
+    request.budget.validate()?;
+    let builds = validate_builds(&request.scope, &request.builds)?;
+    let plan = match request.query.clone() {
+        QueryInput::Raw(ast) => QueryPlan::new(ast),
+        QueryInput::Prepared(query) => QueryPlan::from_prepared(query),
+    }?;
+    let pinned = pinned_builds(modules, &request.scope, &builds)?;
+    let mut meter = WorkMeter::with_deadline(
+        request.budget,
+        cancellation,
+        deadline.min(started + std::time::Duration::from_millis(request.budget.deadline_ms.into())),
+    )?;
+    if !meter.spend(plan.preparation_units()) {
+        return Err(no_progress(meter.finish(), 0));
+    }
+    Ok((pinned, meter))
 }
 
 /// A search's page as it commits candidates, with the position type `P` of its frontier.

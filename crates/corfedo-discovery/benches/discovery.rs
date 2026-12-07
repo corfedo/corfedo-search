@@ -1,6 +1,6 @@
-//! Times the per-step scope work of the module ranking: a tenant of one tiny module per
-//! repository, a read scope of every repository, and module texts that match nothing or a few
-//! modules, so the time is mostly scope and name work rather than scoring.
+//! Times the per-step pin work of the module ranking: a tenant of one tiny module per
+//! repository, every repository's build pinned, and module texts that match nothing or a few
+//! modules, so the time is mostly pin and name work rather than scoring.
 use corfedo_discovery::*;
 use corfedo_model::*;
 use std::{hint::black_box, time::Instant};
@@ -15,7 +15,7 @@ fn percentiles(mut samples: Vec<f64>) -> serde_json::Value {
     serde_json::json!({"samples":n,"p50_ms":samples[(n-1)/2],"p95_ms":at(95),"p99_ms":at(99)})
 }
 
-fn scope_cost(n: usize, filter: &dyn Fn(&str) -> bool) {
+fn pin_cost(n: usize, filter: &dyn Fn(&str) -> bool) {
     for repositories in [1_000u64, 10_000] {
         let started = Instant::now();
         let index = common::snapshot(
@@ -36,8 +36,7 @@ fn scope_cost(n: usize, filter: &dyn Fn(&str) -> bool) {
                 .collect(),
         );
         let fixture_ms = started.elapsed().as_secs_f64() * 1000.0;
-        let ids: Vec<u64> = (1..=repositories).collect();
-        let scope = common::scope(&ids);
+        let pins = index.builds();
         for (text, matches) in [("absentterm", "none"), ("needle", "few")] {
             let name = format!("module_ranking_{matches}");
             if !filter(&name) {
@@ -46,7 +45,8 @@ fn scope_cost(n: usize, filter: &dyn Fn(&str) -> bool) {
             let sample = || {
                 let mut meter =
                     WorkMeter::new(ExecutionBudget::default(), Cancellation::default()).unwrap();
-                match index.rank_modules(&scope, text, false, &mut meter).unwrap() {
+                let pinned = index.pinned(common::tenant(), &pins).unwrap();
+                match pinned.rank(&ModuleQuery::new(text, false), &mut meter) {
                     ModuleRanking::Ranked(modules) => modules.len(),
                     ModuleRanking::Stopped => panic!("the ranking stopped"),
                 }
@@ -82,5 +82,5 @@ fn main() {
     assert!(n > 0);
     // A non-numeric argument selects cases whose name contains it.
     let filter = args.iter().find(|v| v.parse::<usize>().is_err());
-    scope_cost(n, &|name| filter.is_none_or(|f| name.contains(f.as_str())));
+    pin_cost(n, &|name| filter.is_none_or(|f| name.contains(f.as_str())));
 }

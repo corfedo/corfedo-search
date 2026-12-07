@@ -1,4 +1,4 @@
-//! A module index of builds ranks the modules of the read scope, the same builds give the same
+//! A module index of builds ranks the modules of the pinned builds, the same builds give the same
 //! ranking, merged or not, and the ranking never returns a stopped ranking as complete.
 mod common;
 use common::*;
@@ -67,7 +67,7 @@ fn records_snapshot() -> DiscoverySnapshot {
 }
 
 #[test]
-fn records_rank_the_modules_of_the_read_scope() {
+fn records_rank_the_modules_of_the_pinned_builds() {
     let records = records_snapshot();
     assert_eq!(records.tenant_id(), tenant());
     assert_eq!(
@@ -107,16 +107,24 @@ fn a_meter_stop_is_never_a_shorter_ranking() {
     assert!(ranked(complete.clone()).len() > 2);
     for units in 1..work {
         let mut meter = meter(units);
-        let ranking = records
-            .rank_modules(&scope(&[1, 2, 3, 5]), "jwt auth handler", false, &mut meter)
-            .unwrap();
+        let ranking = rank_with(
+            &records,
+            &[1, 2, 3, 5],
+            "jwt auth handler",
+            false,
+            &mut meter,
+        );
         assert_eq!(ranking, ModuleRanking::Stopped, "{units} units");
         assert!(!meter.summary().complete());
     }
     let mut meter = meter(work);
-    let ranking = records
-        .rank_modules(&scope(&[1, 2, 3, 5]), "jwt auth handler", false, &mut meter)
-        .unwrap();
+    let ranking = rank_with(
+        &records,
+        &[1, 2, 3, 5],
+        "jwt auth handler",
+        false,
+        &mut meter,
+    );
     assert_eq!(ranking, complete);
 }
 
@@ -127,12 +135,9 @@ fn an_empty_module_text_ranks_nothing() {
         rank(&records, &[1, 2, 3, 5], "", false),
         (ModuleRanking::Ranked(vec![]), 0)
     );
-    let foreign = ReadScope::new(
-        "22222222-2222-4222-8222-222222222222".parse().unwrap(),
-        [repo(1)],
-    );
+    let foreign: TenantId = "22222222-2222-4222-8222-222222222222".parse().unwrap();
     assert!(matches!(
-        records.rank_modules(&foreign, "jwt auth", false, &mut meter(1 << 20)),
+        records.pinned(foreign, &pins(&records, &[1])),
         Err(DiscoveryError::Invalid(_))
     ));
 }
@@ -224,9 +229,7 @@ fn a_stop_before_a_late_candidate_of_the_first_hundred_is_stopped() {
     assert_eq!(complete[0], key(2, "late"));
     // The late module is scored last: every meter that ends before it stops the ranking.
     for units in 1..work {
-        let ranking = snapshot
-            .rank_modules(&scope(&[1, 2]), "alpha beta", false, &mut meter(units))
-            .unwrap();
+        let ranking = rank_with(&snapshot, &[1, 2], "alpha beta", false, &mut meter(units));
         assert_eq!(ranking, ModuleRanking::Stopped, "{units} units");
     }
 }

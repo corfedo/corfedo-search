@@ -17,6 +17,7 @@ use std::{
 mod check;
 mod render;
 mod search;
+pub use search::{ModuleRank, ModuleSource};
 mod select;
 mod symbols;
 mod tally;
@@ -201,7 +202,15 @@ pub(crate) fn select<'s>(
     scope: &ReadScope,
     requested: &[BuildPin],
 ) -> Result<Vec<&'s LoadedShard>, SearchError> {
-    let builds = validate_builds(scope, requested)?;
+    select_builds(snapshot, &validate_builds(scope, requested)?)
+}
+
+/// The shards of `builds`, pins that [`validate_builds`] returned, in position order, borrowed
+/// from `snapshot`.
+pub(crate) fn select_builds<'s>(
+    snapshot: &'s SearchSnapshot,
+    builds: &[&BuildPin],
+) -> Result<Vec<&'s LoadedShard>, SearchError> {
     let mut selected = Vec::with_capacity(builds.len());
     // Builds in repository order with their shards in partition order give position order.
     for build in builds {

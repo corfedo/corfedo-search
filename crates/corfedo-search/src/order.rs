@@ -4,6 +4,7 @@
 //! `i64::MAX - relevance` so that higher relevance sorts first. Parsing checks the shape only: a
 //! key of another projection or layout does not parse.
 use crate::{HitIdentity, RankKey, RepositoryRank, SymbolIdentity, SymbolRank};
+use corfedo_discovery::{ModuleKey, RankedModule};
 use corfedo_model::{FilePosition, RepositoryId};
 
 pub const FILE_MATCH: u8 = 1;
@@ -12,6 +13,7 @@ pub const REPOSITORY: u8 = 3;
 pub const USAGE: u8 = 4;
 pub const SYMBOL: u8 = 5;
 pub const TALLY: u8 = 6;
+pub const MODULE: u8 = 7;
 
 const POSITION_LEN: usize = 16;
 const RANK_LEN: usize = 8 + 4 + POSITION_LEN;
@@ -116,6 +118,48 @@ pub fn parse_symbol(key: &[u8]) -> Option<SymbolRank> {
             file: parse_position(&key[9..25])?,
             ordinal: u32::from_be_bytes(key[25..].try_into().ok()?),
         },
+    })
+}
+
+const MODULE_PREFIX: usize = 1 + 4 + 8;
+/// A ranked module of a module ranking across nodes: score descending, repository ID, directory,
+/// the order of [`RankedModule::rank_order`]. The score's bits are mapped so that their unsigned
+/// order is `f32::total_cmp`'s (a negative score's bits inverted, a positive score's sign bit
+/// set) and stored inverted; the directory's UTF-8 bytes end the key, so a directory that is a
+/// prefix of another sorts first, as strings do.
+pub fn module(module: &RankedModule) -> Vec<u8> {
+    let mut key = Vec::with_capacity(MODULE_PREFIX + module.key.directory.len());
+    key.push(MODULE);
+    let bits = module.score.to_bits();
+    let ascending = if bits >> 31 == 1 {
+        !bits
+    } else {
+        bits | 1 << 31
+    };
+    key.extend((!ascending).to_be_bytes());
+    key.extend(module.key.repository_id.get().to_be_bytes());
+    key.extend(module.key.directory.as_bytes());
+    key
+}
+
+/// The ranked module of a [`module`] key with its score's bits.
+pub fn parse_module(key: &[u8]) -> Option<RankedModule> {
+    if key.len() < MODULE_PREFIX || key[0] != MODULE {
+        return None;
+    }
+    let ascending = !u32::from_be_bytes(key[1..5].try_into().ok()?);
+    let bits = if ascending >> 31 == 1 {
+        ascending & !(1 << 31)
+    } else {
+        !ascending
+    };
+    Some(RankedModule {
+        key: ModuleKey {
+            repository_id: RepositoryId::new(u64::from_be_bytes(key[5..13].try_into().ok()?))
+                .ok()?,
+            directory: String::from_utf8(key[MODULE_PREFIX..].to_vec()).ok()?,
+        },
+        score: f32::from_bits(bits),
     })
 }
 

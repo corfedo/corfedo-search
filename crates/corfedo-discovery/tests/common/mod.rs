@@ -10,10 +10,6 @@ pub fn repo(id: u64) -> RepositoryId {
     RepositoryId::new(id).unwrap()
 }
 
-pub fn scope(ids: &[u64]) -> ReadScope {
-    ReadScope::new(tenant(), ids.iter().map(|r| repo(*r)))
-}
-
 pub fn content(id: u64, build: u128) -> ContentIdentity {
     ContentIdentity {
         tenant_id: tenant(),
@@ -139,6 +135,21 @@ pub fn snapshot(repositories: Vec<Repository>) -> DiscoverySnapshot {
         .unwrap()
 }
 
+/// An index of one uncharged segment per partition 0, each at its assignment revision.
+pub fn loaded(readers: &[(u64, std::sync::Arc<corfedo_shard::ShardReader>)]) -> DiscoverySnapshot {
+    let segments = (readers.iter())
+        .map(|(r, reader)| {
+            (
+                AssignmentRevision::new(*r).unwrap(),
+                segment(reader.clone()),
+            )
+        })
+        .collect();
+    DiscoverySnapshot::new(tenant())
+        .update(&[], &[], segments)
+        .unwrap()
+}
+
 /// The index with all its segments merged into one, uncharged.
 pub fn compacted(index: &DiscoverySnapshot) -> DiscoverySnapshot {
     let inputs = index.segments().to_vec();
@@ -161,7 +172,28 @@ pub fn meter(max_work_units: u64) -> WorkMeter {
     .unwrap()
 }
 
-/// The ranking of `text` over the repositories `ids` and the work it spent.
+/// The chosen builds of those of the repositories `ids` that have one.
+pub fn pins(snapshot: &DiscoverySnapshot, ids: &[u64]) -> Vec<BuildPin> {
+    (snapshot.builds().into_iter())
+        .filter(|b| ids.contains(&b.repository_id.get()))
+        .collect()
+}
+
+/// The ranking of `text` over the chosen builds of the repositories `ids`, spending from `meter`.
+pub fn rank_with(
+    snapshot: &DiscoverySnapshot,
+    ids: &[u64],
+    text: &str,
+    prefer_tests: bool,
+    meter: &mut WorkMeter,
+) -> ModuleRanking {
+    snapshot
+        .pinned(tenant(), &pins(snapshot, ids))
+        .unwrap()
+        .rank(&ModuleQuery::new(text, prefer_tests), meter)
+}
+
+/// The ranking of `text` over the chosen builds of the repositories `ids` and the work it spent.
 pub fn rank(
     snapshot: &DiscoverySnapshot,
     ids: &[u64],
@@ -169,20 +201,34 @@ pub fn rank(
     prefer_tests: bool,
 ) -> (ModuleRanking, u64) {
     let mut meter = meter(1 << 30);
-    let ranking = snapshot
-        .rank_modules(&scope(ids), text, prefer_tests, &mut meter)
-        .unwrap();
+    let ranking = rank_with(snapshot, ids, text, prefer_tests, &mut meter);
     (ranking, meter.summary().work_units)
 }
 
+/// The modules of a complete ranking, in rank order.
 pub fn ranked(ranking: ModuleRanking) -> Vec<ModuleKey> {
     match ranking {
-        ModuleRanking::Ranked(modules) => modules,
+        ModuleRanking::Ranked(modules) => modules.into_iter().map(|m| m.key).collect(),
         ModuleRanking::Stopped => panic!("the ranking stopped"),
     }
 }
 
-/// The modules ranked for `text` over the repositories `ids`.
+/// The modules of a complete ranking with the bits of their scores, in rank order.
+pub fn scored(ranking: ModuleRanking) -> Vec<(ModuleKey, u32)> {
+    match ranking {
+        ModuleRanking::Ranked(modules) => exact(&modules),
+        ModuleRanking::Stopped => panic!("the ranking stopped"),
+    }
+}
+
+/// Ranked modules with the bits of their scores.
+pub fn exact(modules: &[RankedModule]) -> Vec<(ModuleKey, u32)> {
+    (modules.iter())
+        .map(|m| (m.key.clone(), m.score.to_bits()))
+        .collect()
+}
+
+/// The modules ranked for `text` over the chosen builds of the repositories `ids`.
 pub fn order(snapshot: &DiscoverySnapshot, ids: &[u64], text: &str) -> Vec<ModuleKey> {
     ranked(rank(snapshot, ids, text, false).0)
 }

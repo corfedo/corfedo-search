@@ -63,7 +63,7 @@ fn index_of(readers: &[(u64, Arc<corfedo_shard::ShardReader>)]) -> DiscoverySnap
 }
 
 #[test]
-fn a_repository_ranks_its_chosen_build_only() {
+fn a_repository_ranks_its_pinned_build_only() {
     let r = readers();
     // The later build of repository 1 at the same revision, and the earlier one at a later
     // revision.
@@ -77,8 +77,8 @@ fn a_repository_ranks_its_chosen_build_only() {
     assert_eq!(both.builds(), chosen.builds());
     assert_eq!(both.module_count(), 7 + 12 + 5);
     assert_eq!(rankings(&both), rankings(&chosen));
-    // A merged segment that also holds the build not chosen counts only the chosen one's
-    // modules in the statistics.
+    // The rankings pin the chosen builds. A merged segment that also holds the build that is
+    // not chosen counts only the pinned one's modules in the statistics.
     assert_eq!(rankings(&compacted(&both)), rankings(&chosen));
     let revised = both
         .update(&[], &[(r[0].reference().id(), revision(2))], vec![])

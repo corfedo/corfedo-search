@@ -8,10 +8,10 @@ pub struct ModuleKey {
 }
 
 /// The module ranking of a search step.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ModuleRanking {
-    /// The first modules in rank order, complete.
-    Ranked(Vec<ModuleKey>),
+    /// The first modules in rank order with their scores, complete.
+    Ranked(Vec<crate::RankedModule>),
     /// The meter stopped the ranking before it finished; no modules are ranked.
     Stopped,
 }
@@ -24,4 +24,7 @@ pub enum DiscoveryError {
     Model(#[from] ModelError),
     #[error("invalid module index")]
     Artifact,
+    /// The partition 0 of a pinned build is not loaded in the module index.
+    #[error("pinned builds are not loaded in the module index")]
+    MissingBuilds,
 }
