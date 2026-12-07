@@ -138,6 +138,10 @@ pub struct Node {
     pub config: SearchConfig,
     pub identity: NodeIdentity,
     pub compute: corfedo_runtime::Compute,
+    /// The ranking lane: the admission of the module ranking rounds, on their own
+    /// [ranking slots](SearchConfig::ranking_slots) with as many waiting places as `compute`.
+    /// A ranking call takes no compute slot and no search worker.
+    pub ranking: corfedo_runtime::Compute,
     /// Extra search workers; each holds a `compute` slot while it scans.
     pub workers: WorkerPool,
     /// Published readiness: a current Control registration, valid certificates, and whether the node is loaded.
@@ -191,6 +195,7 @@ impl Node {
         let cache = cache::Cache::open(config.common.data_dir.join("cache"))?;
         let recovered = cache.recover(config.max_disk_bytes)?;
         let compute = corfedo_runtime::Compute::new(config.compute_slots, config.compute_queue)?;
+        let ranking = corfedo_runtime::Compute::new(config.ranking_slots(), config.compute_queue)?;
         let mut limits = WorkerLimits::for_node(config.compute_slots);
         limits.query_threads = config.query_threads.unwrap_or(limits.query_threads);
         limits.tenant_workers = config.tenant_workers.unwrap_or(limits.tenant_workers);
@@ -203,6 +208,7 @@ impl Node {
                 .common
                 .node_identity(corfedo_runtime::identity::EngineRole::Search)?,
             compute,
+            ranking,
             workers,
             config,
             stores,
@@ -275,11 +281,11 @@ impl Node {
         self.changes.send_modify(|v| *v = v.wrapping_add(1));
     }
 
-    /// Stops compute admission, waits for running requests and then stops the search
-    /// worker pool. Requests running during the drain keep their extra workers; new extra
-    /// workers are refused once admission stops.
+    /// Stops compute admission and the ranking lane, waits for the requests running on either
+    /// and then stops the search worker pool. Requests running during the drain keep their extra
+    /// workers; new extra workers are refused once admission stops.
     pub async fn drain(self: &Arc<Self>) {
-        self.compute.join().await;
+        tokio::join!(self.compute.join(), self.ranking.join());
         let node = self.clone();
         let _ = tokio::task::spawn_blocking(move || node.workers.shutdown()).await;
     }

@@ -24,7 +24,7 @@ FileDescriptor[] descriptors = { CommonReflection.Descriptor, ContentReflection.
     IndexingReflection.Descriptor, IndexerReflection.Descriptor, FleetReflection.Descriptor, NodeReflection.Descriptor };
 if (descriptors.Any(d => d.Package != "corfedo.engine.v1")) throw new Exception("package mismatch");
 var paths = descriptors.SelectMany(d => d.Services).SelectMany(s => s.Methods.Select(m => $"/{s.FullName}/{m.Name}")).ToHashSet();
-if (paths.Count != 19) throw new Exception("service method count mismatch");
+if (paths.Count != 21) throw new Exception("service method count mismatch");
 // Generated server bases compile without source projects or generation tools.
 Type[] bases = { typeof(EngineContent.EngineContentBase), typeof(EngineQuery.EngineQueryBase),
     typeof(BuildCoordinator.BuildCoordinatorBase), typeof(EngineFleet.EngineFleetBase), typeof(EngineNodeLifecycle.EngineNodeLifecycleBase) };
@@ -32,13 +32,15 @@ if (bases.Length != descriptors.Sum(d => d.Services.Count)) throw new Exception(
 var invoker = new RecordingInvoker();
 new EngineQuery.EngineQueryClient(invoker).Search(new SearchRequest());
 new EngineQuery.EngineQueryClient(invoker).Tally(new TallyRequest());
+new EngineQuery.EngineQueryClient(invoker).ModuleStatistics(new ModuleStatisticsRequest());
+new EngineQuery.EngineQueryClient(invoker).RankModules(new RankModulesRequest());
 new EngineContent.EngineContentClient(invoker).ReadFile(new ReadFileRequest());
 new EngineContent.EngineContentClient(invoker).ReadChunks(new ReadChunksRequest());
 new BuildCoordinator.BuildCoordinatorClient(invoker).CompleteBuild(new CompleteBuildRequest());
 using var watch = new EngineFleet.EngineFleetClient(invoker).WatchAssignments(new WatchAssignmentsRequest());
 new EngineNodeLifecycle.EngineNodeLifecycleClient(invoker).Heartbeat(new HeartbeatRequest());
-if (invoker.Paths.Count != 7 || invoker.Paths.Any(p => !paths.Contains(p))) throw new Exception("generated service path mismatch");
-Console.WriteLine($"{cases.Count} wire cases verified in C#, 19 descriptor paths, 5 generated clients/server bases");
+if (invoker.Paths.Count != 9 || invoker.Paths.Any(p => !paths.Contains(p))) throw new Exception("generated service path mismatch");
+Console.WriteLine($"{cases.Count} wire cases verified in C#, 21 descriptor paths, 5 generated clients/server bases");
 
 internal sealed class RecordingInvoker : CallInvoker
 {

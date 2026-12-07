@@ -30,6 +30,7 @@ impl Node {
         let memory = self.memory.usage();
         let overlap = self.overlap.usage();
         let (active, queued) = self.compute.activity();
+        let (ranking, ranking_queued) = self.ranking.activity();
         let current = s
             .tasks
             .values()
@@ -38,6 +39,8 @@ impl Node {
         tracing::info!(
             corfedo_active_requests = active,
             corfedo_queued_requests = queued,
+            corfedo_active_ranking_requests = ranking,
+            corfedo_queued_ranking_requests = ranking_queued,
             corfedo_desired = s.tasks.len(),
             corfedo_loads = self.running.load(Ordering::Acquire),
             corfedo_draining = self.running.load(Ordering::Acquire).saturating_sub(current),

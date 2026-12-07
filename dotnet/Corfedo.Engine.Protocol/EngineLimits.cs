@@ -26,5 +26,10 @@ namespace Corfedo.Engine.Protocol.V1
         /// indexer treats an assignment with another name as a protocol violation.
         /// </summary>
         public const int MaxRepositoryNameBytes = 256;
+        /// <summary>
+        /// Modules of one module ranking list, at most: a node's <c>RankModules</c> candidates, the cut a caller keeps of the
+        /// merged lists, and a search request's <c>module_ranking</c>, whose ranks are below this value.
+        /// </summary>
+        public const int MaxRankedModules = 100;
     }
 }

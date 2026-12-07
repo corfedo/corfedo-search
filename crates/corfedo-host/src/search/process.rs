@@ -48,6 +48,7 @@ pub async fn run(config: SearchConfig, stop: CancellationToken) -> Result<()> {
         managed_memory_bytes = c.managed_memory_bytes(),
         overlap_pool_bytes = c.overlap_pool(), max_disk_bytes = c.max_disk_bytes,
         loads = c.loads, transfer_bytes = c.transfer_bytes, compute_slots = c.compute_slots,
+        ranking_slots = c.ranking_slots(),
         "search node started");
     let closing = CancellationToken::new();
     let mut serving = tokio::spawn(serve(

@@ -178,6 +178,35 @@ internal static class WireCases
             var invalid = Pin(); invalid.Build.BuildId = ByteString.CopyFrom(new byte[length]);
             cases[$"invalid-build-uuid-{length}"] = invalid;
         }
+        AddModuleRankingCases(cases);
         return cases;
+    }
+
+    /// <summary>The module ranking rounds and a search with a supplied ranking, which an empty list keeps present.</summary>
+    private static void AddModuleRankingCases(Dictionary<string, IMessage> cases)
+    {
+        var scope = new ReadScope { TenantId = Uuid(Tenant), RepositoryIds = { ulong.MaxValue } };
+        var budget = new ExecutionBudget { DeadlineMs = 5000, MaxWorkUnits = 1_000_000 };
+        var query = new SearchAst { Text = new TextNode { Text = "retry budget" } };
+        var summary = new ExecutionSummary { WorkUnits = 77 };
+        var part = new ModuleStatisticsPart { Revision = 1, TermsDigest = ByteString.CopyFrom(Enumerable.Range(0, 32).Select(n => (byte)n).ToArray()),
+            Modules = 1_204_311, FieldTokens = { 48_120_774, 9_310_552, 131_027_118, ulong.MaxValue },
+            DocumentFrequencies = { 9_812, 1_377, 40_219, 2_904, 0, 12, 3, 0 },
+            Names = { new RepositoryNameMatch { RepositoryId = ulong.MaxValue, Namespace = "acme/платформа", Leaf = true, Covered = 2 } } };
+        SearchRequest Search(ModuleRanking ranking) => new() { Scope = scope, Query = query,
+            Options = new() { PageSize = 20, SnippetBytes = 1024, MaxFileBytes = 1048576 }, Budget = budget, Builds = Pins(Pin()), ModuleRanking = ranking };
+        cases["module-search-ranked"] = Search(new ModuleRanking { Modules = {
+            new ModuleRank { RepositoryId = ulong.MaxValue, Directory = "src/界", Rank = 0 },
+            new ModuleRank { RepositoryId = ulong.MaxValue, Directory = ".", Rank = 99 } } });
+        cases["module-search-unranked"] = Search(new ModuleRanking());
+        cases["module-search-page"] = new SearchPage { ResultType = SearchResultType.FileMatch, Execution = summary, ModuleRanking = ModuleRankingSource.Supplied };
+        cases["module-statistics-request"] = new ModuleStatisticsRequest { Scope = scope, Query = query, Budget = budget, Builds = Pins(Pin()) };
+        cases["module-statistics-response"] = new ModuleStatisticsResponse { Statistics = new ModuleStatisticsResult { Statistics = part, Execution = summary } };
+        cases["module-statistics-missing-builds"] = new ModuleStatisticsResponse { MissingBuilds = new MissingSearchBuilds() };
+        cases["module-rank-request"] = new RankModulesRequest { Scope = scope, Query = query, Budget = budget, Builds = Pins(Pin()), Statistics = { part, part } };
+        // The engine's module order key of a module of repository ulong.MaxValue in "src/界" with score 0.75.
+        var order = ByteString.CopyFrom(Convert.FromHexString("0740bfffffffffffffffffffff7372632fe7958c"));
+        cases["module-rank-response"] = new RankModulesResponse { Candidates = new ModuleCandidates { Modules = { new RankedModule { Order = order } }, Execution = summary } };
+        cases["module-rank-no-progress"] = new RankModulesResponse { NoProgress = new NoSearchProgress { Reason = PartialReason.WorkLimit, Execution = summary } };
     }
 }

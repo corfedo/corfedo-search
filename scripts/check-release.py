@@ -74,6 +74,6 @@ with tempfile.TemporaryDirectory(prefix="corfedo-release-") as temporary:
         # The release workflow publishes to nuget.org, the feed consumers restore from, and mirrors to GitHub Packages.
         "sha256": digest, "feed": "https://api.nuget.org/v3/index.json",
         "mirror_feed": "https://nuget.pkg.github.com/corfedo/index.json",
-        "indexer_protocol_versions": [1], "search_protocol_versions": [1], "supported_artifact_formats": [1], "wire_cases": wire_cases,
+        "indexer_protocol_versions": [1], "search_protocol_versions": [1, 2], "supported_artifact_formats": [1], "wire_cases": wire_cases,
         "checks": checks}, indent=2) + "\n")
 print(f"Validated committed revision {revision}; reproducible package SHA-256 {digest}")

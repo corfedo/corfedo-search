@@ -970,8 +970,13 @@ impl p::engine_node_lifecycle_server::EngineNodeLifecycle for FakePlatform {
             r.engine_release,
             corfedo_runtime::compatibility::ENGINE_RELEASE
         );
+        // A search node lists version 2 beside 1; Control selects 1 for both roles.
         let protocol_version = 1;
-        assert_eq!(r.supported_protocol_versions, vec![protocol_version]);
+        let supported = match p::NodeRole::try_from(r.role) {
+            Ok(p::NodeRole::Search) => vec![1, 2],
+            _ => vec![1],
+        };
+        assert_eq!(r.supported_protocol_versions, supported);
         assert_eq!(
             r.supported_artifact_formats,
             corfedo_runtime::compatibility::artifact_formats()

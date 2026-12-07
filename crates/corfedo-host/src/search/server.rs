@@ -1,7 +1,9 @@
 //! Bounded adapters around validated domain mappings. Callers are authenticated by the listener's mutual TLS.
 use super::Node;
-use corfedo_protocol::{MAX_MESSAGE_BYTES, engine as p, mapping::MappingError};
+use corfedo_discovery::index::DiscoverySnapshot;
+use corfedo_protocol::{MAX_MESSAGE_BYTES, engine as p, mapping::MappingError, serving};
 use corfedo_runtime::{deadline, identity::Credentials};
+use corfedo_search::ModuleSource;
 use prost::Message;
 use std::sync::Arc;
 use tonic::{Request, Response, Status};
@@ -46,8 +48,8 @@ fn bounded<T: Message>(value: T) -> Result<T, Status> {
     }
 }
 
-/// A response of search or the tally, and the execution summary in it that receives the compute
-/// timing.
+/// A response of search, the tally or a module ranking round, and the execution summary in it
+/// that receives the compute timing.
 trait StepResponse: Message + for<'a> From<&'a corfedo_search::NoProgress> + Send + 'static {
     fn missing_builds() -> Self;
     fn invalid_query(reason: p::QueryError) -> Self;
@@ -110,10 +112,82 @@ impl StepResponse for p::TallyResponse {
     }
 }
 
+impl StepResponse for p::ModuleStatisticsResponse {
+    fn missing_builds() -> Self {
+        Self {
+            result: Some(p::module_statistics_response::Result::MissingBuilds(
+                p::MissingSearchBuilds {},
+            )),
+        }
+    }
+
+    fn invalid_query(reason: p::QueryError) -> Self {
+        Self {
+            result: Some(p::module_statistics_response::Result::InvalidQuery(
+                p::InvalidQuery {
+                    reason: reason as i32,
+                },
+            )),
+        }
+    }
+
+    fn execution(&mut self) -> Option<&mut p::ExecutionSummary> {
+        match self.result.as_mut()? {
+            p::module_statistics_response::Result::Statistics(part) => {
+                Some(part.execution.get_or_insert_default())
+            }
+            p::module_statistics_response::Result::NoProgress(stop) => {
+                Some(stop.execution.get_or_insert_default())
+            }
+            _ => None,
+        }
+    }
+}
+
+impl StepResponse for p::RankModulesResponse {
+    fn missing_builds() -> Self {
+        Self {
+            result: Some(p::rank_modules_response::Result::MissingBuilds(
+                p::MissingSearchBuilds {},
+            )),
+        }
+    }
+
+    fn invalid_query(reason: p::QueryError) -> Self {
+        Self {
+            result: Some(p::rank_modules_response::Result::InvalidQuery(
+                p::InvalidQuery {
+                    reason: reason as i32,
+                },
+            )),
+        }
+    }
+
+    fn execution(&mut self) -> Option<&mut p::ExecutionSummary> {
+        match self.result.as_mut()? {
+            p::rank_modules_response::Result::Candidates(candidates) => {
+                Some(candidates.execution.get_or_insert_default())
+            }
+            p::rank_modules_response::Result::NoProgress(stop) => {
+                Some(stop.execution.get_or_insert_default())
+            }
+            _ => None,
+        }
+    }
+}
+
+/// The tenant's module index in service when a search without a supplied ranking or a module
+/// ranking round starts. Until the tenant's first loads end it is an index without builds, which
+/// holds no pinned build, so a step that ranks modules answers `missing_builds`.
+fn step_modules(node: &Node, tenant: corfedo_model::TenantId) -> DiscoverySnapshot {
+    node.module_index(tenant)
+        .unwrap_or_else(|| DiscoverySnapshot::new(tenant))
+}
+
 /// The step deadline: the earlier of the call deadline and the request budget's deadline from now.
-/// Search, the tally, declaration lookup and usages pass it to compute as the step and the call
-/// deadline as the call, so a result their engine returns at the step deadline reaches the
-/// caller; the other handlers pass one deadline as both.
+/// Search, the tally, the module ranking rounds, declaration lookup and usages pass it to their
+/// admission as the step and the call deadline as the call, so a result their engine returns at
+/// the step deadline reaches the caller; the other handlers pass one deadline as both.
 fn budget_deadline(
     until: std::time::Instant,
     budget: Option<&p::ExecutionBudget>,
@@ -135,12 +209,14 @@ fn check_scope(scope: &corfedo_model::ReadScope) -> Result<(), Status> {
 }
 
 impl Services {
-    /// Runs one step of search or the tally on a compute slot and maps its outcome.
+    /// Runs one step of search, the tally or a module ranking round on a slot of `admission`
+    /// (the node's compute slots, or its ranking lane for the rounds) and maps its outcome.
     /// `run` converts and checks the request and calls the engine with the cancellation and `step`;
     /// a query the engine does not run, in the request or in the engine, is `SearchError::Query`
     /// and answers `invalid_query`.
     async fn step<R: StepResponse>(
         &self,
+        admission: &corfedo_runtime::Compute,
         call: std::time::Instant,
         step: std::time::Instant,
         run: impl FnOnce(
@@ -151,9 +227,7 @@ impl Services {
         + 'static,
     ) -> Result<Response<R>, Status> {
         let node = self.node.clone();
-        let (mut response, timing) = self
-            .node
-            .compute
+        let (mut response, timing) = admission
             .run_timed(call, step, move |cancel| {
                 node.ensure_serving()?;
                 match run(&node, cancel)? {
@@ -183,19 +257,78 @@ impl p::engine_query_server::EngineQuery for Services {
         let call = deadline(&request)?;
         let wire = request.into_inner();
         let step = budget_deadline(call, wire.budget.as_ref());
-        self.step(call, step, move |node, cancel| {
+        self.step(&self.node.compute, call, step, move |node, cancel| {
             let input: corfedo_search::SearchRequest = match (&wire).try_into() {
                 Err(MappingError::Query(error)) => return Ok(Err(error.into())),
                 input => input.map_err(mapping)?,
             };
             check_scope(&input.scope)?;
+            let supplied = serving::module_ranking(&wire).map_err(mapping)?;
             let result_type = input.options.result_type;
-            // The tenant's module index in service when the step starts; none before its first.
-            let modules = node.module_index(input.scope.tenant_id());
+            // A supplied ranking, else the tenant's module index in service when the step starts.
+            let index;
+            let (modules, ranking) = match &supplied {
+                Some(ranked) => (
+                    ModuleSource::Ranked(ranked),
+                    p::ModuleRankingSource::Supplied,
+                ),
+                None => {
+                    index = step_modules(node, input.scope.tenant_id());
+                    (ModuleSource::Index(&index), p::ModuleRankingSource::Node)
+                }
+            };
             Ok(node
                 .search()
-                .search_with_workers(modules.as_ref(), input, cancel, step, Some(&node.workers))
-                .map(|page| corfedo_protocol::serving::search_response(&page, result_type)))
+                .search_with_modules(Some(modules), input, cancel, step, Some(&node.workers))
+                .map(|page| serving::search_response(&page, result_type, ranking)))
+        })
+        .await
+    }
+
+    async fn module_statistics(
+        &self,
+        request: Request<p::ModuleStatisticsRequest>,
+    ) -> Result<Response<p::ModuleStatisticsResponse>, Status> {
+        let call = deadline(&request)?;
+        let wire = request.into_inner();
+        let step = budget_deadline(call, wire.budget.as_ref());
+        self.step(&self.node.ranking, call, step, move |node, cancel| {
+            let (input, query) = match serving::module_statistics_request(&wire) {
+                Err(MappingError::Query(error)) => return Ok(Err(error.into())),
+                input => input.map_err(mapping)?,
+            };
+            check_scope(&input.scope)?;
+            let modules = step_modules(node, input.scope.tenant_id());
+            Ok(node
+                .search()
+                .module_statistics(&modules, &input, &query, cancel, step)
+                .map(|(statistics, execution)| {
+                    serving::module_statistics_response(&statistics, &query, &execution)
+                }))
+        })
+        .await
+    }
+
+    async fn rank_modules(
+        &self,
+        request: Request<p::RankModulesRequest>,
+    ) -> Result<Response<p::RankModulesResponse>, Status> {
+        let call = deadline(&request)?;
+        let wire = request.into_inner();
+        let step = budget_deadline(call, wire.budget.as_ref());
+        self.step(&self.node.ranking, call, step, move |node, cancel| {
+            let (input, query, statistics) = match serving::rank_modules_request(&wire) {
+                Err(MappingError::Query(error)) => return Ok(Err(error.into())),
+                input => input.map_err(mapping)?,
+            };
+            check_scope(&input.scope)?;
+            let modules = step_modules(node, input.scope.tenant_id());
+            Ok(node
+                .search()
+                .module_candidates(&modules, &input, &query, &statistics, cancel, step)
+                .map(|(candidates, execution)| {
+                    serving::rank_modules_response(&candidates, &execution)
+                }))
         })
         .await
     }
@@ -207,7 +340,7 @@ impl p::engine_query_server::EngineQuery for Services {
         let call = deadline(&request)?;
         let wire = request.into_inner();
         let step = budget_deadline(call, wire.budget.as_ref());
-        self.step(call, step, move |node, cancel| {
+        self.step(&self.node.compute, call, step, move |node, cancel| {
             let input: corfedo_search::TallyRequest = match (&wire).try_into() {
                 Err(MappingError::Query(error)) => return Ok(Err(error.into())),
                 input => input.map_err(mapping)?,
@@ -455,6 +588,13 @@ impl p::engine_content_server::EngineContent for Services {
     }
 }
 
+/// The calls one connection may have in flight: the places of the compute admission (slots and
+/// waiting places) and of the ranking lane (ranking slots and as many waiting places), so a
+/// connection's compute calls do not hold back its ranking calls.
+fn connection_calls(config: &corfedo_runtime::SearchConfig) -> usize {
+    config.compute_slots + config.compute_queue + config.ranking_slots() + config.compute_queue
+}
+
 /// Serves the engine services over mutual TLS. When `stop` is cancelled the open health watches end, the listener
 /// stops accepting and the call returns after the running requests. Each handshake serves the node's
 /// current workload certificate and accepts only a caller whose certificate names one of `gateway_ids`.
@@ -488,9 +628,7 @@ pub async fn serve(
         .http2_keepalive_interval(Some(std::time::Duration::from_secs(30)))
         .http2_keepalive_timeout(Some(std::time::Duration::from_secs(10)))
         .layer(corfedo_telemetry::propagation::GrpcTraceLayer)
-        .concurrency_limit_per_connection(
-            services.node.config.compute_slots + services.node.config.compute_queue,
-        )
+        .concurrency_limit_per_connection(connection_calls(&services.node.config))
         .add_service(health_service)
         .add_service(
             p::engine_query_server::EngineQueryServer::new(services.clone())
@@ -506,3 +644,7 @@ pub async fn serve(
         .await?;
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/search_connection_calls.rs"]
+mod connection_calls_tests;

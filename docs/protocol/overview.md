@@ -13,7 +13,7 @@ The engine services are not a public API: SDKs and `corfedo-cli` use the platfor
 | `EngineNodeLifecycle` | `node.proto` | Control | both roles | `RegisterNode`, `Heartbeat`, `StopNode` |
 | `EngineFleet` | `fleet.proto` | Control | search nodes | `WatchAssignments`, `ReportReadiness` |
 | `BuildCoordinator` | `indexing.proto` | Control | indexers | `ClaimBuilds`, `RenewBuildLease`, `ReportBuildProgress`, `CompleteBuild`, `ListCachePurges` |
-| `EngineQuery` | `query.proto` | search nodes | platform Gateways | `Search`, `Tally`, `Hydrate`, `LookupSymbols`, `FindUsages` |
+| `EngineQuery` | `query.proto` | search nodes | platform Gateways | `Search`, `ModuleStatistics`, `RankModules`, `Tally`, `Hydrate`, `LookupSymbols`, `FindUsages` |
 | `EngineContent` | `content.proto` | search nodes | platform Gateways | `ReadFile`, `ListSymbols`, `ListTree`, `ReadChunks` |
 
 `common.proto` and `indexer.proto` hold shared messages. The search listener also serves `grpc.health.v1.Health`,
@@ -23,6 +23,41 @@ scopes, and an empty repository scope denies access.
 
 [Node lifecycle](node-lifecycle.md) describes the lifecycle and fleet calls, and [builds and
 completion](builds-and-completion.md) the build calls.
+
+### Module ranking across nodes
+
+A file's rank depends on the rank of its module, and a node ranks only the modules of the builds a request pins.
+When a search's pinned builds are spread over several nodes, the caller ranks the modules first, so that every node
+ranks them alike. A search that one node answers needs nothing more and stays one `Search` call.
+
+A group is the pins the caller sends to one node. Send each group the same scope, query and pins in all three
+calls:
+
+1. `ModuleStatistics` to every group. Each answers with a statistics part. When no part has terms (every part's
+   `document_frequencies` is empty), the query has nothing to rank: skip `RankModules` and send each `Search` an
+   empty `module_ranking`.
+2. `RankModules` to every group, with the parts of all groups, forwarded unchanged. Each answers with up to
+   `MaxRankedModules` modules as order keys. A key names one module, and the repository ID and directory decode
+   from it (see `query.proto`).
+3. Merge the lists of all groups by order key, compared as unsigned bytes, lowest first, and keep the first
+   `MaxRankedModules`. A module's rank is its position in this cut, from 0. Then send `Search` to every group with a
+   `module_ranking` of the modules of its own repositories and their ranks, the same on every page.
+
+`ModuleStatistics` and `RankModules` return a complete part or list, never a partial one. Both answer
+`missing_builds` when the node does not hold the module index of a pinned build, which includes a node where the
+tenant's first loads have not ended, `invalid_query` as `Search` does, and `no_progress` when a step stops on its
+budget, step deadline or cancellation. A file `Search` without a supplied ranking answers `missing_builds` the
+same way when its query has a module text. A `missing_builds` answer of these three calls comes before the step
+spends any work. `RankModules` answers `INVALID_ARGUMENT` for parts that do not belong together, such as parts of
+another ranking revision or query, or a repository in two parts, and for more than 10,000 parts or more than
+10,000 `names` entries over all parts. `Search` answers `INVALID_ARGUMENT` for a ranking of more than
+`MaxRankedModules` modules, a rank of `MaxRankedModules` or more, ranks that do not ascend, a module listed twice
+or a module outside its pinned repositories.
+
+Each `SearchPage` states in `module_ranking` which ranking it used: `NODE` for its own, `SUPPLIED` for the
+request's, an empty one included. A node that implements only protocol version 1 ignores a supplied ranking. When
+you supplied one, drop a page that does not state `SUPPLIED`. A node that serves these calls lists protocol
+version 2.
 
 ## Binding ownership
 
@@ -49,7 +84,7 @@ Four numbers describe compatibility. Each changes for its own reason, and none f
 
 | Number | Source | Current | Meaning |
 | --- | --- | --- | --- |
-| Protocol version | `corfedo_protocol::SEARCH_PROTOCOL_VERSIONS`, `INDEXER_PROTOCOL_VERSIONS` | 1 | Wire version, per role. |
+| Protocol version | `corfedo_protocol::SEARCH_PROTOCOL_VERSIONS`, `INDEXER_PROTOCOL_VERSIONS` | search 1 and 2, indexer 1 | Wire version, per role. |
 | Artifact format | `corfedo_shard::FORMAT_VERSION` | 1 | Layout of persisted artifacts, in `ArtifactReference.format_version`. |
 | Build output revision | `corfedo_indexer::OUTPUT_REVISION`, `MIN_READ_OUTPUT_REVISION` | 2, 2 | Which output the same commit and inputs build to. |
 | Release | Workspace version in `Cargo.toml` | SemVer | The engine release and the package version. |
@@ -58,7 +93,9 @@ Four numbers describe compatibility. Each changes for its own reason, and none f
 `supported_artifact_formats`. Control answers an accepted registration with one `EngineCompatibilitySelection`
 (`protocol_version`, `artifact_format`), or rejects it with `UNSUPPORTED_PROTOCOL` or
 `UNSUPPORTED_ARTIFACT_FORMAT`. The node checks that the selection is one it implements. A search node refuses an
-assigned artifact whose format it does not load.
+assigned artifact whose format it does not load. Search version 2 adds the [module ranking
+calls](#module-ranking-across-nodes) and the supplied ranking on `Search`. A search node of this release lists 1
+and 2, and serves the same calls whichever version Control selects.
 
 **Build output revision.** `OUTPUT_REVISION` is incremented with every change that builds the same commit and
 inputs to different artifacts, and with no other change. Such changes include extraction, the credential
@@ -92,6 +129,7 @@ capability the node registers. The C# package ships the constants as `EngineLimi
 | `MaxParts` | 16 | Parts of one assignment set; any set within `MaxNodeAssignments` fits. |
 | `MaxRepositoryNameBytes` | 256 | UTF-8 bytes of a build assignment's repository name. |
 | `ShardLoadBytes` | 869,632 | Transient memory of a shard load. |
+| `MaxRankedModules` | 100 | Modules of one module ranking list. |
 
 [Memory](../operations/memory.md) explains how the memory constants are charged.
 

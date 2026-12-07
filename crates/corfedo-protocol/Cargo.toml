@@ -17,16 +17,14 @@ tonic-prost.workspace = true
 corfedo-model.workspace = true
 corfedo-query.workspace = true
 corfedo-search.workspace = true
+corfedo-discovery.workspace = true
+corfedo-shard.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 
 [build-dependencies]
 tonic-prost-build.workspace = true
 protoc-bin-vendored.workspace = true
-
-[dev-dependencies]
-corfedo-discovery.workspace = true
-corfedo-shard.workspace = true
-sha2.workspace = true
 
 [lints]
 workspace = true

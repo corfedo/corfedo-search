@@ -81,7 +81,7 @@ SIGINT and SIGTERM stop the process. A search node stops in this order:
    until they have Control's update.
 3. Open `grpc.health.v1.Health/Watch` streams end, the listener stops accepting, and running requests end.
    Their own deadlines bound this step; the stop has no other deadline.
-4. Loads stop, compute admission closes, and the search worker pool stops and its threads exit.
+4. Loads stop, compute admission and the ranking lane close, and the search worker pool stops and its threads exit.
 5. The process exits.
 
 A `StopNode` call that fails, times out or is refused changes nothing in this order: Control then learns of the

@@ -28,6 +28,12 @@ pub const FILE_DESCRIPTOR_SET: &[u8] = tonic::include_file_descriptor_set!("corf
 /// Maximum encoded gRPC message size for engine adapters. Apply this explicitly
 /// to generated clients/servers in runtime composition.
 pub const MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
+/// Modules of one module ranking list, at most: a node's `RankModules` candidates, the cut a
+/// caller keeps of them, and a search request's supplied `module_ranking`.
+pub const MAX_RANKED_MODULES: usize = corfedo_discovery::MODULE_DEPTH;
+/// The ranking revision a node's statistics parts name; `RankModules` sums only parts of its own
+/// revision.
+pub const MODULE_RANKING_REVISION: u32 = corfedo_discovery::RANKING_REVISION;
 pub mod mapping;
 pub mod parts;
 
@@ -35,4 +41,7 @@ pub mod serving;
 
 /// Implemented role-specific wire versions; artifact formats are independent.
 pub const INDEXER_PROTOCOL_VERSIONS: &[u32] = &[1];
-pub const SEARCH_PROTOCOL_VERSIONS: &[u32] = &[1];
+/// Search version 2 is version 1 with the `ModuleStatistics` and `RankModules` calls and a
+/// search's supplied `module_ranking`, which a node of version 1 ignores. A node lists both; the
+/// version Control selects does not change what it serves.
+pub const SEARCH_PROTOCOL_VERSIONS: &[u32] = &[1, 2];

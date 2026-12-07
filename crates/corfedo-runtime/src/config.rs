@@ -266,6 +266,14 @@ impl SearchConfig {
             .saturating_sub(self.overlap_pool())
     }
 
+    /// The ranking slots: the slots the module ranking rounds (`ModuleStatistics`, `RankModules`)
+    /// run on, apart from the compute slots. One per 8 compute slots, at least one; no setting
+    /// changes it. As many ranking calls wait for a ranking slot as `compute_queue` lets compute
+    /// calls wait for a compute slot.
+    pub fn ranking_slots(&self) -> usize {
+        (self.compute_slots / 8).max(1)
+    }
+
     pub fn validate(&self) -> Result<()> {
         self.common.validate()?;
         https_endpoint(&self.advertised_endpoint).context("CORFEDO_ADVERTISED_ENDPOINT")?;

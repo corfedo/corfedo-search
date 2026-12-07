@@ -249,11 +249,17 @@ fn a_search_page_carries_rank_keys_of_its_projection_and_its_next() {
             page.next = Some(s::SearchPosition::FileName(rank(1, 7)));
         }
         let Some(p::search_response::Result::Page(wire)) =
-            corfedo_protocol::serving::search_response(&page, result_type).result
+            corfedo_protocol::serving::search_response(
+                &page,
+                result_type,
+                p::ModuleRankingSource::Node,
+            )
+            .result
         else {
             panic!("page result")
         };
         assert_eq!(wire.result_type, wire_type as i32);
+        assert_eq!(wire.module_ranking, p::ModuleRankingSource::Node as i32);
         assert_eq!(wire.next, s::order::ranked(projection, &rank(1, 7)));
         assert_eq!(wire.unsearched_texts, ["fn", "is it"]);
         let files: Vec<_> = wire
@@ -294,8 +300,13 @@ fn a_search_page_carries_rank_keys_of_its_projection_and_its_next() {
         shards_pruned: 0,
         unsearched_texts: vec![],
     };
-    let wire = corfedo_protocol::serving::search_page(&repositories, s::ResultType::Repository);
+    let wire = corfedo_protocol::serving::search_page(
+        &repositories,
+        s::ResultType::Repository,
+        p::ModuleRankingSource::Supplied,
+    );
     assert_eq!(wire.result_type, p::SearchResultType::Repository as i32);
+    assert_eq!(wire.module_ranking, p::ModuleRankingSource::Supplied as i32);
     assert!(wire.next.is_empty());
     assert_eq!(
         wire.results[0].result,

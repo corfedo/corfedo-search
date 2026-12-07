@@ -170,6 +170,7 @@ fn the_package_limits_equal_the_engine_constants() {
             "MaxRepositoryNameBytes",
             corfedo_discovery::index::MAX_REPOSITORY_NAME_BYTES,
         ),
+        ("MaxRankedModules", corfedo_protocol::MAX_RANKED_MODULES),
     ]);
     assert_eq!(shipped, expected);
 }

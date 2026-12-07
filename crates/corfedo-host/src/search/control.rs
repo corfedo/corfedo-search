@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 ///
 /// The node then stops in this order: the control session ends; the node tells Control of the stop; `closed`
 /// completes, in which the caller stops accepting requests and waits for the running ones; loads stop, which ends
-/// serving; compute admission and the search workers stop.
+/// serving; compute admission, the ranking lane and the search workers stop.
 pub async fn run(
     node: Arc<Node>,
     platform: Platform,

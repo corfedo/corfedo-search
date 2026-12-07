@@ -45,6 +45,36 @@ pub(crate) fn search() -> p::SearchRequest {
     }
 }
 
+pub(crate) fn text(text: &str) -> p::SearchAst {
+    p::SearchAst {
+        node: Some(p::search_ast::Node::Text(p::TextNode { text: text.into() })),
+    }
+}
+
+/// The statistics round of `search`: its scope, query, budget and pins.
+pub(crate) fn statistics_request(search: &p::SearchRequest) -> p::ModuleStatisticsRequest {
+    p::ModuleStatisticsRequest {
+        scope: search.scope.clone(),
+        query: search.query.clone(),
+        budget: search.budget,
+        builds: search.builds.clone(),
+    }
+}
+
+/// The rank round of `search` with the parts `statistics`.
+pub(crate) fn rank_request(
+    search: &p::SearchRequest,
+    statistics: Vec<p::ModuleStatisticsPart>,
+) -> p::RankModulesRequest {
+    p::RankModulesRequest {
+        scope: search.scope.clone(),
+        query: search.query.clone(),
+        budget: search.budget,
+        builds: search.builds.clone(),
+        statistics,
+    }
+}
+
 pub(crate) fn tally_request() -> p::TallyRequest {
     let search = search();
     p::TallyRequest {
@@ -205,13 +235,21 @@ pub(crate) async fn serve_and_connect(
 /// Holds one of `node`'s compute slots from inside it; awaiting the returned future releases the
 /// slot and waits for its task to end.
 pub(crate) async fn hold_compute_slot(node: &Arc<Node>) -> impl Future<Output = ()> + use<> {
+    hold_slot(&node.compute).await
+}
+
+/// Holds a slot of `admission` (a node's compute slots or its ranking lane) from inside it;
+/// awaiting the returned future releases the slot and waits for its task to end.
+pub(crate) async fn hold_slot(
+    admission: &corfedo_runtime::Compute,
+) -> impl Future<Output = ()> + use<> {
     let release = Arc::new(std::sync::Barrier::new(2));
     let held = release.clone();
     let (entered, running) = tokio::sync::oneshot::channel();
-    let n = node.clone();
+    let admission = admission.clone();
     let holder = tokio::spawn(async move {
         let until = Instant::now() + Duration::from_secs(30);
-        n.compute
+        admission
             .run(until, until, move |_| {
                 entered.send(()).unwrap();
                 held.wait();

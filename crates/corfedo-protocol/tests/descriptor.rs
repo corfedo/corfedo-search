@@ -43,7 +43,9 @@ fn schema_ownership_and_service_paths() {
         })
         .collect();
     paths.sort();
-    assert_eq!(paths.len(), 19);
+    assert_eq!(paths.len(), 21);
+    assert!(paths.contains(&"/corfedo.engine.v1.EngineQuery/ModuleStatistics".into()));
+    assert!(paths.contains(&"/corfedo.engine.v1.EngineQuery/RankModules".into()));
     assert!(paths.contains(&"/corfedo.engine.v1.EngineQuery/LookupSymbols".into()));
     assert!(paths.contains(&"/corfedo.engine.v1.EngineQuery/FindUsages".into()));
     assert!(paths.contains(&"/corfedo.engine.v1.EngineQuery/Search".into()));

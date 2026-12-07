@@ -10,9 +10,21 @@ Search and content calls share two limits. Admission has `CORFEDO_COMPUTE_SLOTS`
 permits, and every call holds one while it waits and while it runs; a call that finds none is refused with
 `RESOURCE_EXHAUSTED`. A call then waits for one of `CORFEDO_COMPUTE_SLOTS` compute slots. Extra search workers
 also take compute slots but no admission permits, so while workers hold slots more than `CORFEDO_COMPUTE_QUEUE`
-admitted calls can be waiting. Each connection to the listener is limited to `CORFEDO_COMPUTE_SLOTS` +
-`CORFEDO_COMPUTE_QUEUE` concurrent calls. A call keeps its permit and slot after the caller cancels, until its
+admitted calls can be waiting. A call keeps its permit and slot after the caller cancels, until its
 blocking work actually finishes. Every query shape goes through admission.
+
+The module ranking calls `ModuleStatistics` and `RankModules` have their own admission on ranking slots, apart
+from the compute slots. A node has one ranking slot per 8 compute slots, rounded down and at least one: 8 compute
+slots give 1, 16 give 2 and 256 give 32. No setting changes it. Up to `CORFEDO_COMPUTE_QUEUE` ranking calls wait
+for a ranking slot, in arrival order. As with compute admission, a ranking call that finds no place is refused
+with `RESOURCE_EXHAUSTED`, and one still waiting at its step deadline fails with `DEADLINE_EXCEEDED`. A ranking
+call takes no compute slot and no search worker, so ranking calls run on threads in addition to the compute
+slots. On a node whose CPU limit equals `CORFEDO_COMPUTE_SLOTS`, ranking calls share that CPU with compute calls.
+Shutdown waits for running ranking calls too.
+
+Each connection to the listener is limited to (`CORFEDO_COMPUTE_SLOTS` + `CORFEDO_COMPUTE_QUEUE`) + (ranking
+slots + `CORFEDO_COMPUTE_QUEUE`) concurrent calls, so a connection's compute calls do not hold back its ranking
+calls.
 
 The node owns one search worker pool of `min(available parallelism, CORFEDO_COMPUTE_SLOTS) − 1` threads, started
 with the node. `CORFEDO_QUERY_THREADS` bounds the threads one search, tally or symbol lookup scans on, including
@@ -36,22 +48,25 @@ view already holds. A call keeps the view it started with.
 
 A call's deadline is its gRPC timeout, at most 60 seconds, or 60 seconds without one. Its step deadline is the
 earlier of that and its execution budget's deadline counted from receipt, so it includes the wait for a compute
-slot and preparation. The call's work meters end at the step deadline. Search, tally, declaration lookup and
-usage responses produced at the step deadline are still returned until the call's deadline; other calls end at
-the step deadline.
+slot and preparation. The call's work meters end at the step deadline. Search, tally, module ranking,
+declaration lookup and usage responses produced at the step deadline are still returned until the call's
+deadline; other calls end at the step deadline.
 
 Cancellation and deadlines reach search, hydration and paged content work, and fixed-size file reads are
 bracketed by cancellation checks. Transport messages and encoded responses are limited to 4 MiB in addition to
 each call's own output bounds. Responses report partial execution in `ExecutionSummary.partial_reasons` (for
 example `DEADLINE` or `WORK_LIMIT`) when they are returned before the transport deadline. Search and tally pages,
 steps and no-progress answers also report `queue_us`, the wait for admission and a compute slot plus the start of
-the blocking thread, and `compute_us`, the run time on the slot.
+the blocking thread, and `compute_us`, the run time on the slot. The module ranking calls report `queue_us` and
+`compute_us` in their results and no-progress answers, for a ranking slot.
 
 ## Statuses
 
-Search and tally answer an invalid query and pinned builds the node does not hold with the successful response
-variants `invalid_query` and `missing_builds`. Symbol lookup and usages also answer them as typed results, and
-content reads report a `ReadStatus` such as `NOT_FOUND` or `STALE_PIN`. Other failures are gRPC statuses:
+Search, tally and the module ranking calls answer an invalid query and pinned builds the node does not hold with
+the successful response variants `invalid_query` and `missing_builds`. The module ranking calls, and a file search
+that ranks modules itself because the caller supplied no ranking, also answer `missing_builds` until the tenant's
+first loads on the node have ended. Symbol lookup and usages also answer them as typed results, and content reads
+report a `ReadStatus` such as `NOT_FOUND` or `STALE_PIN`. Other failures are gRPC statuses:
 
 | Status | Cause |
 | --- | --- |
@@ -59,8 +74,8 @@ content reads report a `ReadStatus` such as `NOT_FOUND` or `STALE_PIN`. Other fa
 | `PERMISSION_DENIED` | An empty or denied scope, or a continuation whose scope changed. |
 | `UNAVAILABLE` | Assignments not confirmed, the node is stopping, or pinned builds are missing in a call without a typed result for them. |
 | `FAILED_PRECONDITION` | A continuation of a stale snapshot. |
-| `RESOURCE_EXHAUSTED` | Compute admission is full, or an encoded response exceeds 4 MiB. |
-| `DEADLINE_EXCEEDED` | The step deadline passed before a compute slot was free, or the call deadline passed. |
+| `RESOURCE_EXHAUSTED` | Compute admission or ranking admission is full, or an encoded response exceeds 4 MiB. |
+| `DEADLINE_EXCEEDED` | The step deadline passed before a compute or ranking slot was free, or the call deadline passed. |
 | `CANCELLED` | The call was cancelled. |
 | `INTERNAL` | The compute task failed. |
 
@@ -76,7 +91,7 @@ Secrets, Git standard error and DTOs that carry credentials are never logged.
 
 At the default `info` level a search node logs:
 
-- its start, with the effective capacity configuration;
+- its start (`search node started`), with the effective capacity configuration, `ranking_slots` included;
 - every failed load: node, kind, tenant, artifact, assignment revision, attempt, failure code and error chain, as
   `WARN` when retried and `ERROR` when terminal;
 - memory capacity rejections, with the required charge, the declared bytes and the managed memory;
@@ -84,7 +99,9 @@ At the default `info` level a search node logs:
 - refused assignment snapshots with their cause.
 
 The `runtime capacity` line is logged every 5 seconds on its own timer and skipped while a publication holds the
-node's state. It reports admission, load reservations, cache and draining state and memory. Memory lists managed
+node's state. It reports admission, load reservations, cache and draining state and memory. Admission reports
+the calls running and waiting: `corfedo_active_requests` and `corfedo_queued_requests` for the compute slots,
+`corfedo_active_ranking_requests` and `corfedo_queued_ranking_requests` for the ranking slots. Memory lists managed
 charges by category (loading, reader, superindex, modules, building), headroom, and the
 [overlap pool](memory.md#search-node-envelope)'s charge and its peak since the process started. These are charges,
 not sampled RSS.

@@ -92,6 +92,7 @@ fn main() {
             budget: Some(budget),
             builds: Some(pins(repositories)),
             after: vec![],
+            module_ranking: None,
         };
         let bytes = prost::bytes::Bytes::from(request.encode_to_vec());
         if selected("wire_search_decode") {

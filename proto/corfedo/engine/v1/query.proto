@@ -6,6 +6,12 @@ import "corfedo/engine/v1/content.proto";
 // Hosted by Rust search nodes; called by the platform.
 service EngineQuery {
   rpc Search(SearchRequest) returns (SearchResponse);
+  // The two rounds of a module ranking across nodes, for a search whose pinned builds several
+  // nodes hold: ModuleStatistics returns each node's statistics part, RankModules returns each
+  // node's first modules scored with every part, and the caller cuts the merged lists and sends
+  // each node its modules of the cut as SearchRequest.module_ranking.
+  rpc ModuleStatistics(ModuleStatisticsRequest) returns (ModuleStatisticsResponse);
+  rpc RankModules(RankModulesRequest) returns (RankModulesResponse);
   // Counts the files a file-match search returns, in continuable steps.
   rpc Tally(TallyRequest) returns (TallyResponse);
   rpc Hydrate(HydrateRequest) returns (HydrateResponse);
@@ -93,8 +99,16 @@ message SearchOptions {
 // Files rank by relevance, which comes from the ranking terms (the terms of the text nodes and of
 // the identifier phrases outside a negation), weighted by their inverse document frequency in the
 // file's repository build, the file's traits and the rank of its module in the module ranking of
-// the query's module text over the read scope; then by module rank and position (repository,
-// partition, file). A query without ranking terms ranks by the file's traits alone.
+// the query's module text; then by module rank and position (repository, partition, file). A query
+// without ranking terms ranks by the file's traits and its module's rank alone. The module text is
+// made of the texts of the text nodes and identifier phrases outside a negation; a query with fewer
+// than two contributing words and phrases, or without ranking terms, has none. Without
+// module_ranking the node ranks the modules of the pinned builds and of nothing else, and none for
+// a query without a module text; a file search whose query has a module text answers
+// missing_builds when the node does not hold the module index of a pinned build, as the module
+// ranking rounds do. A missing_builds answer comes before the search spends any work. With
+// module_ranking the node ranks nothing and takes the supplied ranks, whether or not the query
+// has a module text.
 // The search keeps the best candidates after `after` and checks them in rank order. It commits a
 // rejection when its check ends and a hit when it is added to the page; once the page is full, it
 // checks further candidates until one is a hit. A stop by the work budget, the deadline,
@@ -114,6 +128,29 @@ message SearchRequest {
   ExecutionBudget budget = 4;
   BuildPins builds = 5; // Required, unique repositories in scope; at most 10,000.
   bytes after = 6; // An order key of this projection; results strictly after it.
+  // The module ranking across nodes, from RankModules: present, the node uses it in place of its
+  // own ranking, also for a query without a module text, and an empty list gives no file a module
+  // rank; absent, the node ranks the pinned builds. Send the same ranking on every page of the
+  // query.
+  ModuleRanking module_ranking = 7;
+}
+// A module of a module ranking across nodes: the repository ID and directory decoded from its
+// RankedModule.order (`.` for the module at the repository's root), and its rank in the whole
+// ranking, 0 for the first module.
+message ModuleRank { uint64 repository_id = 1; string directory = 2; uint32 rank = 3; }
+// The modules of the cut whose repositories the request pins, in rank order, with the ranks they
+// have in the whole cut: at most 100, ranks below 100 and strictly ascending (gaps where the cut
+// holds modules of other groups' repositories), each module once and of a pinned repository;
+// otherwise the request is INVALID_ARGUMENT. A file directly in one of these modules has its rank; other
+// files have none.
+message ModuleRanking { repeated ModuleRank modules = 1; }
+// The module ranking a search page used. UNSPECIFIED: a node that does not take module_ranking
+// answered, and a caller that sent one must not use the page. NODE: the node ranked its pinned
+// builds itself (the request had no module_ranking). SUPPLIED: the request's module_ranking.
+enum ModuleRankingSource {
+  MODULE_RANKING_SOURCE_UNSPECIFIED = 0;
+  MODULE_RANKING_SOURCE_NODE = 1;
+  MODULE_RANKING_SOURCE_SUPPLIED = 2;
 }
 // Order keys. Every result carries `order`: bytes that compare as unsigned bytes, lowest first,
 // in the order of its projection, so results of any node merge by their keys alone. A caller
@@ -124,6 +161,13 @@ message SearchRequest {
 // none) and the position, big-endian, in 29 bytes. A repository key holds byte 3 and the
 // repository ID. A key is valid only for the request that returned it, with the same scope, pins,
 // query and options; only `after` and the budget change.
+// A module key (RankedModule.order) orders by score descending, then repository ID, then directory,
+// and holds: byte 7; the score in 4 bytes; the repository ID in 8 bytes, big-endian; the
+// directory's UTF-8 bytes (no length, to the end of the key; the module at the repository's root
+// has the directory `.`). Counting from 0, bytes 1 to 4 hold the score, bytes 5 to 12 the
+// repository ID and bytes 13 on the directory; a caller decodes the module from these and need
+// not read the score. The score bytes hold, big-endian, `~a` where `b` is the 32 bits of the IEEE
+// 754 single-precision score and `a = (b & 0x80000000) != 0 ? ~b : b | 0x80000000`.
 message RepositoryResult {
   uint64 repository_id = 1;
   bytes order = 2;
@@ -157,11 +201,13 @@ message SearchResult { oneof result { FileSearchResult file = 1; RepositoryResul
 // which the search does not search, each as sent, in the order of the tree, once each; empty when
 // every text node has terms. A text node with terms is searched, even when some of its words give
 // none. The same on every page of the query.
+// module_ranking: the module ranking the search used.
 message SearchPage {
   repeated SearchResult results = 1; ExecutionSummary execution = 2;
   SearchResultType result_type = 3;
   bytes next = 4;
   repeated string unsearched_texts = 5;
+  ModuleRankingSource module_ranking = 6;
 }
 message MissingSearchBuilds {}
 // A step that stopped without advancing, so it has no results and no `next` that advances: a
@@ -336,5 +382,85 @@ message FindUsagesPage {
 message FindUsagesResponse {
   oneof result {
     FindUsagesPage page = 1; MissingSearchBuilds missing_builds = 2; InvalidQuery invalid_query = 3;
+  }
+}
+// The module ranking requests take the scope, query, pins and budget of the search they rank for;
+// the module text comes from the query, as in Search. A group of a search sends the same scope,
+// query and pins in both rounds and in its Search. Each round is one complete answer: a step that
+// stops on its budget, its step deadline or cancellation answers no_progress, never a partial
+// part or list. A pinned build whose module index the node does not hold answers missing_builds,
+// before the step spends any work, and a query the engine does not run answers invalid_query, as
+// Search does. The two deadlines apply as for Search.
+message ModuleStatisticsRequest {
+  ReadScope scope = 1;
+  SearchAst query = 2;
+  ExecutionBudget budget = 3;
+  BuildPins builds = 4; // Required, unique repositories in scope; at most 10,000.
+}
+// A node's ranking statistics of its pinned builds for the query's module text. Callers forward a
+// part unchanged to RankModules and read only its term count, the length of document_frequencies
+// divided by 4: when every group's part has no terms, the query has no module text and there is
+// nothing to rank.
+// revision: the node's ranking revision; parts of nodes with another revision do not sum.
+// terms_digest: the SHA-256 of the module text's distinct terms in text order, each as its length
+// in bytes (4 bytes, big-endian) followed by its UTF-8 bytes; the same on every node of the same
+// revision for the same query.
+// field_tokens: per module field (surface, concepts, identifiers, imports), the sum of its token
+// frequencies over the modules. document_frequencies: per term in text order, the four fields'
+// document frequencies in the same field order, so its length is 4 times the term count; each is
+// at most `modules` and at most its field's token sum. At most 128 terms.
+// names: the pinned repositories whose name parts the terms contain, in strictly ascending
+// repository ID order, so at most one per pinned repository.
+message ModuleStatisticsPart {
+  uint32 revision = 1;
+  bytes terms_digest = 2;
+  uint64 modules = 3;
+  repeated uint64 field_tokens = 4;
+  repeated uint64 document_frequencies = 5;
+  repeated RepositoryNameMatch names = 6;
+}
+// A pinned repository whose name parts the terms contain. namespace: the name before its last
+// segment, at most 256 bytes. leaf: the last segment matched, otherwise only the organization (the
+// segment before it) did. covered: the distinct terms of the matched parts, 1 to the term count.
+message RepositoryNameMatch {
+  uint64 repository_id = 1; string namespace = 2; bool leaf = 3; uint32 covered = 4;
+}
+message ModuleStatisticsResult {
+  ModuleStatisticsPart statistics = 1; ExecutionSummary execution = 2;
+}
+message ModuleStatisticsResponse {
+  oneof result {
+    ModuleStatisticsResult statistics = 1; MissingSearchBuilds missing_builds = 2;
+    NoSearchProgress no_progress = 3; InvalidQuery invalid_query = 4;
+  }
+}
+// statistics: the part of every group of the search, as ModuleStatistics returned it, this
+// node's group included. A search pins at most 10,000 repositories over all its groups and has at
+// most one group per pinned repository, so its parts are at most 10,000 and together name at most
+// 10,000 repositories, each repository in one part only. The node sums them. A part of another
+// revision, terms digest or term count than the node's own for the query, a part with another
+// shape, a document frequency over its module count or its field's token sum, a name match out of
+// order or with a `covered` outside 1 to the term count, a repository named in two parts, more
+// than 10,000 parts, more name matches over all parts than 10,000 and a sum that overflows make
+// the request INVALID_ARGUMENT.
+message RankModulesRequest {
+  ReadScope scope = 1;
+  SearchAst query = 2;
+  ExecutionBudget budget = 3;
+  BuildPins builds = 4; // Required, unique repositories in scope; at most 10,000.
+  repeated ModuleStatisticsPart statistics = 5;
+}
+// order: the module's key (see "Order keys"), which names the module. Keys of the same module and
+// score are equal on every node.
+message RankedModule { bytes order = 1; }
+// modules: the node's first 100 modules of its pinned builds scored with the sum of the parts, in
+// order key order; fewer when fewer modules match. A caller merges the lists of every group by
+// key, unsigned bytes, lowest first, keeps the first 100 and sends each group the modules of its
+// own repositories with their positions in the merged cut as ranks (ModuleRanking).
+message ModuleCandidates { repeated RankedModule modules = 1; ExecutionSummary execution = 2; }
+message RankModulesResponse {
+  oneof result {
+    ModuleCandidates candidates = 1; MissingSearchBuilds missing_builds = 2;
+    NoSearchProgress no_progress = 3; InvalidQuery invalid_query = 4;
   }
 }

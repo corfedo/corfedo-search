@@ -156,6 +156,10 @@ pub enum Case {
     File(p::ReadFileRequest),
     SearchRequest(p::SearchRequest),
     SearchPage(p::SearchPage),
+    ModuleStatisticsRequest(p::ModuleStatisticsRequest),
+    ModuleStatisticsResponse(p::ModuleStatisticsResponse),
+    RankModulesRequest(p::RankModulesRequest),
+    RankModulesResponse(p::RankModulesResponse),
     TallyRequest(p::TallyRequest),
     TallyResponse(p::TallyResponse),
     SymbolLookupRequest(p::SymbolLookupRequest),
@@ -196,6 +200,10 @@ impl Case {
             Self::File(v) => v.encode_to_vec(),
             Self::SearchRequest(v) => v.encode_to_vec(),
             Self::SearchPage(v) => v.encode_to_vec(),
+            Self::ModuleStatisticsRequest(v) => v.encode_to_vec(),
+            Self::ModuleStatisticsResponse(v) => v.encode_to_vec(),
+            Self::RankModulesRequest(v) => v.encode_to_vec(),
+            Self::RankModulesResponse(v) => v.encode_to_vec(),
             Self::TallyRequest(v) => v.encode_to_vec(),
             Self::TallyResponse(v) => v.encode_to_vec(),
             Self::SymbolLookupRequest(v) => v.encode_to_vec(),
@@ -254,6 +262,18 @@ impl Case {
             Self::File(_) => Self::File(p::ReadFileRequest::decode(bytes).unwrap()),
             Self::SearchRequest(_) => Self::SearchRequest(p::SearchRequest::decode(bytes).unwrap()),
             Self::SearchPage(_) => Self::SearchPage(p::SearchPage::decode(bytes).unwrap()),
+            Self::ModuleStatisticsRequest(_) => {
+                Self::ModuleStatisticsRequest(p::ModuleStatisticsRequest::decode(bytes).unwrap())
+            }
+            Self::ModuleStatisticsResponse(_) => {
+                Self::ModuleStatisticsResponse(p::ModuleStatisticsResponse::decode(bytes).unwrap())
+            }
+            Self::RankModulesRequest(_) => {
+                Self::RankModulesRequest(p::RankModulesRequest::decode(bytes).unwrap())
+            }
+            Self::RankModulesResponse(_) => {
+                Self::RankModulesResponse(p::RankModulesResponse::decode(bytes).unwrap())
+            }
             Self::TallyRequest(_) => Self::TallyRequest(p::TallyRequest::decode(bytes).unwrap()),
             Self::TallyResponse(_) => Self::TallyResponse(p::TallyResponse::decode(bytes).unwrap()),
             Self::SymbolLookupRequest(_) => {
@@ -748,6 +768,7 @@ pub fn cases() -> Vec<(String, Case)> {
         ));
     }
     cases.extend(serving_cases());
+    cases.extend(module_ranking_cases());
     for decision in [4, 5, 6, 7, 123] {
         cases.push((
             format!("completion-decision-{decision}"),
@@ -909,6 +930,7 @@ fn serving_cases() -> Vec<(String, Case)> {
                 budget: Some(budget),
                 builds: Some(pins([pin.clone()])),
                 after: rank.clone(),
+                module_ranking: None,
             }),
         ),
         (
@@ -946,6 +968,7 @@ fn serving_cases() -> Vec<(String, Case)> {
                 execution: Some(summary.clone()),
                 next: rank,
                 unsearched_texts: vec!["fn".into(), "the é".into()],
+                module_ranking: p::ModuleRankingSource::Unspecified as i32,
             }),
         ),
         (
@@ -1135,6 +1158,159 @@ fn serving_cases() -> Vec<(String, Case)> {
                 }],
                 truncated: false,
                 execution: Some(summary),
+            }),
+        ),
+    ]
+}
+
+/// The engine's module order key of a module of repository `u64::MAX` in `src/界` with score 0.75.
+pub fn module_order() -> Vec<u8> {
+    corfedo_search::order::module(&corfedo_discovery::RankedModule {
+        key: corfedo_discovery::ModuleKey {
+            repository_id: corfedo_model::RepositoryId::new(u64::MAX).unwrap(),
+            directory: "src/界".into(),
+        },
+        score: 0.75,
+    })
+}
+
+/// The module ranking rounds and a search with a supplied ranking, which an empty list keeps
+/// present.
+fn module_ranking_cases() -> Vec<(String, Case)> {
+    let scope = p::ReadScope {
+        tenant_id: uuid(TENANT),
+        repository_ids: vec![u64::MAX],
+    };
+    let budget = p::ExecutionBudget {
+        deadline_ms: 5000,
+        max_work_units: 1_000_000,
+    };
+    let query = p::SearchAst {
+        node: Some(p::search_ast::Node::Text(p::TextNode {
+            text: "retry budget".into(),
+        })),
+    };
+    let summary = p::ExecutionSummary {
+        work_units: 77,
+        ..Default::default()
+    };
+    let part = p::ModuleStatisticsPart {
+        revision: 1,
+        terms_digest: (0..32).collect(),
+        modules: 1_204_311,
+        field_tokens: vec![48_120_774, 9_310_552, 131_027_118, u64::MAX],
+        document_frequencies: vec![9_812, 1_377, 40_219, 2_904, 0, 12, 3, 0],
+        names: vec![p::RepositoryNameMatch {
+            repository_id: u64::MAX,
+            namespace: "acme/платформа".into(),
+            leaf: true,
+            covered: 2,
+        }],
+    };
+    let search = |ranking: Option<Vec<p::ModuleRank>>| p::SearchRequest {
+        scope: Some(scope.clone()),
+        query: Some(query.clone()),
+        options: Some(p::SearchOptions {
+            page_size: 20,
+            snippet_bytes: 1024,
+            max_file_bytes: 1048576,
+            result_type: None,
+            max_ranges_per_hit: None,
+        }),
+        budget: Some(budget),
+        builds: Some(pins([pin()])),
+        after: vec![],
+        module_ranking: ranking.map(|modules| p::ModuleRanking { modules }),
+    };
+    vec![
+        (
+            "module-search-ranked".into(),
+            Case::SearchRequest(search(Some(vec![
+                p::ModuleRank {
+                    repository_id: u64::MAX,
+                    directory: "src/界".into(),
+                    rank: 0,
+                },
+                p::ModuleRank {
+                    repository_id: u64::MAX,
+                    directory: ".".into(),
+                    rank: 99,
+                },
+            ]))),
+        ),
+        (
+            "module-search-unranked".into(),
+            Case::SearchRequest(search(Some(vec![]))),
+        ),
+        (
+            "module-search-page".into(),
+            Case::SearchPage(p::SearchPage {
+                result_type: p::SearchResultType::FileMatch as i32,
+                execution: Some(summary.clone()),
+                module_ranking: p::ModuleRankingSource::Supplied as i32,
+                ..Default::default()
+            }),
+        ),
+        (
+            "module-statistics-request".into(),
+            Case::ModuleStatisticsRequest(p::ModuleStatisticsRequest {
+                scope: Some(scope.clone()),
+                query: Some(query.clone()),
+                budget: Some(budget),
+                builds: Some(pins([pin()])),
+            }),
+        ),
+        (
+            "module-statistics-response".into(),
+            Case::ModuleStatisticsResponse(p::ModuleStatisticsResponse {
+                result: Some(p::module_statistics_response::Result::Statistics(
+                    p::ModuleStatisticsResult {
+                        statistics: Some(part.clone()),
+                        execution: Some(summary.clone()),
+                    },
+                )),
+            }),
+        ),
+        (
+            "module-statistics-missing-builds".into(),
+            Case::ModuleStatisticsResponse(p::ModuleStatisticsResponse {
+                result: Some(p::module_statistics_response::Result::MissingBuilds(
+                    p::MissingSearchBuilds {},
+                )),
+            }),
+        ),
+        (
+            "module-rank-request".into(),
+            Case::RankModulesRequest(p::RankModulesRequest {
+                scope: Some(scope),
+                query: Some(query),
+                budget: Some(budget),
+                builds: Some(pins([pin()])),
+                statistics: vec![part.clone(), part],
+            }),
+        ),
+        (
+            "module-rank-response".into(),
+            Case::RankModulesResponse(p::RankModulesResponse {
+                result: Some(p::rank_modules_response::Result::Candidates(
+                    p::ModuleCandidates {
+                        modules: vec![p::RankedModule {
+                            order: module_order(),
+                        }],
+                        execution: Some(summary.clone()),
+                    },
+                )),
+            }),
+        ),
+        (
+            "module-rank-no-progress".into(),
+            Case::RankModulesResponse(p::RankModulesResponse {
+                result: Some(p::rank_modules_response::Result::NoProgress(
+                    p::NoSearchProgress {
+                        reason: p::PartialReason::WorkLimit as i32,
+                        execution: Some(summary),
+                    },
+                )),
             }),
         ),
     ]

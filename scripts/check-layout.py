@@ -38,3 +38,11 @@ assert "corfedo-runtime" in host["dependencies"]
 assert (ROOT / "crates/corfedo-host/src/indexer/mod.rs").exists() and (ROOT / "crates/corfedo-host/src/search/mod.rs").exists()
 assert list((ROOT / "crates").glob("*/build.rs")) == [ROOT / "crates/corfedo-protocol/build.rs"]
 print("Single engine binary hosting both roles and single protobuf generation owner verified")
+
+# release.json states the protocol versions as literals; they are the corfedo-protocol constants.
+protocol = (ROOT / "crates/corfedo-protocol/src/lib.rs").read_text()
+release = (ROOT / "scripts/check-release.py").read_text()
+for role in ("indexer", "search"):
+    versions = re.search(rf"pub const {role.upper()}_PROTOCOL_VERSIONS: &\[u32\] = &(\[[0-9, ]*\]);", protocol)
+    assert versions and f'"{role}_protocol_versions": {versions.group(1)}' in release, role
+print("Release metadata protocol versions equal the corfedo-protocol constants")
