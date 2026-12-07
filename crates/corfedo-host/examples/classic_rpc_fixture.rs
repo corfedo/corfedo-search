@@ -129,7 +129,6 @@ async fn run(args: &[String]) -> Result<()> {
         BTreeMap::from([(backend, local as Arc<dyn ArtifactStorage>)]),
     )?;
     snapshot.node = Some((&node.identity).into());
-    snapshot.snapshot_revision = 1;
     let stop = CancellationToken::new();
     let mut scheduler = tokio::spawn(node.clone().run_scheduler(stop.clone()));
     let result = async {
