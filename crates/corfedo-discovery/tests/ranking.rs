@@ -351,3 +351,58 @@ fn a_narrow_scope_scores_only_its_builds_in_a_merged_segment_with_global_statist
         ModuleRanking::Stopped
     );
 }
+
+#[test]
+fn scores_do_not_depend_on_where_a_module_falls_in_the_scoring_windows() {
+    // Three builds of 3,000 modules: merged, their modules straddle the 4,096-module scoring
+    // windows at other places than in their own segments. Modules hold one to three of the
+    // text's terms, some in two fields, with various qualities and categories.
+    const TERMS: [&str; 4] = ["parser", "lexer", "token", "grammar"];
+    let build = |id: u64| {
+        let modules = (0..3_000u32)
+            .map(|i| {
+                let n = i.wrapping_mul(2_654_435_761).rotate_left(id as u32) as usize;
+                let mut m = module(id, &format!("src/m{i:05}"), TERMS[n % 4], n as u32 % 1_000);
+                for extra in 0..n / 4 % 3 {
+                    m.identifiers
+                        .push((TERMS[(n / 16 + extra) % 4].into(), (n % 5 + 1) as u32));
+                }
+                if n.is_multiple_of(7) {
+                    m.category = "tests".into();
+                }
+                // Merged, these modules sit on both sides of the window edges 4,096 and 8,192.
+                if [0, 1_095, 1_096, 2_191, 2_192, 2_999].contains(&i) {
+                    m.identifiers.push(("zephyr".into(), 1 + i % 3));
+                }
+                m
+            })
+            .collect();
+        repository(id, &format!("acme/r{id}"), u128::from(id), modules)
+    };
+    let separate = snapshot(vec![build(1), build(2), build(3)]);
+    let merged = compacted(&separate);
+    assert_eq!(merged.segment_count(), 1);
+    for (scope, prefer_tests) in [
+        (&[1, 2, 3][..], false),
+        (&[1, 2, 3][..], true),
+        (&[2][..], false),
+    ] {
+        let text = "parser lexer token grammar";
+        let (in_merged, _) = rank(&merged, scope, text, prefer_tests);
+        let (in_separate, _) = rank(&separate, scope, text, prefer_tests);
+        let in_merged = ranked(in_merged);
+        assert_eq!(in_merged.len(), 100, "{scope:?}");
+        assert_eq!(in_merged, ranked(in_separate), "{scope:?} {prefer_tests}");
+    }
+    // A rare term's merged lists are scored over the segment's parts, here with repository 2's
+    // part out of scope between the scored ones and the windows.
+    for scope in [&[1, 3][..], &[2][..], &[1, 2, 3][..]] {
+        let in_merged = ranked(rank(&merged, scope, "zephyr", false).0);
+        assert_eq!(in_merged.len(), 6 * scope.len(), "{scope:?}");
+        assert_eq!(
+            in_merged,
+            ranked(rank(&separate, scope, "zephyr", false).0),
+            "{scope:?}"
+        );
+    }
+}

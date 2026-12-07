@@ -1273,6 +1273,32 @@ pub struct ModuleRecord<'a> {
     pub norms: [u8; MODULE_FIELDS],
 }
 
+/// A build's module records without their paths: each module's quality, category and field
+/// norms. Admission checked the records; a module beyond them panics.
+#[derive(Debug, Clone, Copy)]
+pub struct ModuleRecords<'a> {
+    bytes: &'a [u8],
+}
+
+impl ModuleRecords<'_> {
+    /// Module `module`'s quality and category.
+    #[inline]
+    pub fn attributes(self, module: u32) -> (u16, ModuleCategory) {
+        let at = module as usize * RECORD;
+        let r = &self.bytes[at..at + RECORD];
+        (
+            u16_at(r, 4),
+            ModuleCategory::from_code(r[6]).expect("admitted module category"),
+        )
+    }
+
+    /// The norm id of module `module`'s field `field`.
+    #[inline]
+    pub fn norm(self, module: u32, field: ModuleField) -> u8 {
+        self.bytes[module as usize * RECORD + 7 + field.index()]
+    }
+}
+
 /// A build's module index over its section's bytes.
 #[derive(Debug, Clone, Copy)]
 pub struct ModuleIndex<'a> {
@@ -1353,6 +1379,14 @@ impl<'a> ModuleIndex<'a> {
             quality_millis: u16_at(r, 4),
             category: ModuleCategory::from_code(r[6]).expect("admitted module category"),
             norms: [r[7], r[8], r[9], r[10]],
+        }
+    }
+
+    /// The modules' records without their paths.
+    #[inline]
+    pub fn records(self) -> ModuleRecords<'a> {
+        ModuleRecords {
+            bytes: &self.bytes[self.records_at()..self.paths_at()],
         }
     }
 

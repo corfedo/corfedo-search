@@ -21,12 +21,11 @@ use crate::{
     *,
 };
 use corfedo_model::*;
-use corfedo_shard::{ModuleCategory, ModuleField, ModuleList, ModulePostings, field_norm};
-use corfedo_tokenizer::{analyze_spans, build_stemmed_code_analyzer};
-use std::{
-    cmp::Reverse,
-    collections::{BTreeMap, BTreeSet, BinaryHeap},
+use corfedo_shard::{
+    ModuleCategory, ModuleField, ModuleList, ModulePostings, ModuleRecords, field_norm,
 };
+use corfedo_tokenizer::{analyze_spans, build_stemmed_code_analyzer};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
 const K1: f32 = 1.2;
 const B: f32 = 0.75;
@@ -283,12 +282,20 @@ struct Found<'a> {
     lists: Vec<TermList<'a>>,
 }
 
-/// One list's postings during scoring.
-struct Cursor<'a> {
+/// Modules a scoring window covers; its accumulators take 48 KiB.
+const WINDOW: usize = 4096;
+const WINDOW_WORDS: usize = WINDOW / 64;
+/// Postings scoring reserves at a time, ahead of scoring them; the meter's cancellation, deadline
+/// and limit are checked once per reservation.
+const RESERVED_POSTINGS: u64 = 4096;
+
+/// One list's postings during scoring: its term, field, next posting and the part that holds it.
+struct Run<'a> {
     term: usize,
     field: ModuleField,
     current: Option<(u32, u32)>,
     postings: ModulePostings<'a>,
+    part: usize,
 }
 
 /// The modules of `list` in chosen parts, spending one unit per posting; `None` when the meter
@@ -311,15 +318,12 @@ fn chosen_postings(list: ModuleList<'_>, parts: &[PartView], meter: &mut WorkMet
 }
 
 /// What scoring reads besides the lists: the snapshot's view, the step, the named
-/// repositories, each term's field weights, and the per-term accumulators and best modules it
-/// fills.
+/// repositories and each term's field weights, and the best modules it fills.
 struct Scoring<'s, 'v> {
     view: &'v index::View,
     rank: &'s RankScope<'s>,
     named: &'s BTreeMap<RepositoryId, f32>,
     weights: Vec<[Option<Weight>; corfedo_shard::MODULE_FIELDS]>,
-    /// Per term, the best field score and the sum of its field scores for the module scored.
-    accumulated: Vec<(f32, f32, bool)>,
     top: Top,
 }
 
@@ -334,95 +338,137 @@ impl Scoring<'_, '_> {
     }
 
     /// Scores the modules of `parts` in `lists`, whose modules are numbered from the parts'
-    /// bases, spending one unit per posting read; `None` when the meter stops.
+    /// bases, spending one unit per posting, reserved [`RESERVED_POSTINGS`] at a time before
+    /// they are scored (each list decodes one posting ahead); `None` when the meter stops. The lists are read a window of [`WINDOW`] modules at a time, term by term:
+    /// a term's field scores are added in field order and the terms' scores in term order, the
+    /// order of a module-at-a-time union, so a module's score does not depend on the window.
     fn score(
         &mut self,
         parts: &[PartView],
-        lists: Vec<TermList<'_>>,
+        mut lists: Vec<TermList<'_>>,
         meter: &mut WorkMeter,
     ) -> Option<()> {
-        let mut cursors: Vec<Cursor<'_>> = lists
+        let mut unreserved: u64 = lists.iter().map(|(_, _, l)| u64::from(l.count())).sum();
+        let mut reserved = 0u64;
+        lists.sort_by_key(|(term, field, _)| (*term, field.index()));
+        let view = self.view;
+        // The module records of each scored part; the postings of other parts are read and skipped.
+        let records: Vec<Option<ModuleRecords<'_>>> = (parts.iter())
+            .map(|p| {
+                self.scored(p).then(|| {
+                    view.chosen[p.chosen.expect("scored part")]
+                        .index()
+                        .records()
+                })
+            })
+            .collect();
+        let mut runs: Vec<Run<'_>> = lists
             .into_iter()
             .map(|(term, field, list)| {
                 let mut postings = list.postings();
-                Cursor {
+                Run {
                     term,
                     field,
                     current: postings.next(),
                     postings,
+                    part: 0,
                 }
             })
             .collect();
-        // The next module of every cursor; equal modules pop in list order, which keeps each
-        // term's field scores summed in field order.
-        let mut heap: BinaryHeap<Reverse<(u32, usize)>> = (cursors.iter().enumerate())
-            .filter_map(|(i, c)| c.current.map(|(m, _)| Reverse((m, i))))
-            .collect();
-        let mut group: Vec<usize> = Vec::with_capacity(cursors.len());
+        // Per window module: the current term's best field score and sum of field scores, and
+        // the raw score of the terms folded so far; bits of the modules the term and the
+        // window's terms matched.
+        let mut best = vec![0.0f32; WINDOW];
+        let mut sum = vec![0.0f32; WINDOW];
+        let mut raw = vec![0.0f32; WINDOW];
+        let mut term_bits = [0u64; WINDOW_WORDS];
+        let mut matched = [0u64; WINDOW_WORDS];
         let mut part = 0usize;
-        while let Some(&Reverse((module, _))) = heap.peek() {
-            group.clear();
-            while let Some(&Reverse((m, i))) = heap.peek() {
-                if m != module {
-                    break;
-                }
-                heap.pop();
-                group.push(i);
-            }
-            if !meter.spend(group.len() as u64) {
-                return None;
-            }
-            while part < parts.len() && parts[part].base + parts[part].count <= module {
-                part += 1;
-            }
-            let scored = parts.get(part).copied().filter(|p| self.scored(p));
-            if let Some(p) = scored {
-                let chosen_index = p.chosen.expect("scored part");
-                let chosen = &self.view.chosen[chosen_index];
-                let local = module - p.base;
-                let record = chosen.index().module(local);
-                for &i in &group {
-                    let c = &cursors[i];
-                    let (_, frequency) = c.current.expect("a cursor of the module");
-                    let weight = self.weights[c.term][c.field.index()]
-                        .as_ref()
-                        .expect("a list of a chosen module counts in its document frequency");
-                    let s = weight.score(record.norms[c.field.index()], frequency);
-                    let a = &mut self.accumulated[c.term];
-                    if a.2 {
-                        a.0 = a.0.max(s);
-                        a.1 += s;
-                    } else {
-                        *a = (s, s, true);
+        while let Some(first) = runs.iter().filter_map(|r| r.current.map(|(m, _)| m)).min() {
+            let base = first - first % WINDOW as u32;
+            let end = u64::from(base) + WINDOW as u64;
+            for term_runs in runs.chunk_by_mut(|a, b| a.term == b.term) {
+                let term = term_runs[0].term;
+                for run in term_runs {
+                    while let Some((module, frequency)) = run.current {
+                        if u64::from(module) >= end {
+                            break;
+                        }
+                        if reserved == 0 {
+                            reserved = unreserved.min(RESERVED_POSTINGS);
+                            unreserved -= reserved;
+                            if !meter.spend(reserved) {
+                                return None;
+                            }
+                        }
+                        reserved -= 1;
+                        while run.part < parts.len()
+                            && parts[run.part].base + parts[run.part].count <= module
+                        {
+                            run.part += 1;
+                        }
+                        if let Some(Some(records)) = records.get(run.part) {
+                            let weight = self.weights[term][run.field.index()].as_ref().expect(
+                                "a list of a chosen module counts in its document frequency",
+                            );
+                            let norm = records.norm(module - parts[run.part].base, run.field);
+                            let s = weight.score(norm, frequency);
+                            let k = (module - base) as usize;
+                            let (word, bit) = (k / 64, 1u64 << (k % 64));
+                            if term_bits[word] & bit != 0 {
+                                best[k] = best[k].max(s);
+                                sum[k] += s;
+                            } else {
+                                term_bits[word] |= bit;
+                                best[k] = s;
+                                sum[k] = s;
+                            }
+                        }
+                        run.current = run.postings.next();
                     }
                 }
-                let mut raw = 0.0f32;
-                for a in self.accumulated.iter_mut().filter(|a| a.2) {
-                    raw += a.0 + (a.1 - a.0) * TIE_BREAKER;
-                    *a = (0.0, 0.0, false);
+                for (word, bits) in term_bits.iter_mut().enumerate() {
+                    let mut x = std::mem::take(bits);
+                    matched[word] |= x;
+                    while x != 0 {
+                        let k = word * 64 + x.trailing_zeros() as usize;
+                        x &= x - 1;
+                        raw[k] += best[k] + (sum[k] - best[k]) * TIE_BREAKER;
+                    }
                 }
-                let quality = (f64::from(record.quality_millis) / 1000.0) as f32;
-                let mut score = raw / (raw + SATURATION) * (1.0 + quality * 0.25);
-                if self.rank.prefer_tests && record.category == ModuleCategory::Tests {
-                    score *= TEST_PREFERENCE;
-                } else if record.category != ModuleCategory::Source {
-                    score *= NON_SOURCE;
-                }
-                if let Some(coverage) = self.named.get(&chosen.pin.repository_id) {
-                    score *= 1.0 + NAME_LIFT * coverage;
-                }
-                self.top.push(Ranked {
-                    score,
-                    ordinal: chosen.base + u64::from(local),
-                    chosen: chosen_index,
-                    module: local,
-                });
             }
-            for &i in &group {
-                let c = &mut cursors[i];
-                c.current = c.postings.next();
-                if let Some((m, _)) = c.current {
-                    heap.push(Reverse((m, i)));
+            for (word, bits) in matched.iter_mut().enumerate() {
+                let mut x = std::mem::take(bits);
+                while x != 0 {
+                    let k = word * 64 + x.trailing_zeros() as usize;
+                    x &= x - 1;
+                    let module = base + k as u32;
+                    while parts[part].base + parts[part].count <= module {
+                        part += 1;
+                    }
+                    let p = parts[part];
+                    let part_records = records[part].expect("a matched module's part is scored");
+                    let chosen_index = p.chosen.expect("scored part");
+                    let chosen = &view.chosen[chosen_index];
+                    let local = module - p.base;
+                    let module_raw = std::mem::take(&mut raw[k]);
+                    let (quality_millis, category) = part_records.attributes(local);
+                    let quality = (f64::from(quality_millis) / 1000.0) as f32;
+                    let mut score = module_raw / (module_raw + SATURATION) * (1.0 + quality * 0.25);
+                    if self.rank.prefer_tests && category == ModuleCategory::Tests {
+                        score *= TEST_PREFERENCE;
+                    } else if category != ModuleCategory::Source {
+                        score *= NON_SOURCE;
+                    }
+                    if let Some(coverage) = self.named.get(&chosen.pin.repository_id) {
+                        score *= 1.0 + NAME_LIFT * coverage;
+                    }
+                    self.top.push(Ranked {
+                        score,
+                        ordinal: chosen.base + u64::from(local),
+                        chosen: chosen_index,
+                        module: local,
+                    });
                 }
             }
         }
@@ -507,7 +553,6 @@ fn rank_text(
                 })
             })
             .collect(),
-        accumulated: vec![(0.0f32, 0.0f32, false); terms.len()],
         top: Top::new(MODULE_DEPTH),
     };
     for Found { parts, lists } in found {

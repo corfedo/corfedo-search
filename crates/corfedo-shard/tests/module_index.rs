@@ -175,6 +175,18 @@ fn an_index_reads_back_what_was_built() {
         }
     );
     assert_eq!(index.module(2).category, ModuleCategory::Tests);
+    for m in 0..3 {
+        let record = index.module(m);
+        let records = index.records();
+        assert_eq!(
+            records.attributes(m),
+            (record.quality_millis, record.category)
+        );
+        assert_eq!(index.norms(m), record.norms);
+        for field in ModuleField::ALL {
+            assert_eq!(records.norm(m, field), record.norms[field.index()]);
+        }
+    }
     assert_eq!(index.field_tokens(), [2 + 5 + 3, 3, 10, 3]);
     let charg = index.terms().lookup(b"charg").unwrap();
     let postings = |field: ModuleField| -> Vec<(u32, u32)> {
@@ -189,6 +201,13 @@ fn an_index_reads_back_what_was_built() {
     assert!(index.terms().lookup(b"char").is_none());
     assert!(index.terms().lookup(b"zzz").is_none());
     assert!(index.terms().lookup(b"").is_none());
+}
+
+#[test]
+#[should_panic]
+fn records_beyond_the_last_module_panic() {
+    let bytes = small();
+    checked(&bytes).unwrap().records().attributes(3);
 }
 
 #[test]
