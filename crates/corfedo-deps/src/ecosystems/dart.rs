@@ -11,6 +11,7 @@ use crate::types::{
     DepKind, DependencyEvidenceKind, Ecosystem, PackageId, PackageSource, Provenance,
     PublishedPackage, ResolutionKind, ResolvedEdge,
 };
+use crate::yaml::{self, Value};
 
 use super::EcosystemParser;
 
@@ -34,11 +35,10 @@ impl EcosystemParser for DartParser {
         file_path: &str,
         content: &str,
     ) -> Result<Vec<ResolvedEdge>, DepParseError> {
-        let data: serde_yml::Value =
-            serde_yml::from_str(content).map_err(|e| DepParseError::ParseFailure {
-                file_path: file_path.to_string(),
-                message: format!("pubspec.yaml parse error: {e}"),
-            })?;
+        let data: Value = yaml::from_str(content).map_err(|e| DepParseError::ParseFailure {
+            file_path: file_path.to_string(),
+            message: format!("pubspec.yaml parse error: {e}"),
+        })?;
 
         let root_name = data
             .get("name")
@@ -78,9 +78,9 @@ impl EcosystemParser for DartParser {
 
                     // Version can be: a string ("^1.0.0"), a map with "version" key, or null (path/git dep)
                     let version = match value {
-                        serde_yml::Value::String(s) => s.clone(),
-                        serde_yml::Value::Mapping(m) => m
-                            .get(serde_yml::Value::String("version".to_string()))
+                        Value::String(s) => s.clone(),
+                        Value::Mapping(m) => m
+                            .get("version")
                             .and_then(|v| v.as_str())
                             .unwrap_or("")
                             .to_string(),
@@ -115,11 +115,10 @@ impl EcosystemParser for DartParser {
         file_path: &str,
         content: &str,
     ) -> Result<Option<Vec<ResolvedEdge>>, DepParseError> {
-        let data: serde_yml::Value =
-            serde_yml::from_str(content).map_err(|e| DepParseError::ParseFailure {
-                file_path: file_path.to_string(),
-                message: format!("pubspec.lock parse error: {e}"),
-            })?;
+        let data: Value = yaml::from_str(content).map_err(|e| DepParseError::ParseFailure {
+            file_path: file_path.to_string(),
+            message: format!("pubspec.lock parse error: {e}"),
+        })?;
 
         let packages = match data.get("packages").and_then(|v| v.as_mapping()) {
             Some(p) => p,
@@ -188,7 +187,7 @@ impl EcosystemParser for DartParser {
     }
 
     fn published_packages(&self, file_path: &str, content: &str) -> Vec<PublishedPackage> {
-        let data: serde_yml::Value = match serde_yml::from_str(content) {
+        let data: Value = match yaml::from_str(content) {
             Ok(v) => v,
             Err(_) => return Vec::new(),
         };
@@ -210,7 +209,7 @@ impl EcosystemParser for DartParser {
 
 /// A pubspec.lock package's `source`: `hosted` registries and `git` repositories name their URL in `description`,
 /// `path` packages their directory; SDK packages state no source. `description.sha256` is the hosted archive's hash.
-fn lock_source(package: &serde_yml::Value) -> Option<Provenance> {
+fn lock_source(package: &Value) -> Option<Provenance> {
     let description = |name: &str| package.get("description")?.get(name)?.as_str();
     let mut p = match package.get("source").and_then(|v| v.as_str()) {
         Some("hosted") => Provenance {

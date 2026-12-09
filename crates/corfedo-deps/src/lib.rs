@@ -9,6 +9,7 @@ pub mod registry;
 mod sanitize;
 mod spec;
 pub mod types;
+mod yaml;
 
 pub use checkout::{Checkout, Isolated, ParsedFiles};
 pub use ecosystems::EcosystemParser;

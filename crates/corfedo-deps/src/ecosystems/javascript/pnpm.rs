@@ -3,13 +3,12 @@
 
 use std::collections::{HashMap, HashSet};
 
-use serde::Deserialize;
-
 use crate::checkout::Checkout;
 use crate::ecosystems::Lockfile;
 use crate::error::DepParseError;
 use crate::payload::{FileEvidence, ReferenceKind, Resolution, SourceKind};
 use crate::types::{DepKind, Provenance};
+use crate::yaml::{self, Value};
 
 use super::lockfile::{
     invalid, locate, mark_direct, name_aliases, push_package, requirement, structure, syntax,
@@ -104,20 +103,19 @@ pub(super) fn pnpm_lock(
         ("devDependencies", DepKind::Dev),
         ("optionalDependencies", DepKind::Optional),
     ];
-    let importers: Vec<(Option<&str>, &serde_yml::Value)> =
-        match yaml_map(file_path, &data, "importers")? {
-            Some(importers) => importers
-                .iter()
-                .map(|(id, importer)| {
-                    let id = id
-                        .as_str()
-                        .ok_or_else(|| structure(file_path, "importer"))?;
-                    Ok((Some(id).filter(|id| *id != "."), importer))
-                })
-                .collect::<Result<_, DepParseError>>()?,
-            None if v9 => Vec::new(),
-            None => vec![(None, &data)],
-        };
+    let importers: Vec<(Option<&str>, &Value)> = match yaml_map(file_path, &data, "importers")? {
+        Some(importers) => importers
+            .iter()
+            .map(|(id, importer)| {
+                let id = id
+                    .as_str()
+                    .ok_or_else(|| structure(file_path, "importer"))?;
+                Ok((Some(id).filter(|id| *id != "."), importer))
+            })
+            .collect::<Result<_, DepParseError>>()?,
+        None if v9 => Vec::new(),
+        None => vec![(None, &data)],
+    };
     let mut projects = vec![false; evidence.packages.len()];
     // Every importer's package exists before any requirement, so that a link can name a later importer.
     let mut directories = HashMap::<String, u32>::new();
@@ -220,16 +218,15 @@ pub(super) fn pnpm_lock(
 /// The project lockfile of a pnpm-lock.yaml, as pnpm reads it. A file that also locks pnpm itself or config
 /// dependencies leads with that env document and holds the project lockfile in the second document. pnpm drops an
 /// empty project lockfile together with the separator, leaving one document that opens with `---` and whose root
-/// importer has `configDependencies`; its project lockfile is empty, in the env document's format version.
-fn pnpm_main_document(file_path: &str, content: &str) -> Result<serde_yml::Value, DepParseError> {
-    let mut documents = serde_yml::Deserializer::from_str(content)
-        .map(|document| serde_yml::Value::deserialize(document).map_err(|e| syntax(file_path, e)));
-    let first = documents.next().transpose()?.unwrap_or_default();
-    let main = documents.next().transpose()?;
-    if documents.next().is_some() {
-        return Err(structure(file_path, "more than two documents"));
-    }
-    if let Some(main) = main {
+/// importer has `configDependencies`; its project lockfile is empty, in the env document's format version. A third
+/// document fails the file before it is read.
+fn pnpm_main_document(file_path: &str, content: &str) -> Result<Value, DepParseError> {
+    let mut documents = yaml::documents(content, 2)
+        .map_err(|e| syntax(file_path, e))?
+        .ok_or_else(|| structure(file_path, "more than two documents"))?
+        .into_iter();
+    let first = documents.next().unwrap_or_default();
+    if let Some(main) = documents.next() {
         return Ok(main);
     }
     let env_only = content.trim_start_matches('\u{feff}').starts_with("---")
@@ -241,11 +238,11 @@ fn pnpm_main_document(file_path: &str, content: &str) -> Result<serde_yml::Value
     if !env_only {
         return Ok(first);
     }
-    let mut empty = serde_yml::Mapping::new();
+    let mut empty = yaml::Mapping::new();
     if let Some(version) = first.get("lockfileVersion") {
         empty.insert("lockfileVersion".into(), version.clone());
     }
-    Ok(serde_yml::Value::Mapping(empty))
+    Ok(Value::Mapping(Box::new(empty)))
 }
 
 /// The name and version of a pnpm entry key (`/name@version(peers)` in v6, `name@version(peers)` in v9).
@@ -260,7 +257,7 @@ fn pnpm_key(key: &str) -> Option<(&str, &str)> {
 /// `file:` key reference, or a key reference that is a SemVer version, which pnpm's dependency paths reserve for
 /// registry packages. A `directory` is relative to the lockfile's directory; pnpm writes that directory itself as an
 /// empty string.
-fn pnpm_resolution(key_version: &str, resolution: Option<&serde_yml::Value>) -> Option<Provenance> {
+fn pnpm_resolution(key_version: &str, resolution: Option<&Value>) -> Option<Provenance> {
     let field = |name: &str| resolution.and_then(|r| r.get(name)).and_then(yaml_text);
     let mut p = match field("type").as_deref() {
         Some("git") => git(&field("repo")?, field("commit").as_deref())?,

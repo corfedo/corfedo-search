@@ -9,14 +9,13 @@
 //! A `uses` value is classified only from what it states: a 40-character hexadecimal ref is a commit, any other ref
 //! is symbolic because a tag and a branch cannot be told apart in the file.
 
-use serde_yml::Value;
-
 use crate::error::DepParseError;
 use crate::helpers::split_image_reference;
 use crate::payload::{ReferenceKind, SourceKind};
 use crate::types::{
     DepKind, DependencyEvidenceKind, Ecosystem, PackageId, Provenance, ResolutionKind, ResolvedEdge,
 };
+use crate::yaml::{self, Value};
 
 use super::EcosystemParser;
 
@@ -45,11 +44,10 @@ impl EcosystemParser for GithubActionsParser {
         file_path: &str,
         content: &str,
     ) -> Result<Vec<ResolvedEdge>, DepParseError> {
-        let data: Value =
-            serde_yml::from_str(content).map_err(|e| DepParseError::ParseFailure {
-                file_path: file_path.to_string(),
-                message: format!("YAML parse error: {e}"),
-            })?;
+        let data: Value = yaml::from_str(content).map_err(|e| DepParseError::ParseFailure {
+            file_path: file_path.to_string(),
+            message: format!("YAML parse error: {e}"),
+        })?;
         let structure = |message: &str| DepParseError::Structure {
             file_path: file_path.to_string(),
             message: message.to_string(),

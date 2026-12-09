@@ -7,6 +7,7 @@ use crate::ecosystems::Lockfile;
 use crate::error::DepParseError;
 use crate::payload::{FileEvidence, HashKind, Resolution, SourceKind};
 use crate::types::{DepKind, Provenance};
+use crate::yaml::{self, Value};
 
 use super::lockfile::{
     invalid, mark_direct, name_aliases, push_package, requirement, structure, syntax, unsupported,
@@ -18,7 +19,7 @@ use super::spec::{descriptor_name, git, local, npm_spec, provenance, url};
 /// keyed by the descriptors it satisfies. A dependency range without a protocol uses Yarn's default `npm:` protocol.
 /// Workspace entries are the projects.
 pub(super) fn yarn_berry(file_path: &str, content: &str) -> Result<Lockfile, DepParseError> {
-    let data: serde_yml::Value = serde_yml::from_str(content).map_err(|e| syntax(file_path, e))?;
+    let data: Value = yaml::from_str(content).map_err(|e| syntax(file_path, e))?;
     let map = data
         .as_mapping()
         .ok_or_else(|| structure(file_path, "document"))?;

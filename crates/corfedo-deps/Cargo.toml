@@ -16,7 +16,8 @@ serde.workspace = true
 regex.workspace = true
 thiserror.workspace = true
 globset.workspace = true
-serde_yml = "0.0.12"
+serde-saphyr = { version = "3.0.0", default-features = false, features = ["deserialize"] }
+indexmap = "2"
 url.workspace = true
 quick-xml = { version = "0.41", features = ["serialize"] }
 tree-sitter = "0.26"

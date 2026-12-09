@@ -15,6 +15,7 @@ use crate::types::{
     DepKind, DependencyEvidenceKind, Ecosystem, PackageId, PackageSource, Provenance,
     PublishedPackage, ResolutionKind, ResolvedEdge,
 };
+use crate::yaml::{self, Value};
 
 use super::EcosystemParser;
 
@@ -232,11 +233,10 @@ fn parse_cabal_dep_list(
 
 /// Parse package.yaml (hpack format) — YAML with dependencies lists.
 fn parse_package_yaml(file_path: &str, content: &str) -> Result<Vec<ResolvedEdge>, DepParseError> {
-    let data: serde_yml::Value =
-        serde_yml::from_str(content).map_err(|e| DepParseError::ParseFailure {
-            file_path: file_path.to_string(),
-            message: format!("package.yaml parse error: {e}"),
-        })?;
+    let data: Value = yaml::from_str(content).map_err(|e| DepParseError::ParseFailure {
+        file_path: file_path.to_string(),
+        message: format!("package.yaml parse error: {e}"),
+    })?;
 
     let root = PackageId {
         ecosystem: Ecosystem::Hackage,
@@ -267,7 +267,7 @@ fn parse_package_yaml(file_path: &str, content: &str) -> Result<Vec<ResolvedEdge
 /// Extract hpack-style dependencies from a YAML sequence.
 /// Each entry is either a string "package-name" or a map with "name" key.
 fn extract_hpack_deps(
-    deps: &serde_yml::Sequence,
+    deps: &yaml::Sequence,
     root: &PackageId,
     dep_kind: DepKind,
     file_path: &str,
@@ -275,13 +275,13 @@ fn extract_hpack_deps(
 ) {
     for dep in deps {
         let (name, version) = match dep {
-            serde_yml::Value::String(s) => parse_hpack_dep_string(s),
-            serde_yml::Value::Mapping(m) => {
+            Value::String(s) => parse_hpack_dep_string(s),
+            Value::Mapping(m) => {
                 // Map with "name" key or single-key map
-                if let Some(name_val) = m.get(serde_yml::Value::String("name".to_string())) {
+                if let Some(name_val) = m.get("name") {
                     let name = name_val.as_str().unwrap_or("").to_string();
                     let version = m
-                        .get(serde_yml::Value::String("version".to_string()))
+                        .get("version")
                         .and_then(|v| v.as_str())
                         .unwrap_or("")
                         .to_string();
@@ -331,11 +331,10 @@ fn parse_hpack_dep_string(s: &str) -> (String, String) {
 
 /// Parse stack.yaml — extract extra-deps list.
 fn parse_stack_yaml(file_path: &str, content: &str) -> Result<Vec<ResolvedEdge>, DepParseError> {
-    let data: serde_yml::Value =
-        serde_yml::from_str(content).map_err(|e| DepParseError::ParseFailure {
-            file_path: file_path.to_string(),
-            message: format!("stack.yaml parse error: {e}"),
-        })?;
+    let data: Value = yaml::from_str(content).map_err(|e| DepParseError::ParseFailure {
+        file_path: file_path.to_string(),
+        message: format!("stack.yaml parse error: {e}"),
+    })?;
 
     let root = PackageId {
         ecosystem: Ecosystem::Hackage,
@@ -349,7 +348,7 @@ fn parse_stack_yaml(file_path: &str, content: &str) -> Result<Vec<ResolvedEdge>,
     if let Some(extra_deps) = data.get("extra-deps").and_then(|v| v.as_sequence()) {
         for dep in extra_deps {
             match dep {
-                serde_yml::Value::String(s) => {
+                Value::String(s) => {
                     // Format: "package-version" (e.g., "aeson-2.1.2.1")
                     if let Some((name, version)) = split_stack_dep(s) {
                         edges.push(ResolvedEdge {
@@ -370,16 +369,13 @@ fn parse_stack_yaml(file_path: &str, content: &str) -> Result<Vec<ResolvedEdge>,
                         });
                     }
                 }
-                serde_yml::Value::Mapping(m) => {
+                Value::Mapping(m) => {
                     // Git reference: {git: "url", commit: "hash"}
-                    if let Some(git_url) = m
-                        .get(serde_yml::Value::String("git".to_string()))
-                        .and_then(|v| v.as_str())
-                    {
+                    if let Some(git_url) = m.get("git").and_then(|v| v.as_str()) {
                         let name = git_url.rsplit('/').next().unwrap_or("").to_string();
                         let name = name.strip_suffix(".git").unwrap_or(&name).to_string();
                         let version = m
-                            .get(serde_yml::Value::String("commit".to_string()))
+                            .get("commit")
                             .and_then(|v| v.as_str())
                             .unwrap_or("")
                             .to_string();
@@ -531,11 +527,10 @@ fn parse_stack_yaml_lock(
     file_path: &str,
     content: &str,
 ) -> Result<Option<Vec<ResolvedEdge>>, DepParseError> {
-    let data: serde_yml::Value =
-        serde_yml::from_str(content).map_err(|e| DepParseError::ParseFailure {
-            file_path: file_path.to_string(),
-            message: format!("stack.yaml.lock parse error: {e}"),
-        })?;
+    let data: Value = yaml::from_str(content).map_err(|e| DepParseError::ParseFailure {
+        file_path: file_path.to_string(),
+        message: format!("stack.yaml.lock parse error: {e}"),
+    })?;
 
     let root = PackageId {
         ecosystem: Ecosystem::Hackage,

@@ -8,6 +8,7 @@ use crate::payload::{
     FileEvidence, Hash, Package, ReferenceKind, Requirement, Resolution, SourceKind,
 };
 use crate::types::{DepKind, Ecosystem, Provenance};
+use crate::yaml::{self, Value};
 
 use super::spec::{alias, npm_namespace, one_version};
 
@@ -39,21 +40,21 @@ pub(super) fn unsupported(file_path: &str, format: &str, version: String) -> Dep
     }
 }
 
-pub(super) fn yaml_text(value: &serde_yml::Value) -> Option<String> {
+pub(super) fn yaml_text(value: &Value) -> Option<String> {
     match value {
-        serde_yml::Value::String(s) => Some(s.clone()),
-        serde_yml::Value::Number(n) => Some(n.to_string()),
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
         _ => None,
     }
 }
 
 pub(super) fn yaml_map<'a>(
     file_path: &str,
-    value: &'a serde_yml::Value,
+    value: &'a Value,
     field: &str,
-) -> Result<Option<&'a serde_yml::Mapping>, DepParseError> {
+) -> Result<Option<&'a yaml::Mapping>, DepParseError> {
     match value.get(field) {
-        None | Some(serde_yml::Value::Null) => Ok(None),
+        None | Some(Value::Null) => Ok(None),
         Some(v) => v
             .as_mapping()
             .map(Some)

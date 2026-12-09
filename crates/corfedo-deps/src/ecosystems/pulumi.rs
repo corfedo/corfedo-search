@@ -1,7 +1,6 @@
 //! Static consumed-package declarations in Pulumi project and plugin manifests.
 //! Git locators retain package subdirectories; local references are never followed.
 
-use serde_yml::Value;
 use url::Url;
 
 use crate::error::DepParseError;
@@ -10,6 +9,7 @@ use crate::sanitize;
 use crate::types::{
     DepKind, DependencyEvidenceKind, Ecosystem, PackageId, Provenance, ResolutionKind, ResolvedEdge,
 };
+use crate::yaml::{self, Value};
 
 use super::EcosystemParser;
 
@@ -47,7 +47,7 @@ impl EcosystemParser for PulumiParser {
         let data: Value = if file_path.ends_with(".json") {
             serde_json::from_str(content).map_err(|e| syntax(e.to_string()))?
         } else {
-            serde_yml::from_str(content).map_err(|e| syntax(e.to_string()))?
+            yaml::from_str(content).map_err(|e| syntax(e.to_string()))?
         };
         let structure = |message: &str| DepParseError::Structure {
             file_path: file_path.into(),
