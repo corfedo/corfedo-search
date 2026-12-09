@@ -18,7 +18,7 @@ thiserror.workspace = true
 globset.workspace = true
 serde_yml = "0.0.12"
 url.workspace = true
-quick-xml = { version = "0.40", features = ["serialize"] }
+quick-xml = { version = "0.41", features = ["serialize"] }
 tree-sitter = "0.26"
 tree-sitter-python = "0.23"
 
